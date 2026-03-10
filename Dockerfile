@@ -9,11 +9,15 @@ RUN apk add --no-cache \
     libc6-compat \
     vips \
     imagemagick \
-    tesseract-ocr
+    tesseract-ocr \
+    openssl
 
 COPY package*.json ./
 
-RUN npm install --production
+# Prisma schema is needed during `npm install` because `postinstall` runs `prisma generate`.
+COPY prisma ./prisma
+
+RUN npm ci --omit=dev
 
 COPY . .
 
