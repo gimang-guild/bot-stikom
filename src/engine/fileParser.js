@@ -1,0 +1,548 @@
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const prisma = require('../db');
+const logger = require('../logger');
+
+// File Parser - extract training data dari berbagai format file
+class FileParser {
+  // Parse file berdasarkan extension dan simpan ke database
+  static async parseAndStoreFile(filePath, originalFilename) {
+    try {
+      // Check file size first (prevent large files from causing memory issues)
+      const stats = fs.statSync(filePath);
+      const maxSize = parseInt(process.env.MAX_FILE_SIZE || String(10 * 1024 * 1024), 10); // 10MB default
+      
+      if (stats.size > maxSize) {
+        throw new Error(`File terlalu besar (${(stats.size / 1024 / 1024).toFixed(2)}MB). Maksimal ${(maxSize / 1024 / 1024).toFixed(2)}MB`);
+      }
+
+      const ext = path.extname(originalFilename).toLowerCase();
+      let content = '';
+
+      switch (ext) {
+        case '.txt':
+          content = await this.parseTxt(filePath);
+          break;
+        case '.csv':
+          content = await this.parseCsv(filePath);
+          break;
+        case '.pdf':
+          content = await this.parsePdf(filePath);
+          break;
+        case '.doc':
+          // DOC format lama membutuhkan konversi khusus
+          throw new Error('File .DOC tidak didukung secara langsung. Silakan convert ke .DOCX terlebih dahulu menggunakan Microsoft Word atau LibreOffice.');
+        case '.docx':
+          content = await this.parseDocx(filePath);
+          break;
+        case '.xlsx':
+        case '.xls':
+          content = await this.parseExcel(filePath);
+          break;
+        case '.jpg':
+        case '.jpeg':
+        case '.png':
+        case '.gif':
+        case '.webp':
+          content = await this.parseImage(filePath);
+          break;
+        default:
+          throw new Error(`Unsupported file format: ${ext}`);
+      }
+
+      if (!content || content.trim().length === 0) {
+        if (ext === '.pdf') {
+          throw new Error('PDF tidak memiliki teks (kemungkinan hasil scan). Silakan OCR/convert ke teks terlebih dulu.');
+        }
+        throw new Error('File is empty or could not be parsed');
+      }
+
+      // Simpan ke database
+      const training = await prisma.trainingData.create({
+        data: {
+          filename: originalFilename,
+          content,
+          source: 'upload'
+        }
+      });
+
+      logger.info({ trainingId: training.id }, '[FileParser] File parsed and stored');
+      return { success: true, trainingDataId: training.id, content };
+    } catch (err) {
+      logger.error({ err: err.message, code: err.code }, '[FileParser] Error');
+      return { 
+        success: false, 
+        error: err.message,
+        errorCode: err.code || 'PARSE_ERROR'
+      };
+    }
+  }
+
+  // Parse TXT file
+  static async parseTxt(filePath) {
+    const content = fs.readFileSync(filePath, 'utf-8');
+    return content;
+  }
+
+  // Parse CSV file - convert to readable format
+  static async parseCsv(filePath) {
+    const content = fs.readFileSync(filePath, 'utf-8');
+    const lines = content.split('\n').filter(l => l.trim());
+    
+    // Format CSV ke readable text
+    // Asumsi format: Question,Answer atau Key,Value
+    const formatted = lines.map(line => {
+      const parts = line.split(',');
+      if (parts.length >= 2) {
+        return `Q: ${parts[0].trim()}\nA: ${parts.slice(1).join(' ').trim()}`;
+      }
+      return line;
+    }).join('\n\n');
+
+    return formatted;
+  }
+
+  // Parse PDF file - simple text extraction (production: gunakan pdfparse)
+  static async parsePdf(filePath) {
+    try {
+      const pdfParse = require('pdf-parse');
+      const dataBuffer = fs.readFileSync(filePath);
+      const data = await pdfParse(dataBuffer);
+      if (data && data.text && data.text.trim().length > 0) {
+        logger.info({ length: data.text.length }, '[FileParser] PDF text extracted (native)');
+        return data.text;
+      }
+    } catch (err) {
+      logger.warn({ err: err.message }, '[FileParser] PDF native parsing failed');
+    }
+
+    // Try OCR for scanned PDFs
+    if (process.env.ENABLE_OCR === 'true') {
+      logger.info('[FileParser] PDF seems to be scan, attempting OCR...');
+      try {
+        const ocrText = await this.ocrPdf(filePath);
+        if (ocrText && ocrText.trim().length > 0) {
+          logger.info('[FileParser] OCR berhasil ekstrak teks dari PDF scan');
+          return ocrText;
+        }
+      } catch (ocrErr) {
+        logger.error({ err: ocrErr.message }, '[FileParser] OCR gagal');
+        // Throw error dengan tipe khusus untuk handling di admin
+        const error = new Error('PDF adalah hasil scan berkualitas rendah. OCR tidak dapat membaca dengan baik. Solusi: (1) Gunakan form "Input Manual Teks", (2) Export/convert PDF ke format yang lebih baik (DOCX/TXT), atau (3) Ambil text manual dari dokumen asli dan paste di form manual input.');
+        error.code = 'OCR_FAILED_LOW_QUALITY';
+        throw error;
+      }
+    }
+
+    // OCR disabled dan tidak ada text
+    const error = new Error('PDF adalah hasil scan namun OCR tidak diaktifkan. Aktifkan OCR di .env atau gunakan PDF dengan embedded text.');
+    error.code = 'OCR_DISABLED_FOR_SCAN';
+    throw error;
+  }
+
+  // OCR PDF (scan) -> render ke gambar, lalu ekstrak teks
+  static async ocrPdf(filePath) {
+    let PDF2Pic = null;
+    let createWorker = null;
+    try {
+      ({ PDF2Pic } = require('pdf2pic'));
+    } catch (err) {
+      throw new Error('OCR butuh pdf2pic dan ImageMagick. Install dependency terlebih dulu.');
+    }
+
+    try {
+      ({ createWorker } = require('tesseract.js'));
+    } catch (err) {
+      throw new Error('OCR butuh tesseract.js. Install dependency terlebih dulu.');
+    }
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-ocr-'));
+    const maxPages = Math.max(1, parseInt(process.env.OCR_MAX_PAGES || '5', 10));
+    const minConfidence = parseInt(process.env.OCR_MIN_CONFIDENCE || '5', 10);
+    const scalesStr = process.env.OCR_SCALES || '1.5,2.0,2.5';
+    const scales = scalesStr.split(',').map(s => parseFloat(s.trim()));
+
+    let pageCount = 1;
+    try {
+      const pdfParse = require('pdf-parse');
+      const dataBuffer = fs.readFileSync(filePath);
+      const meta = await pdfParse(dataBuffer);
+      if (meta && meta.numpages) {
+        pageCount = meta.numpages;
+      }
+    } catch (err) {
+      logger.warn({ err: err.message }, '[FileParser] OCR page count fallback');
+    }
+
+    try {
+      const langs = process.env.OCR_LANGS || 'eng+ind';
+      
+      const worker = await createWorker(langs);
+
+      let combined = '';
+      const limit = Math.min(pageCount, maxPages);
+      if (pageCount > limit) {
+        logger.warn({ limit, pageCount }, '[FileParser] OCR page limit applied');
+      }
+
+      for (let page = 1; page <= limit; page += 1) {
+            logger.info({ page, limit }, '[FileParser] OCR processing page');
+        
+        let pageText = '';
+        let bestScaleResult = { text: '', length: 0, scale: scales[0] };
+        
+        // Initialize pdf2pic converter
+        const converter = new PDF2Pic({
+          libPath: undefined, // Use system ImageMagick
+          outputFolder: tempDir,
+          outputFileName: `page-${page}`,
+          format: 'png',
+          compress: 'jpeg',
+          density: 200, // DPI
+          quality: 100,
+          checkAlreadyExists: false
+        });
+
+        // Try each scale to find best result
+        for (const scale of scales) {
+          try {
+              logger.info({ page, scale }, '[FileParser] Rendering page with scale');
+            
+            // Update converter density based on scale
+            converter.options.density = Math.round(200 * scale);
+            
+            const result = await converter.convert(filePath, { page: page });
+            
+              if (!result || !result.file) {
+                logger.warn({ scale }, '[FileParser] No image generated for scale');
+              continue;
+            }
+
+            const imgPath = result.file;
+              logger.info({ imgPath }, '[FileParser] Image generated');
+            
+            // Pre-processing image
+            let processedImgPath = imgPath;
+            if (process.env.OCR_PREPROCESSING === 'true') {
+              try {
+                const sharp = require('sharp');
+                const preprocessedPath = imgPath.replace('.png', '_preprocessed.png');
+                
+                await sharp(imgPath)
+                  .normalize()
+                  .modulate({
+                    brightness: 1.4,
+                    contrast: 2.5,
+                    saturation: 0
+                  })
+                  .threshold(150)
+                  .dilate()
+                  .toFile(preprocessedPath);
+                
+                processedImgPath = preprocessedPath;
+              } catch (preprocessErr) {
+                logger.warn({ scale, err: preprocessErr.message }, '[FileParser] Preprocessing failed for scale');
+              }
+            }
+            
+            // OCR dengan PSM optimized
+            let scaleText = '';
+            for (const psmMode of ['6', '3']) {
+              try {
+                const { data } = await worker.recognize(processedImgPath, {
+                  rotateAuto: true,
+                }, {
+                  tessedit_pageseg_mode: psmMode,
+                  tessedit_char_whitelist: '',
+                  tessedit_ocr_engine_mode: '1',
+                });
+                
+                const text = (data.text || '').trim();
+                if (text.length > scaleText.length) {
+                  scaleText = text;
+                }
+              } catch (error) {
+                console.warn(`[FileParser] PSM ${psmMode} failed for scale ${scale}`);
+              }
+            }
+            
+            console.log(`[FileParser] Scale ${scale}: ${scaleText.length} chars`);
+            
+            if (scaleText.length > bestScaleResult.length) {
+              bestScaleResult = { text: scaleText, length: scaleText.length, scale: scale };
+            }
+            
+            // Cleanup images
+            try {
+              fs.unlinkSync(imgPath);
+              const processedPath = imgPath.replace('.png', '_preprocessed.png');
+              if (fs.existsSync(processedPath)) {
+                fs.unlinkSync(processedPath);
+              }
+            } catch (e) {}
+            
+          } catch (scaleErr) {
+            console.warn(`[FileParser] Scale ${scale} failed:`, scaleErr.message);
+          }
+        }
+        
+        pageText = bestScaleResult.text;
+        console.log(`[FileParser] Best result for page ${page}: scale ${bestScaleResult.scale}, ${pageText.length} chars`);
+        
+        if (pageText && pageText.length > 0) {
+          combined += pageText + '\n';
+        }
+      }
+
+      await worker.terminate();
+      
+      // If got ANY text, accept it (even if imperfect)
+      if (combined && combined.trim().length >= minConfidence) {
+        console.log(`[FileParser] OCR success: ${combined.length} characters extracted`);
+        return combined;
+      } else {
+        throw new Error(`OCR extracted < ${minConfidence} characters. Terlalu sedikit untuk training data.`);
+      }
+    } finally {
+      try {
+        const files = fs.readdirSync(tempDir);
+        for (const f of files) {
+          fs.unlinkSync(path.join(tempDir, f));
+        }
+        fs.rmdirSync(tempDir);
+      } catch (cleanupErr) {
+        console.warn('[FileParser] OCR temp cleanup failed:', cleanupErr.message);
+      }
+    }
+  }
+
+  // Parse DOCX file - simple extraction (production: gunakan docx parser)
+  static async parseDocx(filePath) {
+    try {
+      // Check file size untuk prevent memory issues
+      const stats = fs.statSync(filePath);
+      const maxDocxSize = parseInt(process.env.MAX_FILE_SIZE || String(10 * 1024 * 1024), 10); // default 10MB
+      
+      if (stats.size > maxDocxSize) {
+        throw new Error(`DOCX file terlalu besar (${(stats.size / 1024 / 1024).toFixed(2)}MB). Maksimal ${(maxDocxSize / 1024 / 1024).toFixed(2)}MB. Silakan compress atau split file.`);
+      }
+
+      // Try using docx-parser first (more memory efficient)
+      try {
+        const docx = require('docx-parser');
+        const data = await docx.parseFile(filePath);
+        if (data && data.text) {
+          return data.text;
+        }
+      } catch (err) {
+        console.warn('[FileParser] docx-parser not available, using fallback method');
+      }
+      
+      // Fallback: DOCX is actually a ZIP, extract document.xml
+      const AdmZip = require('adm-zip');
+      try {
+        const zip = new AdmZip(filePath);
+        const docEntry = zip.getEntry('word/document.xml');
+        if (docEntry) {
+          const xmlContent = zip.readAsText(docEntry);
+          
+          // Limit content size untuk prevent memory overflow
+          if (xmlContent.length > 10 * 1024 * 1024) { // 10MB XML limit
+            throw new Error('Dokumen terlalu kompleks. Silakan gunakan file yang lebih sederhana.');
+          }
+          
+          // Simple regex to extract text from XML
+          // Remove all XML tags
+          let text = xmlContent.replace(/<[^>]+>/g, ' ');
+          // Clean up multiple spaces
+          text = text.replace(/\s+/g, ' ').trim();
+          
+          // Limit output size
+          const maxOutputSize = maxDocxSize; // cap output roughly to configured max
+          if (text.length > maxOutputSize) {
+            console.warn('[FileParser] DOCX output truncated due to size');
+            text = text.substring(0, maxOutputSize) + '... [truncated]';
+          }
+          
+          return text;
+        }
+      } catch (zipErr) {
+        console.error('[FileParser] DOCX ZIP parsing failed:', zipErr.message);
+        throw new Error(`Gagal membaca file DOCX: ${zipErr.message}. File mungkin corrupt atau terlalu kompleks.`);
+      }
+      
+      throw new Error('File DOCX tidak memiliki konten teks yang dapat dibaca');
+    } catch (err) {
+      if (err.message.includes('terlalu besar') || err.message.includes('terlalu kompleks')) {
+        throw err;
+      }
+      throw new Error(`Error parsing DOCX: ${err.message}`);
+    }
+  }
+
+  // Parse Excel file (.xlsx, .xls)
+  static async parseExcel(filePath) {
+    try {
+      // Try menggunakan node-xlsx atau xlsx package
+      let XLSX;
+      try {
+        XLSX = require('xlsx');
+      } catch (err) {
+        throw new Error('Excel parsing requires "xlsx" package. Run: npm install xlsx');
+      }
+
+      const workbook = XLSX.readFile(filePath);
+      let content = '';
+
+      // Loop through all sheets
+      workbook.SheetNames.forEach(sheetName => {
+        content += `\n[Sheet: ${sheetName}]\n`;
+        const worksheet = workbook.Sheets[sheetName];
+        
+        // Convert to CSV format untuk mudah dibaca
+        const csv = XLSX.utils.sheet_to_csv(worksheet);
+        
+        // Format CSV menjadi readable text
+        const lines = csv.split('\n').filter(l => l.trim());
+        lines.forEach(line => {
+          const parts = line.split(',').map(p => p.trim()).filter(p => p);
+          if (parts.length > 0) {
+            content += parts.join(' | ') + '\n';
+          }
+        });
+        content += '\n';
+      });
+
+      return content.trim();
+    } catch (err) {
+      console.error('[FileParser] Excel parsing failed:', err.message);
+      throw new Error(`Failed to parse Excel file: ${err.message}`);
+    }
+  }
+
+  // Parse Image file (JPG, PNG, GIF, WebP) menggunakan OCR
+  static async parseImage(filePath) {
+    try {
+      let createWorker;
+      try {
+        ({ createWorker } = require('tesseract.js'));
+      } catch (err) {
+        throw new Error('Image OCR requires tesseract.js. Run: npm install tesseract.js');
+      }
+
+      console.log('[FileParser] Starting OCR on image:', path.basename(filePath));
+      
+      const langs = process.env.OCR_LANGS || 'eng+ind'; // English + Indonesian
+      const worker = await createWorker(langs);
+      
+      // Recognize text from image dengan auto-rotation dan konfigurasi optimal
+      const { data } = await worker.recognize(filePath, {
+        rotateAuto: true,
+        rotateRadians: 0,
+      }, {
+        tessedit_pageseg_mode: '1',     // PSM 1: Auto with OSD (Orientation Detection)
+        tessedit_ocr_engine_mode: '1',  // OEM 1: Neural nets LSTM
+      });
+      
+      let imageText = data.text || '';
+      
+      // Jika hasil OCR kosong atau sangat sedikit, coba rotasi manual
+      if (imageText.trim().length < 10) {
+        console.log(`[FileParser] OCR hasil minimal (${imageText.length} chars), mencoba rotasi manual...`);
+        
+        const rotations = [
+          { angle: 90, radians: Math.PI / 2 },
+          { angle: 180, radians: Math.PI },
+          { angle: 270, radians: -Math.PI / 2 }
+        ];
+        
+        let bestResult = { text: imageText, length: imageText.trim().length, angle: 0 };
+        
+        for (const rotation of rotations) {
+          try {
+            const rotatedData = await worker.recognize(filePath, {
+              rotateRadians: rotation.radians,
+            });
+            
+            const rotatedText = rotatedData.data.text || '';
+            const rotatedLength = rotatedText.trim().length;
+            
+            console.log(`[FileParser] Image rotation ${rotation.angle}°: ${rotatedLength} characters`);
+            
+            if (rotatedLength > bestResult.length) {
+              bestResult = { text: rotatedText, length: rotatedLength, angle: rotation.angle };
+            }
+          } catch (rotErr) {
+            console.warn(`[FileParser] Image rotation ${rotation.angle}° failed:`, rotErr.message);
+          }
+        }
+        
+        if (bestResult.length > imageText.trim().length) {
+          console.log(`[FileParser] Menggunakan hasil rotasi ${bestResult.angle}° (${bestResult.length} chars)`);
+          imageText = bestResult.text;
+        }
+      }
+      
+      await worker.terminate();
+      
+      if (!imageText || imageText.trim().length === 0) {
+        throw new Error('Tidak ada teks ditemukan di gambar. Gambar mungkin kosong, terbalik, atau kualitas terlalu rendah.');
+      }
+
+      console.log(`[FileParser] OCR completed. Extracted ${imageText.length} characters from image.`);
+      
+      return imageText.trim();
+    } catch (err) {
+      console.error('[FileParser] Image OCR failed:', err.message);
+      throw new Error(`Failed to extract text from image: ${err.message}`);
+    }
+  }
+
+  // Get all active training data (untuk AI engine)
+  static async getAllTrainingData() {
+    try {
+      const data = await prisma.trainingData.findMany({
+        where: { active: true },
+        orderBy: { createdAt: 'desc' }
+      });
+      
+      // Combine all content
+      const combined = data.map(d => `[From ${d.filename}]\n${d.content}`).join('\n\n---\n\n');
+      return combined;
+    } catch (err) {
+      console.error('[FileParser] getAllTrainingData error:', err.message);
+      return '';
+    }
+  }
+
+  // Deactivate training data
+  static async deactivateTrainingData(trainingDataId) {
+    try {
+      await prisma.trainingData.update({
+        where: { id: trainingDataId },
+        data: { active: false }
+      });
+      console.log(`[FileParser] Training data deactivated: ${trainingDataId}`);
+      return { success: true };
+    } catch (err) {
+      console.error('[FileParser] deactivateTrainingData error:', err.message);
+      return { success: false, error: err.message };
+    }
+  }
+
+  // List all training data
+  static async listTrainingData() {
+    try {
+      const data = await prisma.trainingData.findMany({
+        select: { id: true, filename: true, active: true, createdAt: true, source: true }
+      });
+      return data;
+    } catch (err) {
+      console.error('[FileParser] listTrainingData error:', err.message);
+      return [];
+    }
+  }
+}
+
+module.exports = { FileParser };

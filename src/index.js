@@ -1,0 +1,243 @@
+// Muat konfigurasi environment dari .env
+require('dotenv').config();
+
+// Modul inti
+const express = require('express');
+const path = require('path');
+const helmet = require('helmet');
+const cors = require('cors');
+const logger = require('./logger');
+
+// Provider adapter: saat ini kita menggunakan mock untuk mode lokal/dev
+const { MockWhatsAppProvider } = require('./providers/whatsappProvider');
+
+// Router factory untuk menerima pesan dari provider dan endpoint admin
+const providerRouterFactory = require('./routes/provider');
+const adminRouterFactory = require('./routes/admin');
+const watiWebhookRouter = require('./routes/watiWebhook');
+
+// Middleware: auth, validation, rate limit
+const { verifyToken, createAuthRoute } = require('./middleware/auth');
+const { 
+  rateLimitMiddleware, 
+  adminRateLimitMiddleware,
+  initializeRedis,
+  closeRedis 
+} = require('./middleware/rateLimitRedis');
+
+// Broadcast Scheduler
+const { BroadcastScheduler } = require('./engine/broadcastScheduler');
+
+// Prisma client (koneksi ke DB)
+const prisma = require('./db');
+const { disconnect: disconnectPrisma } = require('./db');
+
+// Buat instance Express dan middleware dasar
+const app = express();
+
+// === SECURITY MIDDLEWARE ===
+// 1. Helmet: Set security HTTP headers
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'"],
+      scriptSrcAttr: ["'self'", "'unsafe-inline'"], // Allow inline event handlers (onclick, etc)
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'https:']
+    }
+  },
+  hsts: {
+    maxAge: 31536000, // 1 year
+    includeSubDomains: true,
+    preload: true
+  }
+}));
+
+// === MIDDLEWARE - PENTING: Urutan middleware penting! ===
+// 2. CORS untuk admin panel / frontend
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean);
+app.use(cors({
+  origin: function (origin, callback) {
+    if (!origin || allowedOrigins.length === 0) return callback(null, true);
+    if (allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error('Origin not allowed by CORS'));
+  },
+  credentials: true
+}));
+
+// 3. Parse JSON body dari request SEBELUM routing
+// Capture raw body buffer for webhook signature verification
+app.use(express.json({
+  verify: (req, res, buf /*, encoding */) => {
+    try {
+      req.rawBody = buf;
+    } catch (e) {
+      // ignore
+    }
+  }
+}));
+
+// 3.5. Serve static files (admin panel HTML)
+app.use(express.static(path.join(__dirname, '..')));
+
+// 3. Global rate limit (apply ke semua request)
+// Config dari env atau default
+const rateLimitWindow = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000', 10);
+const rateLimitMax = parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '100', 10);
+app.use(rateLimitMiddleware(rateLimitMax, rateLimitWindow));
+
+// 4. Auth endpoint (PUBLIC - tidak perlu token)
+app.use('/auth', createAuthRoute());
+
+// === INITIALIZE WHATSAPP PROVIDER ===
+let provider = new MockWhatsAppProvider();
+
+const isWatiMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati') ||
+  String(process.env.WHATSAPP_PROVIDER || '').toLowerCase() === 'wati';
+
+if (process.env.WHATSAPP_PROVIDER === 'business') {
+  const { WhatsAppBusinessProvider } = require('./providers/whatsappBusinessProvider');
+  
+  if (!process.env.WHATSAPP_API_KEY || !process.env.WHATSAPP_PHONE_NUMBER_ID) {
+    logger.error('[Server] ✗ WhatsApp Business API: Missing credentials (API_KEY or PHONE_NUMBER_ID)');
+    logger.warn('[Server] Falling back to Mock provider');
+  } else {
+    provider = new WhatsAppBusinessProvider(
+      process.env.WHATSAPP_API_KEY,
+      process.env.WHATSAPP_PHONE_NUMBER_ID,
+      process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
+    );
+    
+    // Setup webhook untuk incoming messages
+    // - Meta Cloud API uses POST /webhook
+    // - WATI should use POST /wati/webhook and forward internally to /provider/webhook
+    if (!isWatiMode) {
+      const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'default_verify_token';
+      provider.setupWebhook(app, verifyToken);
+    } else {
+      logger.info('[Server] WATI mode detected: skipping /webhook (Meta) handler; using /wati/webhook');
+    }
+    
+    logger.info('[Server] ✓ WhatsApp Provider: Business API (production)');
+  }
+} else {
+  logger.info('[Server] WhatsApp Provider: Mock (development)');
+}
+
+// Forward provider 'message' events to internal /provider/webhook so
+// incoming messages (from providers that emit events) are processed by the app flow.
+// In WATI mode, inbound should come ONLY via /wati/webhook to avoid double-processing.
+const enableProviderForwarder = !isWatiMode || String(process.env.ENABLE_PROVIDER_FORWARDER || '').toLowerCase() === 'true';
+if (enableProviderForwarder && !provider.__providerForwarderAttached) {
+  provider.__providerForwarderAttached = true;
+  provider.on('message', async (msg) => {
+    try {
+      const axios = require('axios');
+      const internalPort = process.env.PORT || 4000;
+      await axios.post(`http://localhost:${internalPort}/provider/webhook`, {
+        chatId: msg.chatId,
+        text: msg.text,
+        messageId: msg.messageId,
+        ts: msg.ts
+      });
+    } catch (e) {
+      logger.error({ err: e.message }, '[ProviderForward] error forwarding incoming message');
+    }
+  });
+}
+
+// Mount router provider dengan injection adapter
+// Endpoint: POST /provider/webhook
+app.use('/provider', providerRouterFactory(provider));
+
+// Simple WATI-only webhook (no Meta/Graph API). Mount at /wati/webhook
+app.use('/wati', watiWebhookRouter);
+
+// Compatibility: many WATI setups point the callback to `/webhook`.
+// In WATI mode we also accept `/webhook` as an alias so inbound messages
+// are not dropped silently.
+if (isWatiMode) {
+  app.use('/', watiWebhookRouter);
+  logger.info('[Server] WATI mode: accepting inbound webhooks at /wati/webhook and /webhook');
+}
+
+// Mount admin routes dengan JWT verification
+// Endpoint: /admin/* (semua admin endpoint harus punya token)
+const adminRateLimitMax = parseInt(process.env.RATE_LIMIT_ADMIN_MAX_REQUESTS || '50', 10);
+app.use('/admin', verifyToken, adminRateLimitMiddleware(adminRateLimitMax, rateLimitWindow), adminRouterFactory(provider));
+
+// === BROADCAST SCHEDULER ===
+// Jalankan background scheduler untuk memproses broadcast terjadwal
+const broadcastScheduler = new BroadcastScheduler(provider, 10000); // check setiap 10 detik
+const disableScheduler =
+  String(process.env.DISABLE_BROADCAST_SCHEDULER || 'false').toLowerCase() === 'true' ||
+  String(process.env.NODE_ENV || '').toLowerCase() === 'test' ||
+  Boolean(process.env.JEST_WORKER_ID);
+
+if (!disableScheduler) {
+  broadcastScheduler.start();
+}
+
+// === ERROR HANDLING MIDDLEWARE ===
+app.use((err, req, res, next) => {
+  logger.error({ err }, '[Error Handler]');
+  res.status(err.status || 500).send({
+    error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message
+  });
+});
+
+// Jalankan server
+const PORT = process.env.PORT || 4000;
+const server = app.listen(PORT, async () => {
+  logger.info({ port: PORT, env: process.env.NODE_ENV || 'development' }, '[Server] Listening');
+
+  // Initialize Redis untuk rate limiting (optional)
+  await initializeRedis();
+});
+
+// === Mode development: helper untuk simulasi pesan masuk ===
+// Endpoint: POST /_simulate  { chatId, text }
+// - Memudahkan pengujian tanpa integrasi WhatsApp nyata.
+if (process.env.NODE_ENV !== 'production') {
+  app.post('/_simulate', (req, res) => {
+    try {
+      const { chatId, text } = req.body;
+      if (!chatId || !text) {
+        return res.status(400).send({ error: 'chatId dan text wajib diisi' });
+      }
+      // Memicu event 'message' pada provider mock
+      provider.simulateIncoming(chatId, text);
+      res.send({ ok: true });
+    } catch (err) {
+      logger.error({ err }, 'Error di /_simulate');
+      res.status(500).send({ error: err.message });
+    }
+  });
+}
+
+// === Graceful shutdown ===
+process.on('SIGINT', async () => {
+  logger.info('[Server] Shutting down gracefully...');
+  broadcastScheduler.stop();
+  
+  // Close Redis connection
+  await closeRedis();
+
+  try {
+    await disconnectPrisma();
+  } catch (err) {
+    logger.error({ err }, '[Prisma] Error during shutdown');
+  }
+
+  server.close(() => {
+    logger.info('[Server] Server closed');
+    process.exit(0);
+  });
+});
+
+// Handle unhandled promise rejections
+process.on('unhandledRejection', (reason, promise) => {
+  logger.error({ reason, promise }, '[Error] Unhandled Rejection');
+});
+

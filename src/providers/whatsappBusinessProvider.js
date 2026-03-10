@@ -1,0 +1,558 @@
+const { WhatsAppProvider } = require('./whatsappProvider');
+const crypto = require('crypto');
+
+/**
+ * WhatsApp Business API Provider (Meta Cloud API)
+ * Implementasi lengkap untuk menghubungkan bot ke WhatsApp Business Account
+ * 
+ * Setup:
+ * 1. Buat app di developers.facebook.com
+ * 2. Setup WhatsApp Business Account
+ * 3. Generate Access Token
+ * 4. Tentukan Phone Number ID
+ * 5. Setup webhook dengan verify token
+ */
+class WhatsAppBusinessProvider extends WhatsAppProvider {
+  constructor(apiKey, phoneNumberId, businessAccountId) {
+    super();
+    this.apiKey = apiKey;
+    this.phoneNumberId = phoneNumberId;
+    this.businessAccountId = businessAccountId;
+    this.apiVersion = 'v18.0'; // WhatsApp Cloud API version
+    this.baseUrl = 'https://graph.facebook.com'; // WhatsApp API endpoint
+    this.messageQueue = []; // Queue untuk rate limiting
+    this.retryCount = 0;
+    this.maxRetries = 3;
+    // Anti-looping: simpan messageId yang sudah pernah diproses
+    this.seenMessageIds = new Set();
+    // Anti-looping tambahan: simpan pesan terakhir per chat (text + timestamp)
+    this.lastIncomingByChat = new Map();
+  }
+
+  /**
+   * Kirim pesan text ke WhatsApp
+   */
+  async sendMessage(chatId, message, options = {}) {
+    try {
+      if (!this.apiKey || !this.phoneNumberId) {
+        console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
+        throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
+      }
+
+      const isWati = (process.env.WHATSAPP_API_ENDPOINT || '').includes('wati');
+
+      console.log(`[WhatsAppBusiness] Mengirim ke ${chatId}: ${message.substring(0, 120)}...`);
+
+      if (isWati) {
+        const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
+        // Berdasarkan API Docs WATI: POST /{tenantId}/api/v1/sendSessionMessage/{whatsappNumber}
+        // Dari error "message text can not be empty", WATI tampaknya
+        // mengharapkan teks dikirim sebagai query param `messageText`,
+        // bukan di body JSON.
+        const encoded = encodeURIComponent(message || '');
+        const url = `${watiHost}/api/v1/sendSessionMessage/${chatId}?messageText=${encoded}`;
+        const payload = null;
+
+        try {
+          const resp = await this.makeRequest('POST', url, payload, 0, { Authorization: `Bearer ${this.apiKey}` });
+          console.log('[WhatsAppBusiness] WATI raw response:', JSON.stringify(resp));
+          const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
+          console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WATI ${url}. ID: ${messageId}`);
+          this.emit('sent', { chatId, message, ts: Date.now(), messageId, status: 'sent' });
+          return { success: true, messageId };
+        } catch (err) {
+          console.error('[WhatsAppBusiness] WATI send failed:', err.message || err);
+          throw err;
+        }
+      }
+
+      // Default: Meta Graph API
+      const url = `${this.baseUrl}/${this.apiVersion}/${this.phoneNumberId}/messages`;
+      const payload = {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: chatId,
+        type: 'text',
+        text: {
+          preview_url: options.previewUrl !== false,
+          body: message
+        }
+      };
+
+      const response = await this.makeRequest('POST', url, payload);
+      const messageId = response.messages?.[0]?.id;
+
+      console.log(`[WhatsAppBusiness] ✓ Pesan terkirim. ID: ${messageId}`);
+
+      this.emit('sent', {
+        chatId,
+        message,
+        ts: Date.now(),
+        messageId,
+        status: 'sent'
+      });
+
+      return { success: true, messageId };
+    } catch (err) {
+      console.error('[WhatsAppBusiness] ✗ Error mengirim:', err.message || err);
+      this.emit('error', { chatId, error: err.message || err });
+      throw err;
+    }
+    }
+
+  /**
+   * Kirim generic template message
+  async sendTemplate(chatId, templateName, variables = {}) {
+    try {
+      const url = `${this.baseUrl}/${this.apiVersion}/${this.phoneNumberId}/messages`;
+      const payload = {
+        messaging_product: 'whatsapp',
+        to: chatId,
+        type: 'template',
+        template: {
+          name: templateName,
+          language: { code: 'id' }
+        }
+      };
+
+      if (Object.keys(variables).length > 0) {
+        payload.template.components = [{
+          type: 'body',
+          parameters: Object.values(variables).map(v => ({ type: 'text', text: String(v) }))
+        }];
+      }
+
+      console.log(`[WhatsAppBusiness] Mengirim template "${templateName}" ke ${chatId}`);
+      const response = await this.makeRequest('POST', url, payload);
+      
+      this.emit('sent', { 
+        chatId, 
+        template: templateName, 
+        messageId: response.messages?.[0]?.id 
+      });
+
+      return { success: true, messageId: response.messages?.[0]?.id };
+    } catch (err) {
+      console.error('[WhatsAppBusiness] Template Error:', err.message);
+      throw err;
+    }
+  }
+
+  /**
+   * Send interactive button message
+   */
+  async sendButtons(chatId, text, buttons) {
+    try {
+      const url = `${this.baseUrl}/${this.apiVersion}/${this.phoneNumberId}/messages`;
+      const payload = {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: chatId,
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          body: { text },
+          action: {
+            buttons: buttons.map((btn, idx) => ({
+              type: 'reply',
+              reply: {
+                id: `btn_${idx}`,
+                title: btn.label.substring(0, 20)
+              }
+            }))
+          }
+        }
+      };
+
+      const response = await this.makeRequest('POST', url, payload);
+      this.emit('sent', { chatId, buttons, messageId: response.messages?.[0]?.id });
+      return { success: true, messageId: response.messages?.[0]?.id };
+    } catch (err) {
+      console.error('[WhatsAppBusiness] Buttons Error:', err.message);
+      throw err;
+    }
+  }
+
+  /**
+   * General HTTP request helper dengan retry logic
+   */
+  async makeRequest(method, url, data = null, retryCount = 0, headersOverride = {}) {
+    try {
+      const options = {
+        method,
+        headers: {
+          'Authorization': `Bearer ${this.apiKey}`,
+          'Content-Type': 'application/json',
+          ...headersOverride
+        }
+      };
+
+      if (data) {
+        options.body = JSON.stringify(data);
+      }
+
+      const response = await fetch(url, options);
+      
+      if (response.status === 429) {
+        // Rate limited - retry dengan backoff
+        if (retryCount < this.maxRetries) {
+          const delay = Math.pow(2, retryCount) * 1000;
+          console.log(`[WhatsAppBusiness] Rate limited. Retry in ${delay}ms...`);
+          await new Promise(resolve => setTimeout(resolve, delay));
+          return this.makeRequest(method, url, data, retryCount + 1);
+        }
+      }
+
+      if (!response.ok) {
+        // Try to parse JSON body, otherwise fallback to text
+        let errorBody = null;
+        try {
+          errorBody = await response.json();
+        } catch (e) {
+          try { errorBody = await response.text(); } catch (_e) { errorBody = response.statusText; }
+        }
+        console.error('[WhatsAppBusiness API Error]', { status: response.status, body: errorBody });
+        throw new Error(JSON.stringify({ status: response.status, body: errorBody }));
+      }
+
+      return await response.json();
+    } catch (err) {
+      throw err;
+    }
+  }
+
+  /**
+   * Setup webhook untuk receive incoming messages
+   */
+  setupWebhook(app, verifyToken) {
+    console.log('[WhatsAppBusiness] Setting up webhook...');
+
+    /**
+     * GET /webhook - Verification dari Meta saat setup
+     * URL harus accessible dari internet (gunakan ngrok untuk dev)
+     */
+    app.get('/webhook', (req, res) => {
+      const mode = req.query['hub.mode'];
+      const token = req.query['hub.verify_token'];
+      const challenge = req.query['hub.challenge'];
+
+      console.log(`[WhatsAppBusiness] Webhook verification: mode=${mode}, token_match=${token === verifyToken}`);
+
+      if (mode === 'subscribe' && token === verifyToken) {
+        console.log('[WhatsAppBusiness] ✓ Webhook verified successfully');
+        res.status(200).send(challenge);
+      } else {
+        console.error('[WhatsAppBusiness] ✗ Webhook verification failed');
+        res.status(403).send('Forbidden');
+      }
+    });
+
+    /**
+     * POST /webhook - Receive messages dan status updates
+     */
+    app.post('/webhook', (req, res) => {
+      try {
+        const body = req.body;
+
+        // WATI integration: when WHATSAPP_API_ENDPOINT points to WATI, do not
+        // rely on HMAC `WHATSAPP_APP_SECRET`. Instead accept WATI-style token
+        // verification (header `x-wati-token` or query `token`) or the
+        // configured `WHATSAPP_WEBHOOK_VERIFY_TOKEN`. If none provided, accept
+        // in non-production but log a warning.
+        const isWatiWebhook = (process.env.WHATSAPP_API_ENDPOINT || '').includes('wati');
+
+        if (isWatiWebhook) {
+          const tokenHeader = req.headers['x-wati-token'] || req.headers['x-wati-signature'] || null;
+          const tokenParam = (req.query && (req.query.token || req.query.verify_token)) || null;
+          const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || null;
+          const apiKey = process.env.WHATSAPP_API_KEY || null;
+
+          if (tokenHeader && (tokenHeader === apiKey || tokenHeader === verifyToken)) {
+            console.log('[WhatsAppBusiness] ✓ WATI webhook accepted via header token');
+          } else if (tokenParam && (tokenParam === apiKey || tokenParam === verifyToken)) {
+            console.log('[WhatsAppBusiness] ✓ WATI webhook accepted via query token');
+          } else {
+            if (process.env.NODE_ENV === 'production') {
+              console.error('[WhatsAppBusiness] ✗ Missing valid WATI webhook token');
+              return res.status(403).send('Forbidden');
+            } else {
+              console.warn('[WhatsAppBusiness] Warning: No WATI webhook token provided — accepting in non-production');
+            }
+          }
+        } else {
+          // Default behavior for Meta/Cloud: verify HMAC if APP_SECRET provided
+          const signatureHeader = req.headers['x-hub-signature-256'] || req.headers['x-hub-signature'];
+          const appSecret = process.env.WHATSAPP_APP_SECRET;
+
+          if (appSecret) {
+            if (signatureHeader) {
+              try {
+                const raw = req.rawBody || Buffer.from(JSON.stringify(body));
+                const expected = 'sha256=' + crypto.createHmac('sha256', appSecret).update(raw).digest('hex');
+                const sigBuf = Buffer.from(signatureHeader);
+                const expBuf = Buffer.from(expected);
+                if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+                  console.error('[WhatsAppBusiness] ✗ Webhook signature mismatch');
+                  return res.status(403).send('Forbidden');
+                }
+              } catch (e) {
+                console.error('[WhatsAppBusiness] ✗ Signature verification error', e.message);
+                if (process.env.NODE_ENV === 'production') return res.status(403).send('Forbidden');
+              }
+            } else {
+              const tokenParam = (req.query && (req.query.token || req.query.verify_token)) || null;
+              const tokenHeader = req.headers['x-wati-token'] || req.headers['x-wati-signature'] || null;
+              if (tokenParam === appSecret || tokenHeader === appSecret) {
+                console.log('[WhatsAppBusiness] ✓ Webhook accepted via token fallback');
+              } else {
+                console.error('[WhatsAppBusiness] ✗ Missing signature header and token mismatch');
+                if (process.env.NODE_ENV === 'production') return res.status(403).send('Forbidden');
+              }
+            }
+          } else {
+            if (process.env.NODE_ENV === 'production') {
+              console.error('[WhatsAppBusiness] ✗ WHATSAPP_APP_SECRET not configured in production');
+              return res.status(403).send('Forbidden');
+            } else {
+              console.warn('[WhatsAppBusiness] Warning: WHATSAPP_APP_SECRET not set, skipping signature verification');
+            }
+          }
+        }
+        
+        // Acknowledge receipt immediately (Meta expects 200 OK within 5 seconds)
+        res.status(200).send('ok');
+
+        // If this is Meta/WhatsApp Cloud style payload, process as before.
+        if (body.object === 'whatsapp_business_account') {
+          const entries = body.entry || [];
+          entries.forEach(entry => {
+            const changes = entry.changes || [];
+            changes.forEach(change => {
+              // Handle incoming MESSAGES
+              if (change.field === 'messages') {
+                this.handleIncomingMessages(change.value);
+              }
+
+              // Handle MESSAGE STATUS UPDATES (read, delivered, sent, failed)
+              if (change.field === 'message_status') {
+                this.handleMessageStatus(change.value);
+              }
+            });
+          });
+          return;
+        }
+
+        // Fallback: detect WATI internal payload format (flat message object)
+        // Example body fields seen: id, whatsappMessageId, conversationId, text, senderName, senderPhone
+        if (body && (body.whatsappMessageId || body.id) && (body.text || body.type)) {
+          try {
+            console.log('[WhatsAppBusiness] Detected WATI payload format - mapping to internal message format');
+            const from = body.waId || body.senderPhone || body.senderPhoneNumber || body.from || body.senderId || body.sender || (body.messageContact && (body.messageContact.waId || body.messageContact.phone)) || null;
+
+            // Jika tidak ada nomor pengirim yang jelas, kemungkinan ini
+            // adalah event sistem / pesan keluar milik bot sendiri.
+            if (!from) {
+              console.log('[WhatsAppBusiness] WATI event tanpa sender - diabaikan');
+              return;
+            }
+
+            // Opsional: abaikan pesan yang jelas-jelas dikirim dari nomor bot
+            // sendiri (untuk mencegah looping). Set di .env:
+            // WHATSAPP_BOT_NUMBER=62821xxxxxxx
+            const botNumber = (process.env.WHATSAPP_BOT_NUMBER || '').replace(/\D/g, '');
+            const fromNormalized = String(from).replace(/\D/g, '');
+            if (botNumber && fromNormalized === botNumber) {
+              console.log('[WhatsAppBusiness] WATI event dari nomor bot sendiri - diabaikan');
+              return;
+            }
+            const text = typeof body.text === 'string' ? body.text : (body.messageText || body.text?.body || '');
+            const msgId = body.whatsappMessageId || body.id;
+            const ts = body.created ? (new Date(body.created).getTime()) : Date.now();
+
+            const messages = [{
+              from,
+              id: msgId,
+              timestamp: Math.floor((ts || Date.now()) / 1000),
+              type: body.type || (text ? 'text' : 'unknown'),
+              text: { body: text }
+            }];
+
+            const contacts = [{ profile: { name: body.senderName || (body.messageContact && body.messageContact.name) || body.sender || from || 'unknown' } }];
+
+            // Call handler with a shape similar to Meta change.value
+            this.handleIncomingMessages({ messages, contacts });
+            return;
+          } catch (e) {
+            console.error('[WhatsAppBusiness] Error mapping WATI payload:', e.message);
+            return;
+          }
+        }
+
+        console.log('[WhatsAppBusiness] Webhook: Not a WhatsApp event');
+
+        const entries = body.entry || [];
+        
+        entries.forEach(entry => {
+          const changes = entry.changes || [];
+          
+          changes.forEach(change => {
+            // Handle incoming MESSAGES
+            if (change.field === 'messages') {
+              this.handleIncomingMessages(change.value);
+            }
+            
+            // Handle MESSAGE STATUS UPDATES (read, delivered, sent, failed)
+            if (change.field === 'message_status') {
+              this.handleMessageStatus(change.value);
+            }
+          });
+        });
+
+      } catch (err) {
+        console.error('[WhatsAppBusiness] Webhook Error:', err.message);
+        // Jangan throw - just log. Meta akan retry jika dapat error.
+      }
+    });
+  }
+
+  /**
+   * Handle incoming messages dari WhatsApp
+   */
+  handleIncomingMessages(value) {
+    const messages = value.messages || [];
+    const contacts = value.contacts || [];
+
+    messages.forEach((msg, idx) => {
+      // Anti-looping: jika messageId sudah pernah diproses, abaikan
+      if (msg.id && this.seenMessageIds.has(msg.id)) {
+        console.log('[WhatsAppBusiness] Duplicate messageId diterima, diabaikan:', msg.id);
+        return;
+      }
+      if (msg.id) {
+        this.seenMessageIds.add(msg.id);
+        // Batasi ukuran set di memori
+        if (this.seenMessageIds.size > 1000) {
+          this.seenMessageIds.clear();
+        }
+      }
+
+      const from = msg.from;
+      const contact = contacts[idx]?.profile?.name || from;
+      const timestamp = parseInt(msg.timestamp) * 1000; // Convert to ms
+
+      console.log(`[WhatsAppBusiness] Incoming message from ${contact} (${from})`);
+
+      // Handle TEXT messages
+      if (msg.type === 'text') {
+        const text = msg.text.body;
+
+        // Anti-looping tambahan: jika dalam waktu singkat menerima
+        // pesan TEXT yang sama dari chatId yang sama, abaikan duplikat.
+        const prev = this.lastIncomingByChat.get(from);
+        if (prev && prev.text === text && Math.abs(timestamp - prev.ts) < 5000) {
+          console.log('[WhatsAppBusiness] Duplicate text dalam window 5s, diabaikan:', { from, text });
+          return;
+        }
+        this.lastIncomingByChat.set(from, { text, ts: timestamp });
+
+        console.log(`[WhatsAppBusiness] Text: ${text}`);
+        this.emit('message', { 
+          chatId: from, 
+          text, 
+          contact, 
+          ts: timestamp,
+          messageId: msg.id,
+          type: 'text'
+        });
+      }
+
+      // Handle BUTTON replies
+      if (msg.type === 'button') {
+        const text = msg.button.text;
+        console.log(`[WhatsAppBusiness] Button reply: ${text}`);
+        this.emit('message', { 
+          chatId: from, 
+          text, 
+          contact, 
+          ts: timestamp,
+          messageId: msg.id,
+          type: 'button_reply'
+        });
+      }
+
+      // Handle INTERACTIVE list replies
+      if (msg.type === 'interactive') {
+        const reply = msg.interactive.list_reply || msg.interactive.button_reply;
+        if (reply) {
+          const text = reply.title || reply.id;
+          console.log(`[WhatsAppBusiness] Interactive reply: ${text}`);
+          this.emit('message', { 
+            chatId: from, 
+            text, 
+            contact, 
+            ts: timestamp,
+            messageId: msg.id,
+            type: 'interactive_reply'
+          });
+        }
+      }
+
+      // Handle MEDIA (image, video, audio, document)
+      if (['image', 'video', 'audio', 'document'].includes(msg.type)) {
+        console.log(`[WhatsAppBusiness] Media received: ${msg.type}`);
+        this.emit('message', { 
+          chatId: from, 
+          text: `[${msg.type.toUpperCase()}]`, 
+          contact, 
+          ts: timestamp,
+          messageId: msg.id,
+          type: msg.type,
+          media: msg[msg.type]
+        });
+      }
+    });
+  }
+
+  /**
+   * Handle message status updates
+   */
+  handleMessageStatus(value) {
+    const statuses = value.statuses || [];
+
+    statuses.forEach(status => {
+      console.log(`[WhatsAppBusiness] Status: ${status.status} for message ${status.id} (recipient: ${status.recipient_id})`);
+      
+      this.emit('status', {
+        messageId: status.id,
+        chatId: status.recipient_id,
+        status: status.status, // sent, delivered, read, failed
+        timestamp: status.timestamp
+      });
+    });
+  }
+
+  /**
+   * Check WhatsApp API connection
+   */
+  async healthCheck() {
+    try {
+      if (!this.apiKey || !this.phoneNumberId) {
+        return { healthy: false, error: 'WhatsApp API not configured' };
+      }
+
+      const url = `${this.baseUrl}/${this.apiVersion}/${this.phoneNumberId}`;
+      const response = await this.makeRequest('GET', url);
+      
+      return { 
+        healthy: true, 
+        phoneNumberId: this.phoneNumberId,
+        displayPhoneNumber: response.display_phone_number,
+        verifiedName: response.verified_name
+      };
+    } catch (err) {
+      return { healthy: false, error: err.message };
+    }
+  }
+}
+
+module.exports = { WhatsAppBusinessProvider };

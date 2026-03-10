@@ -1,0 +1,3528 @@
+const express = require('express');
+const router = express.Router();
+const prisma = require('../db');
+const logger = require('../logger');
+const fs = require('fs');
+const path = require('path');
+const { handleFSM, upsertSession } = require('../engine/fsm');
+const { query: ragQuery } = require('../engine/ragEngine');
+const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
+const { webSearchFallbackAnswer } = require('../engine/webSearchFallback');
+const { sanitizeWhatsappText } = require('../utils/textSanitizer');
+
+const HAS_BUNDLED_RAG_INDEX = (() => {
+  try {
+    const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+    const st = fs.statSync(p);
+    return st && st.isFile() && st.size > 1024;
+  } catch (e) {
+    return false;
+  }
+})();
+
+// Catatan: Untuk alur ini kita sengaja TIDAK menggunakan
+// - Rule-based keyword reply (replyEngine)
+// - AI generatif umum tanpa konteks RAG
+// Supaya jawaban bot sebisa mungkin hanya bersandar pada
+// data training (RAG) + fallback message.
+
+// expecting body: { chatId, text }
+module.exports = function (provider) {
+  // provider is injected (adapter)
+
+  // Idempotency guard: prevent double-processing the same inbound WA message.
+  // (Useful if upstream retries webhooks or if any listener is accidentally attached twice.)
+  const seenInboundMessageIds = new Map(); // messageId -> firstSeenAt(ms)
+  const INBOUND_ID_TTL_MS = parseInt(process.env.INBOUND_ID_TTL_MS || String(10 * 60 * 1000), 10); // default 10m
+  const INBOUND_ID_MAX = parseInt(process.env.INBOUND_ID_MAX || '5000', 10);
+
+  // Fallback dedup for systems that don't provide stable messageId.
+  // Keyed by chatId+text for a short time window.
+  const lastInboundByChat = new Map(); // chatId -> { norm, ts, inboundTs }
+  const INBOUND_TEXT_WINDOW_MS = parseInt(process.env.INBOUND_TEXT_WINDOW_MS || '5000', 10); // default 5s
+
+  // Stronger fallback dedup when upstream provides a timestamp but no stable messageId.
+  // Keyed by chatId+normalizedText+inboundTs with TTL so late retries won't create extra replies.
+  const seenInboundKeys = new Map(); // key -> firstSeenAt(ms)
+  const INBOUND_KEY_TTL_MS = parseInt(process.env.INBOUND_KEY_TTL_MS || String(10 * 60 * 1000), 10); // default 10m
+  const INBOUND_KEY_MAX = parseInt(process.env.INBOUND_KEY_MAX || '10000', 10);
+
+  // Protect against late delivery of older messages (can cause replies that look "not synced").
+  // If an inbound event has a timestamp older than the last accepted timestamp for that chat,
+  // we ignore it.
+  const lastInboundTsByChat = new Map(); // chatId -> lastAcceptedTs(ms)
+  const STALE_TOLERANCE_MS = parseInt(process.env.INBOUND_STALE_TOLERANCE_MS || '1500', 10);
+
+  // Outgoing dedup: prevent sending the exact same bot text twice in a short window.
+  // This protects against double webhook delivery / parallel processing.
+  const lastOutboundByChat = new Map(); // chatId -> { text, ts }
+  const OUTBOUND_TEXT_WINDOW_MS = parseInt(process.env.OUTBOUND_TEXT_WINDOW_MS || '5000', 10); // default 5s
+
+  function normalizeTextForDedup(value) {
+    return String(value || '')
+      .replace(/\u200B/g, '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      // strip common markdown markers that frequently differ between runs
+      .replace(/[\*\_\~\`]+/g, '')
+      .trim()
+      .toLowerCase();
+  }
+
+  function rememberInboundId(messageId) {
+    const now = Date.now();
+    seenInboundMessageIds.set(messageId, now);
+    if (seenInboundMessageIds.size > INBOUND_ID_MAX) {
+      // Best-effort pruning: delete oldest entries until within limit.
+      const entries = Array.from(seenInboundMessageIds.entries()).sort((a, b) => a[1] - b[1]);
+      const overflow = entries.length - INBOUND_ID_MAX;
+      for (let i = 0; i < overflow; i++) {
+        seenInboundMessageIds.delete(entries[i][0]);
+      }
+    }
+  }
+
+  function hasSeenInboundId(messageId) {
+    const now = Date.now();
+    const ts = seenInboundMessageIds.get(messageId);
+    if (!ts) return false;
+    if (now - ts > INBOUND_ID_TTL_MS) {
+      seenInboundMessageIds.delete(messageId);
+      return false;
+    }
+    return true;
+  }
+
+  function rememberInboundKey(key) {
+    const now = Date.now();
+    seenInboundKeys.set(key, now);
+    if (seenInboundKeys.size > INBOUND_KEY_MAX) {
+      const entries = Array.from(seenInboundKeys.entries()).sort((a, b) => a[1] - b[1]);
+      const overflow = entries.length - INBOUND_KEY_MAX;
+      for (let i = 0; i < overflow; i++) {
+        seenInboundKeys.delete(entries[i][0]);
+      }
+    }
+  }
+
+  function hasSeenInboundKey(key) {
+    const now = Date.now();
+    const ts = seenInboundKeys.get(key);
+    if (!ts) return false;
+    if (now - ts > INBOUND_KEY_TTL_MS) {
+      seenInboundKeys.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function isOutOfScopeTechnicalQuestion(text) {
+    const t = String(text || '').toLowerCase();
+
+    // Cases like: "tidak looping tapi ada 2 pesan yang sama"
+    if (/(looping|loop\b|dobel|double|duplicate)/i.test(t)) return true;
+    if (/(\b2\s*pesan\b|\bdua\s+pesan\b|pesan\s+(yang\s+)?sama|terkirim\s*2|kirim\s*2)/i.test(t)) return true;
+
+    // Technical/system keywords (only treat as out-of-scope if it's about bot/WA system)
+    const hasTech = /(webhook|ngrok|server|endpoint|api|token|credential|docker|prisma|supabase|error|bug|logs?)/i.test(t);
+    const hasBotContext = /(\bbot\b|chatbot|whatsapp|wa\b)/i.test(t);
+    if (hasTech && hasBotContext) return true;
+
+    return false;
+  }
+
+  function looksLikeNumericWelcomeMenu(message) {
+    const raw = String(message || '');
+    if (!raw.trim()) return false;
+
+    const m = raw
+      // Convert keycap digit emoji (e.g. 1️⃣) into plain digit.
+      .replace(/([0-9])\uFE0F?\u20E3/g, '$1');
+
+    // Heuristic: contains multiple numbered option lines (common menu formats):
+    // - "1) Label" / "1. Label" / "1: Label" / "1 - Label"
+    // - "1 Label" (punctuation omitted)
+    const lines = m.split(/\r?\n/);
+    const optionNums = [];
+    let optionLines = 0;
+    for (const l of lines) {
+      const s = String(l || '');
+      const mm = s.match(/^\s*(\d{1,2})\s*(?:[\)\.:\-])?\s+\S+/);
+      if (mm) {
+        optionLines += 1;
+        const n = parseInt(mm[1], 10);
+        if (Number.isFinite(n)) optionNums.push(n);
+      }
+    }
+    const maxOption = optionNums.length ? Math.max(...optionNums) : 0;
+
+    // Many welcome menus also include an explicit instruction (but we can't rely on it).
+    const hasInstruction = /(pilih|silakan|sila)\s+.*(angka|nomor)|ketik\s+angka|balas\s+angka/i.test(m);
+
+    // Avoid misclassifying smaller prompts (e.g. PMB submenu 1-4) as the main welcome menu.
+    // Treat as welcome menu only when it looks like a larger top-level menu (typically 1-6/7).
+    if (optionLines >= 5) return true;
+    if (optionLines >= 4 && maxOption >= 5) return true;
+    if (optionLines >= 3 && hasInstruction && maxOption >= 5) return true;
+    return false;
+  }
+
+  function getNumericMenuSelection(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+
+    // Accept common WhatsApp reply variants like:
+    // - "1" / "1." / "1)" / "1 -"
+    // - "1 ya" / "1 ok" / "1 kak"
+    // But avoid matching normal questions that merely contain a number.
+    const normalized = raw
+      .toLowerCase()
+      // Convert keycap digit emoji (e.g. 1️⃣) into plain digit.
+      .replace(/([0-9])\uFE0F?\u20E3/g, '$1')
+      .trim();
+
+    // Allow up to 3 short suffix words after the number.
+    const m = normalized.match(/^\s*(\d{1,2})\s*(?:[\)\.:\-])?\s*(?:(?:ya|iya|ok|oke|okay|sip|siap|kak|admin|cs)\b\s*){0,3}$/i);
+    if (!m) return null;
+
+    const n = parseInt(m[1], 10);
+    if (!Number.isFinite(n)) return null;
+    return n;
+  }
+
+  function parseNumberedOptionsFromBotMessage(message) {
+    const raw = String(message || '');
+    if (!raw.trim()) return {};
+
+    const lines = raw.split(/\r?\n/);
+    const options = {};
+    let current = null;
+
+    for (const lineRaw of lines) {
+      const line = String(lineRaw || '')
+        // Convert keycap digit emoji (e.g. 1️⃣) into plain digit.
+        .replace(/([0-9])\uFE0F?\u20E3/g, '$1')
+        .trim();
+      if (!line) continue;
+
+      const m = line.match(/^\s*(\d{1,2})\s*[\)\.]\s*(.+)\s*$/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n)) {
+          current = n;
+          options[current] = String(m[2] || '').trim();
+        }
+        continue;
+      }
+
+      const m2 = line.match(/^\s*(\d{1,2})\s*[:\-]\s*(.+)\s*$/);
+      if (m2) {
+        const n = parseInt(m2[1], 10);
+        if (Number.isFinite(n)) {
+          current = n;
+          options[current] = String(m2[2] || '').trim();
+        }
+        continue;
+      }
+
+      // Also accept simple forms like:
+      // "5 Lokasi Kampus" or "6 Konsultasi dengan Admin"
+      // (common when using keycap emoji or when punctuation is omitted).
+      const m3 = line.match(/^\s*(\d{1,2})\s+(.+)\s*$/);
+      if (m3) {
+        const n = parseInt(m3[1], 10);
+        const rest = String(m3[2] || '').trim();
+        if (Number.isFinite(n) && rest) {
+          current = n;
+          options[current] = rest;
+        }
+        continue;
+      }
+
+      if (current && options[current]) {
+        if (/^(atau|or)\s*$/i.test(line)) continue;
+        options[current] = `${options[current]} ${line}`.trim();
+      }
+    }
+
+    return options;
+  }
+
+  function augmentProgramStudyAnswer(answer) {
+    const base = String(answer || '').trim();
+    if (!base) return base;
+
+    const t = base.toLowerCase();
+    const hasSI = /sistem\s+informasi/i.test(t);
+    const hasTI = /teknologi\s+informasi/i.test(t);
+    const hasBD = /bisnis\s+digital/i.test(t);
+    const hasSK = /sistem\s+komputer/i.test(t);
+
+    // If answer already enumerates all common S1 programs, keep as-is.
+    if (hasSI && hasTI && hasBD && hasSK) return base;
+
+    // Avoid duplicating if the answer already contains a similar “pilihan prodi” section.
+    if (/pilihan\s+prodi|program\s+studi\s+s1/i.test(t)) return base;
+
+    return (
+      base +
+      '\n\n' +
+      'Catatan (untuk pendaftaran S1 di sistem PMB kami), pilihan prodi yang tersedia adalah:\n' +
+      '- Sistem Informasi\n' +
+      '- Teknologi Informasi\n' +
+      '- Bisnis Digital\n' +
+      '- Sistem Komputer'
+    );
+  }
+
+  async function detectProgramsFromTrainingViaProbes(ragQueryFn) {
+    const probes = [
+      {
+        key: 'SI',
+        label: 'Sistem Informasi (SI)',
+        probe: 'PROGRAM STUDI SISTEM INFORMASI',
+        re: /(PROGRAM\s*STUDI\s*)?SISTEM\s*INFORMASI|SISTEMINFORMASI/i
+      },
+      {
+        key: 'TI',
+        label: 'Teknologi Informasi (TI)',
+        probe: 'PROGRAM STUDI TEKNOLOGI INFORMASI',
+        re: /(PROGRAM\s*STUDI\s*)?TEKNOLOGI\s*INFORMASI|TEKNOLOGIINFORMASI/i
+      },
+      {
+        key: 'BD',
+        label: 'Bisnis Digital (BD)',
+        probe: 'PROGRAM STUDI BISNIS DIGITAL',
+        re: /(PROGRAM\s*STUDI\s*)?BISNIS\s*DIGITAL|BISNISDIGITAL/i
+      },
+      {
+        key: 'SK',
+        label: 'Sistem Komputer (SK)',
+        probe: 'PROGRAM STUDI SISTEM KOMPUTER',
+        re: /(PROGRAM\s*STUDI\s*)?SISTEM\s*KOMPUTER|SISTEMKOMPUTER/i
+      }
+    ];
+
+    const found = [];
+    const evidence = {};
+
+    for (const p of probes) {
+      try {
+        const r = await ragQueryFn(p.probe, 10, { answerQuestion: p.probe, minScore: 0 });
+        const contexts = (r && Array.isArray(r.contexts)) ? r.contexts : [];
+        const hit = contexts.find((c) => p.re.test(String(c && c.chunk ? c.chunk : '')));
+        if (hit) {
+          found.push(p);
+          evidence[p.key] = {
+            trainingId: hit.trainingId || null,
+            score: (typeof hit.score === 'number' ? hit.score : null)
+          };
+        }
+      } catch (e) {
+        // ignore probe failures; we can fall back to the generic answer
+      }
+    }
+
+    return { found, evidence };
+  }
+
+  async function detectNonS1ProgramsFromTrainingViaProbes(ragQueryFn) {
+    const probes = [
+      {
+        key: 'D3_MI',
+        label: 'Manajemen Informatika (D3/Diploma)',
+        probe: 'PROGRAM STUDI MANAJEMEN INFORMATIKA',
+        re: /(PROGRAM\s*STUDI\s*)?MANAJEMEN\s*INFORMATIKA|MANAJEMENINFORMATIKA|INFORMATIC\s*DIPLOMA/i
+      },
+      {
+        key: 'S2',
+        label: 'Pascasarjana (S2) (prodi spesifik tidak terlihat jelas)',
+        probe: 'PASCASARJANA',
+        re: /pascasarjana|\bs2\b|magister|master/i
+      }
+    ];
+
+    const found = [];
+    for (const p of probes) {
+      try {
+        const r = await ragQueryFn(p.probe, 10, { answerQuestion: p.probe, minScore: 0 });
+        const contexts = (r && Array.isArray(r.contexts)) ? r.contexts : [];
+        const hit = contexts.find((c) => p.re.test(String(c && c.chunk ? c.chunk : '')));
+        if (hit) found.push(p);
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    return { found };
+  }
+
+  function looksLikeNumberedChoicePrompt(message) {
+    const m = String(message || '');
+    if (!m.trim()) return false;
+
+    // Must contain an instruction/question indicating the user should pick an option.
+    const hasInstruction = /(mau\s+pilih|pilih\s+yang\s+mana|pilih\s+opsi|pilih\s+nomor|ketik\s+angka|balas\s+angka|sebutkan\s+angka|anda\s+mau\s+(saya\s+)?(hitungkan|jelaskan)|yang\s+mana\?)/i.test(m);
+    if (!hasInstruction) return false;
+
+    // Must have at least 2 numbered options.
+    const numberedLines = (m.match(/\n\s*\d+\s*[\)\.]|\n\s*\d+\s*[\-:]|\n\s*\d+\s*[\uFE0F\u20E3]/g) || []).length;
+    return numberedLines >= 2;
+  }
+
+  function getLastBotMessageFromSessionData(sessionData) {
+    try {
+      const messages = sessionData && Array.isArray(sessionData.messages) ? sessionData.messages : [];
+      if (!messages.length) return '';
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        if (m && m.direction === 'bot' && String(m.message || '').trim()) {
+          return String(m.message || '').trim();
+        }
+      }
+      return '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  async function getLastBotMessage(sessionData, chatId) {
+    const fromSession = getLastBotMessageFromSessionData(sessionData);
+    if (fromSession) return fromSession;
+    try {
+      const prior = await getChatMessages(chatId);
+      if (!Array.isArray(prior) || prior.length === 0) return '';
+      for (let i = prior.length - 1; i >= 0; i--) {
+        const m = prior[i];
+        if (m && m.direction === 'bot' && String(m.message || '').trim()) {
+          return String(m.message || '').trim();
+        }
+      }
+      return '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  const NUMERIC_MENU_MAP = {
+    1: {
+      label: 'Informasi Penerimaan Mahasiswa Baru (PMB)',
+      ragQuestion: 'Jelaskan informasi Penerimaan Mahasiswa Baru (PMB) ITB STIKOM Bali: alur pendaftaran, syarat/berkas, jadwal (jika ada), dan kontak/kanal pendaftaran (jika ada).'
+    },
+    2: {
+      label: 'Program Studi & Akreditasi',
+      ragQuestion:
+        'Sebutkan program studi yang tersedia di ITB STIKOM Bali.' +
+        '\nFokus utama: program studi S1 berikut (sebutkan semuanya jika tersedia):' +
+        '\n- Sistem Informasi (SI)' +
+        '\n- Teknologi Informasi (TI)' +
+        '\n- Bisnis Digital (BD)' +
+        '\n- Sistem Komputer (SK)' +
+        '\nJika juga memuat D3/Diploma atau S2/Pascasarjana, sebutkan terpisah.' +
+        '\nJika ada akreditasi yang tertulis, sebutkan. Jika tidak ada, tulis "akreditasi tidak tercantum".'
+    },
+    3: {
+      label: 'Biaya Pendidikan & Skema Pembayaran',
+      ragQuestion: 'Jelaskan rincian biaya pendidikan ITB STIKOM Bali (pendaftaran, DPP, biaya per semester, komponen awal masuk) dan skema pembayaran/cicilan (jika ada).'
+    },
+    4: {
+      label: 'Beasiswa yang Tersedia',
+      ragQuestion: 'Jelaskan beasiswa/potongan yang tersedia di ITB STIKOM Bali (misalnya potongan DPP/potongan per gelombang) dan syarat singkatnya (jika ada).'
+    },
+    5: {
+      label: 'Fasilitas & Lingkungan Kampus',
+      ragQuestion: 'Jelaskan fasilitas kampus dan lingkungan kampus ITB STIKOM Bali.'
+    },
+    6: {
+      label: 'Prospek Karier Lulusan',
+      ragQuestion: 'Jelaskan prospek karier lulusan ITB STIKOM Bali.'
+    }
+    // 7 handled as admin handover
+  };
+
+  function resolveWelcomeMenuLabel(sessionData, welcomeSettingValue, selection) {
+    if (!selection) return '';
+
+    const lastBot = getLastBotMessageFromSessionData(sessionData);
+    let source = '';
+    if (lastBot && looksLikeNumericWelcomeMenu(lastBot)) source = lastBot;
+    else if (!lastBot && welcomeSettingValue && looksLikeNumericWelcomeMenu(welcomeSettingValue)) source = welcomeSettingValue;
+    else return '';
+
+    const opts = parseNumberedOptionsFromBotMessage(source);
+    const label = opts && opts[selection] ? String(opts[selection]).trim() : '';
+    return label;
+  }
+
+  function labelLooksLikeAdminHandover(label) {
+    const t = String(label || '').toLowerCase();
+    return /(konsultasi|admin|cs|customer\s*service|hubungi\s+admin|bicara\s+dengan\s+admin)/i.test(t);
+  }
+
+  function labelLooksLikeCampusLocation(label) {
+    const t = String(label || '').toLowerCase();
+    return /(lokasi|alamat|denpasar|renon|jimbaran|abiansemal|kampus\s+(denpasar|jimbaran|abiansemal|renon))/i.test(t);
+  }
+
+  function inferWelcomeMenuEffectiveSelectionFromLabel(label) {
+    const t = String(label || '').toLowerCase().trim();
+    if (!t) return null;
+    if (labelLooksLikeAdminHandover(t)) return 'handover';
+    if (labelLooksLikeCampusLocation(t)) return 'location';
+
+    // 1) PMB
+    if (/(\bpmb\b|penerimaan\s+mahasiswa\s+baru|mahasiswa\s+baru)/i.test(t)) return 1;
+
+    // 2) Prodi/Akreditasi
+    if (/(program\s+studi|\bprodi\b|akreditasi)/i.test(t)) return 2;
+
+    // 3) Biaya
+    if (/(biaya|pembayaran|skema\s+pembayaran|cicil|cicilan|uang\s+kuliah)/i.test(t)) return 3;
+
+    // 4) Beasiswa
+    if (/(beasiswa|potongan|diskon)/i.test(t)) return 4;
+
+    // 5) Fasilitas
+    if (/(fasilitas|lingkungan\s+kampus)/i.test(t)) return 5;
+
+    // 6) Karier
+    if (/(karier|karir|lulusan|prospek)/i.test(t)) return 6;
+
+    return null;
+  }
+
+  function contextsLookRelevantForMenu(selection, contexts) {
+    if (!Array.isArray(contexts) || contexts.length === 0) return false;
+    const joined = contexts.map(c => String(c && c.chunk ? c.chunk : '')).join('\n').toLowerCase();
+    if (!joined.trim()) return false;
+
+    if (selection === 5) {
+      // Keep this strict: do NOT accept generic words like "kampus" (it causes location-only
+      // contexts to be treated as facilities).
+      return /(fasilitas|laborator|laboratorium|lab\b|perpustakaan|kelas\b|ruang\s*(kelas|kuliah)?\b|wifi|asrama|parkir|kantin|studio|gym|lapangan)/i.test(joined);
+    }
+    if (selection === 6) {
+      return /(karier|karir|lulusan|prospek|pekerjaan|industri|magang|internship|penyaluran|alumni)/i.test(joined);
+    }
+
+    // For other selections, accept as long as we got some contexts.
+    return true;
+  }
+
+  function isSimpleGreeting(text) {
+    const t = String(text || '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (!t) return false;
+
+    // Keep it intentionally conservative: only short greetings.
+    const greetings = [
+      'halo', 'hai', 'hi', 'hello',
+      'haloo', 'halooo',
+      'selamat pagi', 'pagi',
+      'selamat siang', 'siang',
+      'selamat sang',
+      'selamat sore', 'sore',
+      'selamat malam', 'malam',
+      'selamat malem', 'malem',
+      'assalamualaikum', 'salam'
+    ];
+
+    if (greetings.includes(t)) return true;
+
+    const parts = t.split(' ').filter(Boolean);
+
+    // e.g. "halo kak", "hai admin" -> still treat as greeting
+    if (parts.length <= 2 && (parts[0] === 'halo' || parts[0] === 'hai' || parts[0] === 'hi' || parts[0] === 'hello')) {
+      return true;
+    }
+
+    // Common WA pattern: greeting + short preface + question.
+    // Treat as greeting if the text STARTS with a greeting and isn't too long.
+    // Examples:
+    // - "halo kak mau tanya biaya"
+    // - "selamat pagi, mau tanya jadwal"
+    const maxGreetingPrefixWords = parseInt(process.env.WELCOME_GREETING_MAX_WORDS || '10', 10);
+    if (parts.length <= maxGreetingPrefixWords) {
+      const startsWith = (prefix) => t === prefix || t.startsWith(prefix + ' ');
+      if (
+        startsWith('halo') ||
+        startsWith('hai') ||
+        startsWith('hi') ||
+        startsWith('hello') ||
+        startsWith('assalamualaikum') ||
+        startsWith('salam') ||
+        startsWith('selamat pagi') ||
+        startsWith('selamat siang') ||
+        startsWith('selamat sang') ||
+        startsWith('selamat sore') ||
+        startsWith('selamat malam') ||
+        startsWith('selamat malem')
+      ) {
+        return true;
+      }
+
+      // "assalamu alaikum" (spaced) variants.
+      if (parts[0] === 'assalamu' && parts[1] === 'alaikum') return true;
+      if (startsWith('assalamu alaikum')) return true;
+
+      // Tolerate minor variations/typos for time-of-day greetings.
+      // Example: "selamat sang kak" (intended: "selamat siang").
+      if (parts[0] === 'selamat' && parts[1]) {
+        const w = parts[1];
+        if (/^(pagi+|siang+|sang|sore+|malam+|malem+)$/.test(w)) return true;
+      }
+
+      // Common WA shorthand: "pagi kak" / "siang min" / "malem kak".
+      // Keep conservative: must be short and look like a greeting, not a full question.
+      const allowTail = new Set(['kak', 'kakak', 'admin', 'min', 'bot', 'cs']);
+      const shortTimes = new Set(['pagi', 'pgi', 'pg', 'siang', 'siank', 'sore', 'malam', 'mlm', 'malem']);
+      if (parts.length <= 3 && shortTimes.has(parts[0])) {
+        if (parts.length === 1) return true;
+        if (parts[1] && allowTail.has(parts[1])) return true;
+      }
+
+      // Another shorthand: "met pagi" / "met siang".
+      if (parts.length <= 3 && parts[0] === 'met' && parts[1] && /^(pagi|siang|sore|malam|malem)$/.test(parts[1])) {
+        return true;
+      }
+
+      // Elongated "halo" spellings, e.g. "haloo", "halooo kak".
+      if (parts.length <= 2 && /^hal+o+$/.test(parts[0])) return true;
+    }
+
+    return false;
+  }
+
+  function isPureGreetingRestart(text) {
+    const t = String(text || '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (!t) return false;
+
+    // Strict greeting-only messages that should be treated as "start over".
+    const baseGreetings = [
+      'halo', 'hai', 'hi', 'hello',
+      'haloo', 'halooo',
+      'selamat pagi', 'pagi',
+      'pgi', 'pg',
+      'selamat siang', 'siang',
+      'siank',
+      'selamat sang',
+      'selamat sore', 'sore',
+      'selamat malam', 'malam',
+      'mlm',
+      'selamat malem', 'malem',
+      'assalamualaikum', 'salam'
+    ];
+
+    if (baseGreetings.includes(t)) return true;
+
+    // Allow one addressee word: "halo kak", "pagi min", "assalamualaikum kak".
+    const allowTail = new Set(['kak', 'kakak', 'admin', 'min', 'bot', 'cs']);
+    for (const g of baseGreetings) {
+      if (t.startsWith(g + ' ')) {
+        const tail = t.slice(g.length).trim();
+        if (tail && tail.split(' ').length === 1 && allowTail.has(tail)) return true;
+      }
+    }
+
+    // "assalamu alaikum" (spaced) variants (+ optional addressee).
+    if (t === 'assalamu alaikum') return true;
+    if (t.startsWith('assalamu alaikum ')) {
+      const tail = t.slice('assalamu alaikum'.length).trim();
+      if (tail && tail.split(' ').length === 1 && allowTail.has(tail)) return true;
+    }
+
+    // Elongated "halo" spellings.
+    if (/^hal+o+$/.test(t)) return true;
+    if (/^hal+o+\s+(kak|kakak|admin|min|bot|cs)$/i.test(t)) return true;
+
+    // Shorthand: "met pagi" / "met siang" (+ optional addressee).
+    if (t === 'met pagi' || t === 'met siang' || t === 'met sore' || t === 'met malam' || t === 'met malem') return true;
+    if (t.startsWith('met ')) {
+      const rest = t.slice(4).trim();
+      const rr = rest.split(' ').filter(Boolean);
+      if (rr.length === 2 && /^(pagi|siang|sore|malam|malem)$/.test(rr[0]) && allowTail.has(rr[1])) return true;
+    }
+
+    return false;
+  }
+
+  function isShortAffirmation(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    // Keep conservative; allow common WA confirmations.
+    return /^(ya|y|iya|iy|ok|oke|okay|sip|siap|boleh|mau|lanjut|lanjutkan|ya kak|iya kak|ok kak|oke kak|ya boleh|iya boleh|ya boleh kak|iya boleh kak)$/i.test(t);
+  }
+
+  function isShortContinueRequest(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    // Examples:
+    // - "ya tolong jelaskan" / "tolong jelaskan" / "jelaskan" / "jelasin dong"
+    // - "oke jelasin" / "ok jelaskan" / "sip jelasin"
+    // - "boleh detailnya" / "mohon lebih rinci" / "minta rincian"
+    // Keep conservative so it doesn't hijack normal questions with a topic (e.g. "jelaskan biaya pendaftaran").
+    if (t.length > 60) return false;
+
+    const r1 = /^(?:(ya|iya|y|ok|oke|okay|sip|siap)\s+)?(?:(tolong|mohon|please|boleh|bisa)\s+)?(jelaskan|jelasin|uraikan|lanjut(kan)?)(?:\s+(lagi|dong|ya))?$/i;
+    const r2 = /^(?:(ya|iya|y|ok|oke|okay|sip|siap)\s+)?(?:(tolong|mohon|please|boleh|bisa)\s+)?(lebih\s+(detail|lengkap|rinci)|detail(nya)?|rincian(nya)?|lengkap(nya)?)(?:\s+(dong|ya))?$/i;
+    const r3 = /^(?:(ya|iya|y|ok|oke|okay|sip|siap)\s+)?(?:(tolong|mohon|please|boleh|bisa)\s+)?(minta|mohon)\s+(detail|rincian|penjelasan)(nya)?(?:\s+(dong|ya))?$/i;
+
+    return r1.test(t) || r2.test(t) || r3.test(t);
+  }
+
+  function isShortComputeRequest(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    if (t.length > 60) return false;
+
+    // Examples:
+    // - "boleh, coba hitung"
+    // - "coba hitung"
+    // - "ya hitung"
+    // - "hitung dong"
+    // Also allow an optional "total/totalnya" suffix: "coba hitung totalnya".
+    const r = /^(?:(ya|iya|y|ok|oke|sip|siap|boleh)\s*[,.]?)?\s*(?:(coba|tolong)\s+)?(hitung|itung|jumlahkan|kalkulasi)(?:\s+(total(nya)?))?(?:\s+(dong|ya|kak))?\s*$/i;
+    return r.test(t);
+  }
+
+  function formatRupiah(amount) {
+    const n = Number(amount || 0);
+    if (!Number.isFinite(n)) return 'Rp 0';
+    return 'Rp ' + Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  }
+
+  function parseRupiahFromText(text) {
+    const t = String(text || '');
+    const m = /\brp\s*([0-9][0-9.]{0,20})\b/i.exec(t);
+    if (!m || !m[1]) return null;
+    const digits = m[1].replace(/\./g, '').replace(/[^0-9]/g, '');
+    if (!digits) return null;
+    const n = parseInt(digits, 10);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function parseGelombang(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return null;
+
+    if (/\bkhusus\b/.test(t)) return 'Khusus';
+
+    // Prefer explicit "gelombang" mentions.
+    const m = /\bgelombang\s*([1-4]|i{1,3}|iv)\b/i.exec(t);
+    if (m && m[1]) {
+      const v = String(m[1]).toUpperCase();
+      if (v === '1') return 'I';
+      if (v === '2') return 'II';
+      if (v === '3') return 'III';
+      if (v === '4') return 'IV';
+      if (v === 'I' || v === 'II' || v === 'III' || v === 'IV') return v;
+    }
+
+    // Also accept bare roman/digit only when user indicates it is a choice.
+    if (/\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\b/i.test(t)) {
+      const mm = /\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\b/i.exec(t);
+      const v = mm && mm[2] ? String(mm[2]).toUpperCase() : '';
+      if (v === '1') return 'I';
+      if (v === '2') return 'II';
+      if (v === '3') return 'III';
+      if (v === '4') return 'IV';
+      if (v === 'I' || v === 'II' || v === 'III' || v === 'IV') return v;
+    }
+
+    return null;
+  }
+
+  function toRomanUpTo12(num) {
+    const n = Number(num);
+    if (!Number.isFinite(n) || n <= 0 || n > 12) return null;
+    const map = {
+      1: 'I',
+      2: 'II',
+      3: 'III',
+      4: 'IV',
+      5: 'V',
+      6: 'VI',
+      7: 'VII',
+      8: 'VIII',
+      9: 'IX',
+      10: 'X',
+      11: 'XI',
+      12: 'XII'
+    };
+    return map[n] || null;
+  }
+
+  // Parse user input into a schedule wave key used by the calendar table.
+  // Accepts: "2 b", "2b", "II B", "gelombang 2 B", "khusus", "sisipan 1", etc.
+  // Returns: 'II B', 'II', 'KHUSUS', 'SISIPAN 1', ...
+  function parseScheduleWaveKey(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+
+    const lowered = raw.toLowerCase();
+    if (/\bkhusus\b/.test(lowered)) return 'KHUSUS';
+
+    const sisipan = /(gelombang\s*)?sisipan\s*([0-9]{1,2})\b/i.exec(raw);
+    if (sisipan && sisipan[2]) return `SISIPAN ${String(sisipan[2]).trim()}`;
+
+    // Embedded wave patterns in a longer sentence, e.g. "saya mau cek yang 1c".
+    // Since this parser is only used inside the schedule-wave follow-up context,
+    // it's safe to accept these concise tokens.
+    const embeddedCompact = /\b([0-9]{1,2}|[ivx]{1,6})([a-c])\b/i.exec(raw);
+    if (embeddedCompact) {
+      const base = String(embeddedCompact[1] || '').trim();
+      const letter = String(embeddedCompact[2] || '').toUpperCase();
+      let roman = null;
+      if (/^[0-9]+$/.test(base)) roman = toRomanUpTo12(parseInt(base, 10));
+      else roman = base.toUpperCase();
+      if (roman) return `${roman} ${letter}`;
+    }
+
+    const embeddedSpaced = /\b([0-9]{1,2}|[ivx]{1,6})\s+([a-c])\b/i.exec(raw);
+    if (embeddedSpaced) {
+      const base = String(embeddedSpaced[1] || '').trim();
+      const letter = String(embeddedSpaced[2] || '').toUpperCase();
+      let roman = null;
+      if (/^[0-9]+$/.test(base)) roman = toRomanUpTo12(parseInt(base, 10));
+      else roman = base.toUpperCase();
+      if (roman) return `${roman} ${letter}`;
+    }
+
+    // Normalize separators and remove common prefixes.
+    let s = raw
+      .replace(/\u200B/g, '')
+      .replace(/([0-9])\uFE0F?\u20E3/g, '$1')
+      .replace(/\b(gelombang|gel\.?|gbg)\b/gi, ' ')
+      .replace(/[\(\)\[\]\{\}]/g, ' ')
+      .replace(/[\-_/\\,;:]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    // Allow compact forms like "2b" / "iib" / "IIB".
+    const compact = /^([0-9]{1,2}|[ivx]{1,6})\s*([a-c])?$/i.exec(s.replace(/\s+/g, ''));
+    if (compact) {
+      const base = String(compact[1] || '').trim();
+      const letter = (compact[2] || '').toUpperCase();
+      let roman = null;
+      if (/^[0-9]+$/.test(base)) roman = toRomanUpTo12(parseInt(base, 10));
+      else roman = base.toUpperCase();
+      if (!roman) return null;
+      return letter ? `${roman} ${letter}` : roman;
+    }
+
+    // Spaced form like "2 B" / "II B".
+    const spaced = /^\s*([0-9]{1,2}|[ivx]{1,6})\s+([a-c])\s*$/i.exec(s);
+    if (spaced) {
+      const base = String(spaced[1] || '').trim();
+      const letter = String(spaced[2] || '').toUpperCase();
+      let roman = null;
+      if (/^[0-9]+$/.test(base)) roman = toRomanUpTo12(parseInt(base, 10));
+      else roman = base.toUpperCase();
+      if (!roman) return null;
+      return `${roman} ${letter}`;
+    }
+
+    // Base only like "2" / "II".
+    const baseOnly = /^\s*([0-9]{1,2}|[ivx]{1,6})\s*$/i.exec(s);
+    if (baseOnly) {
+      const base = String(baseOnly[1] || '').trim();
+      if (/^[0-9]+$/.test(base)) return toRomanUpTo12(parseInt(base, 10));
+      return base.toUpperCase();
+    }
+
+    return null;
+  }
+
+  function answerAsksScheduleWaveSelection(answerText) {
+    const raw = String(answerText || '').trim();
+    if (!raw) return false;
+    const t = raw.toLowerCase();
+    if (!t.includes('jadwal') || !t.includes('gelombang')) return false;
+    if (!/\?\s*$/.test(raw)) return false;
+
+    // Typical phrasing from our schedule answers.
+    if (/(gelombang\s+yang\s+mana|cek\s+juga\s+jadwal\s+gelombang\s+lain|jadwal\s+gelombang\s+lain)/i.test(raw)) return true;
+    if (/misalnya\s*[:]?\s*.*\b(i{1,3}|iv|v|vi|vii|viii|ix|x|xi|xii|[1-9]|1[0-2])\s*[a-c]?\b/i.test(raw)) return true;
+
+    return false;
+  }
+
+  function looksLikeScheduleWaveSelectionReply(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    if (t.length > 80) return false;
+
+    // Strong signals.
+    if (/\b(khusus|sisipan)\b/i.test(t)) return true;
+    if (/\b(gelombang|gel\.?|gbg)\b/i.test(t)) return true;
+
+    // Pure/compact token forms.
+    // IMPORTANT: avoid accepting bare digits/roman only (e.g. "1") because it collides with the main welcome menu.
+    // For regular waves, require a letter A/B/C (e.g. "1a", "2 b", "II C").
+    if (/^\s*([0-9]{1,2}|[ivx]{1,6})\s*([a-c])\s*$/i.test(t)) return true;
+    if (/^\s*([0-9]{1,2}|[ivx]{1,6})([a-c])\s*$/i.test(t.replace(/\s+/g, ''))) return true;
+
+    // Embedded compact token, but only for short-ish replies that look like a selection.
+    if (/\b([0-9]{1,2}|[ivx]{1,6})\s*[a-c]\b/i.test(t) && (t.length <= 40 || /\b(cek|yang|gelombang)\b/i.test(t))) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function looksLikeNewTopicQuestion(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    if (t.includes('?')) return true;
+    if (t.length > 40) return true;
+    return /\b(alur|cara\s+daftar|syarat|dokumen|kontak|biaya|beasiswa|program\s+studi|prodi|akreditasi|informasi|pmb|penerimaan|pendaftaran)\b/i.test(t);
+  }
+
+  function answerAsksGelombangForTotal(answerText) {
+    const t = String(answerText || '');
+    if (!t.trim()) return false;
+    if (!/gelombang/i.test(t)) return false;
+    const asksWhich = /(gelombang\s+berapa|gelombang\s*(khusus|i{1,3}|iv|[1-4])\s*\?)/i.test(t);
+    const mentionsCompute = /(hitung|itung|total|jumlahkan|kalkulasi)/i.test(t);
+    return asksWhich && mentionsCompute;
+  }
+
+  function getLastMeaningfulUserMessageFromSessionData(sessionData) {
+    const messages = sessionData && Array.isArray(sessionData.messages) ? sessionData.messages : [];
+    if (!messages.length) return '';
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.direction !== 'user') continue;
+      const msg = String(m.message || '').trim();
+      if (!msg) continue;
+      if (/^\d+$/.test(msg)) continue;
+      if (isSimpleGreeting(msg)) continue;
+      if (isShortAffirmation(msg) || isShortNegation(msg)) continue;
+      return msg;
+    }
+    return '';
+  }
+
+  function findLastInitialEntryCostBreakdownFromSessionData(sessionData) {
+    const messages = sessionData && Array.isArray(sessionData.messages) ? sessionData.messages : [];
+    if (!messages.length) return null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.direction !== 'bot') continue;
+      const raw = String(m.message || '');
+      const computed = computeInitialEntryTotalFromBotCostBullets(raw);
+      if (computed && computed.items && computed.items.length === 4) return { computed, text: raw };
+    }
+    return null;
+  }
+
+  function extractPendaftaranDiscountsByGelombangFromSessionData(sessionData) {
+    const messages = sessionData && Array.isArray(sessionData.messages) ? sessionData.messages : [];
+    const found = {};
+    if (!messages.length) return found;
+
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.direction !== 'bot') continue;
+      const text = String(m.message || '');
+      if (!/gelombang/i.test(text) || !/rp\s*[0-9]/i.test(text)) continue;
+
+      const lines = text.replace(/\r\n/g, '\n').split('\n');
+      for (const line of lines) {
+        const l = String(line || '').trim();
+        if (!l) continue;
+        if (!/gelombang/i.test(l)) continue;
+        if (!/(potongan|diskon|pendaftaran)/i.test(l)) continue;
+
+        const g = parseGelombang(l);
+        if (!g) continue;
+        const amt = parseRupiahFromText(l);
+        if (amt === null) continue;
+        // Last mention wins (we iterate backwards, but per-message forward lines).
+        found[g] = amt;
+      }
+    }
+
+    return found;
+  }
+
+  function looksLikeWaveOnlyFollowup(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    if (!/gelombang|\bgbg\b|\bgel\.?\b/i.test(t)) return false;
+    // If user already says what they want, it's not wave-only.
+    if (/(jadwal|testing|test\b|pengumuman|registrasi|daftar\s+ulang|potongan|diskon|biaya|dpp|semester|pendaftaran|registrasi)/i.test(t)) return false;
+    // Keep conservative; must look like a short answer.
+    if (t.length > 30) return false;
+    // Examples: "gelombang 1", "saya gelombang I", "gbg 2".
+    return true;
+  }
+
+  function inferWaveIntentFromLastBot(lastBotText) {
+    const t = String(lastBotText || '').toLowerCase();
+    if (!t.trim()) return null;
+
+    // If last bot is clearly about discounts, follow-up wave should map to that.
+    if (/(potongan|diskon)/i.test(t) && /gelombang/i.test(t)) return 'discount';
+
+    // If last bot is clearly about schedule.
+    if (/(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang)/i.test(t) && /gelombang/i.test(t)) return 'schedule';
+
+    // If last bot is clearly about costs.
+    if (/(biaya|pendaftaran|dpp|semester|cicil|cicilan|pembayaran)/i.test(t)) return 'cost';
+
+    return null;
+  }
+
+  function buildFollowupAnswerQuestion(ctx, currentText, opts = null) {
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const priorUser = ctx && ctx.lastUser ? String(ctx.lastUser).trim() : '';
+    const priorBot = ctx && ctx.lastBot ? String(ctx.lastBot).trim() : '';
+    const current = String(currentText || '').trim();
+    const intentNote = o.intentLabel ? `Intent follow-up: ${o.intentLabel}
+` : '';
+
+    // This is fed into RAG answerQuestion; keep it short but strict.
+    const parts = [
+      'Ini adalah pertanyaan LANJUTAN dari percakapan sebelumnya.',
+      'Aturan WAJIB: jawab hanya sesuai pertanyaan user saat ini dan konteks percakapan; jangan lompat topik; jangan mengarang.',
+      'Jika informasi untuk menjawab belum cukup/ambigu, ajukan maksimal 1 pertanyaan klarifikasi (jangan memberi menu panjang).'
+    ];
+
+    if (intentNote) parts.push(intentNote.trim());
+    if (priorUser) parts.push(`Konteks: pertanyaan sebelumnya user: ${priorUser}`);
+    if (priorBot) parts.push(`Konteks: balasan terakhir bot: ${priorBot}`);
+    parts.push(`Pertanyaan user saat ini: ${current}`);
+
+    return parts.join('\n');
+  }
+
+  function lastBotAskedGelombangForTotal(lastBotText) {
+    const t = String(lastBotText || '');
+    if (!t.trim()) return false;
+    return /gelombang\s+berapa/i.test(t) && /(hitung|itung|total|jumlahkan|kalkulasi)/i.test(t);
+  }
+
+  function computeInitialEntryTotalFromBotCostBullets(botText) {
+    const t = String(botText || '');
+    if (!t.trim()) return null;
+
+    const lines = t.replace(/\r\n/g, '\n').split('\n');
+    const bullets = [];
+    for (const line of lines) {
+      const raw = String(line || '').trim();
+      if (!raw) continue;
+      if (!/^[-•]\s+/.test(raw)) continue;
+      bullets.push(raw.replace(/^[-•]\s+/, ''));
+    }
+
+    const first4 = bullets.slice(0, 4);
+    if (first4.length < 4) return null;
+
+    const items = [];
+    let total = 0;
+    for (const b of first4) {
+      const amt = parseRupiahFromText(b);
+      if (amt === null) return null;
+      total += amt;
+      const label = b.split(':')[0].trim();
+      items.push({ label: label || 'Komponen', amount: amt });
+    }
+
+    return { items, total };
+  }
+
+  function computeInitialEntryTotalFromLastBot(lastBotText) {
+    const t = String(lastBotText || '');
+    if (!t.trim()) return null;
+
+    // Only attempt when the bot explicitly asked to compute initial-entry total (butir 1–4 / awal masuk).
+    // Note: do not use strict word boundaries here; the bot often uses conjugations like "hitungkan".
+    const asksInitialTotal = /(hitung|itung|jumlahkan|kalkulasi)/i.test(t) &&
+      (
+        /(butir\s*1\s*[-–]\s*4)/i.test(t) ||
+        /(awal\s+masuk)/i.test(t) ||
+        /(biaya\s+(?:total\s+)?awal\s+masuk)/i.test(t) ||
+        /(total\s+awal\s+masuk)/i.test(t)
+      );
+    if (!asksInitialTotal) return null;
+
+    return computeInitialEntryTotalFromBotCostBullets(t);
+  }
+
+  function lastBotOfferedTotalOrDiscount(lastBotText) {
+    const t = String(lastBotText || '').toLowerCase();
+    if (!t.trim()) return false;
+    const mentionsTotalAwalMasuk = /(total\s+awal\s+masuk|awal\s+masuk)/i.test(t);
+    const mentionsDiscountGelombang = /(potongan|diskon)/i.test(t) && /gelombang/i.test(t);
+    const mentionsSkemaGelombang = /skema/i.test(t) && /gelombang/i.test(t);
+    return mentionsTotalAwalMasuk && (mentionsDiscountGelombang || mentionsSkemaGelombang);
+  }
+
+  function parseTotalOrDiscountChoice(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return null;
+    if (/^(1|satu)$/i.test(t)) return 'total';
+    if (/^(2|dua)$/i.test(t)) return 'discount';
+    if (/(potongan|diskon|gelombang)/i.test(t)) return 'discount';
+    if (/(total|awal\s+masuk|hitung|itung|jumlahkan|kalkulasi)/i.test(t)) return 'total';
+    return null;
+  }
+
+  function isShortNegation(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    return /^(tidak|tdk|gak|ga|nggak|enggak|no|n|batal)$/i.test(t);
+  }
+
+  function isGratitudeOrCompliment(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+
+    // Gratitude
+    if (/(^|\b)(terima\s*kasih|trimakasih|makasih|mksh|thanks|thx)(\b|$)/i.test(t)) return true;
+
+    // Compliments / praise (keep conservative)
+    if (/(^|\b)(keren|mantap|bagus|hebat|top|good\s+job)(\b|$)/i.test(t)) return true;
+    if (/\b(membantu|ngebantu|sangat\s+membantu)\b/i.test(t)) return true;
+    return false;
+  }
+
+  function gratitudeReply() {
+    return (
+      'Terima kasih juga, kak. Senang bisa membantu.\n' +
+      'Kalau ada pertanyaan lain seputar STIKOM Bali, silakan ditanyakan ya.'
+    );
+  }
+
+  function isAcknowledgementOnly(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    // Short acknowledgements that often mean "noted" rather than a request to explain.
+    return /^(siap|sip|oke|ok|okay|noted|baik)(\s+kak)?$/i.test(t);
+  }
+
+  function looksLikeRegistrationIntent(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return false;
+
+    // Registration onboarding flow should only trigger when the user explicitly
+    // expresses intent to register/apply (not when asking about PMB info like jadwal/syarat).
+    if (/^\s*(daftar|mendaftar|registrasi)\b/i.test(t)) return true;
+    if (/\bdaftar\s*(s1|s2|pascasarjana)\b/i.test(t)) return true;
+    if (/\b(mau|ingin|pengen|pengin|aku|saya)\b[\s\S]{0,20}\b(daftar|mendaftar|registrasi)\b/i.test(t)) return true;
+    return false;
+  }
+
+  function parseDegreeChoice(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return null;
+    if (/\b(s1|sarjana|reguler\s*s1|kuliah\s*s1)\b/i.test(t)) return 'S1';
+    if (/\b(s2|pascasarjana|pasca\s*sarjana|magister|master)\b/i.test(t)) return 'S2';
+    return null;
+  }
+
+  function parseS1ProgramChoice(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return null;
+    if (/\b(sistem\s+informasi|\bsi\b)\b/i.test(t)) return 'Sistem Informasi';
+    if (/\b(teknologi\s+informasi|\bti\b)\b/i.test(t)) return 'Teknologi Informasi';
+    if (/\b(bisnis\s+digital|\bbd\b)\b/i.test(t)) return 'Bisnis Digital';
+    if (/\b(sistem\s+komputer|sistemkomputer|\bsk\b)\b/i.test(t)) return 'Sistem Komputer';
+    return null;
+  }
+
+  function isPureS1ProgramSelection(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    // Accept common short replies when choosing a program.
+    if (/^(si|ti|bd|sk)$/.test(t)) return true;
+    if (/^(sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer)$/.test(t)) return true;
+    if (/^(jurusan|prodi|program\s+studi)\s*[:\-]?\s*(si|ti|bd|sk)$/.test(t)) return true;
+    if (/^(jurusan|prodi|program\s+studi)\s*[:\-]?\s*(sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer)$/.test(t)) return true;
+    return false;
+  }
+
+  function looksLikeProgramSpecificQuestion(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    // If it includes typical question/cost/jadwal words, treat as a specific ask.
+    if (t.includes('?')) return true;
+    return /\b(berapa|kapan|dimana|di\s+mana|gimana|bagaimana|rincian|detail|lengkap|biaya|dpp|semester|cicil|cicilan|pembayaran|potongan|diskon|gelombang|jadwal|syarat|kontak|alamat|email|website|wa\b|whatsapp|telepon|telp)\b/i.test(t);
+  }
+
+  function parseRegistrationInfoChoice(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return null;
+    if (t.length > 60) return null;
+
+    if (/\b(alur|cara\s+daftar|langkah|prosedur|tata\s+cara)\b/i.test(t)) return 'alur';
+    if (/\b(biaya|dpp|pembayaran|cicil|cicilan|semester|pendaftaran|registrasi)\b/i.test(t)) return 'biaya';
+    if (/\b(kontak|hubungi|nomor|telepon|telp|wa\b|whatsapp|email|website)\b/i.test(t)) return 'kontak';
+    return null;
+  }
+
+  function isTotalCostRequest(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+
+    // Keep conservative to avoid hijacking ordinary cost questions.
+    // We want explicit intent like: "hitungkan total", "total yang perlu saya bayar", "perhitungannya".
+    const hasTotal = /\btotal(nya)?\b/i.test(t) || /\bjumlah\s+total\b/i.test(t);
+    const hasComputeVerb = /\b(hitung|hitungkan|itung|jumlahkan|kalkulasi|perhitung(an|annya)?)\b/i.test(t);
+    const hasPayVerb = /\b(bayar|dibayar|pembayaran)\b/i.test(t);
+    const mentionsRegistration = /\b(daftar|mendaftar|pendaftaran|registrasi)\b/i.test(t);
+    const mentionsCost = /\bbiaya\b/i.test(t);
+
+    // Either: (compute + total) OR (total + bayar) OR (compute + bayar + (daftar/biaya)).
+    if (hasComputeVerb && hasTotal) return true;
+    if (hasTotal && hasPayVerb) return true;
+    if (hasComputeVerb && hasPayVerb && (mentionsRegistration || mentionsCost)) return true;
+    return false;
+  }
+
+  async function answerTotalCostForS1Program(chatId, program, userText) {
+    const programLabel = String(program || '').trim();
+    if (!programLabel) return null;
+
+    // Try RAG first (best chance to compute from official components/totals).
+    if (process.env.ENABLE_RAG === 'true') {
+      const trainingCount = await prisma.trainingData.count().catch(() => 0);
+      if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+        const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+        const q =
+          `Program Studi: ${programLabel}\n` +
+          `User meminta perhitungan total pembayaran untuk mendaftar/biaya awal masuk.\n` +
+          `Tugas:\n` +
+          `1) Jika dokumen mencantumkan TOTAL (mis. total biaya awal masuk/total pembayaran), sebutkan totalnya.\n` +
+          `2) Jika tidak ada total, jumlahkan komponen yang tertulis (contoh: biaya pendaftaran + DPP + biaya semester awal/komponen awal masuk) dan tampilkan perhitungannya.\n` +
+          `3) Jika total bergantung skenario (gelombang/potongan, pengakuan SKS, cuti, tesis, atau pilihan pembayaran/cicilan), ajukan maksimal 1 pertanyaan klarifikasi untuk menentukan skenario.\n\n` +
+          `Pertanyaan user: ${String(userText || '').trim()}`;
+
+        const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+        if (ragResult && ragResult.success && ragResult.answer) {
+          return ragResult.answer;
+        }
+      }
+    }
+
+    // Fallback: ask minimal clarifying info.
+    return (
+      `Baik, untuk S1 Program Studi ${programLabel}.` +
+      `\nAgar saya bisa hitungkan totalnya dengan tepat, kakak daftar skenario yang mana?` +
+      `\n- Gelombang berapa (Khusus/I/II/III/IV)?` +
+      `\n- Ada pengakuan SKS / cuti / rencana sampai tesis (semester 5+) atau jalur reguler biasa?`
+    );
+  }
+
+  function lastBotAskedDegreeChoice(lastBotText) {
+    const t = String(lastBotText || '').toLowerCase();
+    if (!t.trim()) return false;
+    return /(pilih|mau)\s+daftar[\s\S]*\b(s1|s2|pascasarjana|sarjana)\b/i.test(t) ||
+      /\b(s1|sarjana)\b\s*(atau|\/|vs)\s*\b(s2|pascasarjana|magister)\b/i.test(t);
+  }
+
+  function lastBotAskedS1ProgramChoice(lastBotText) {
+    const t = String(lastBotText || '').toLowerCase();
+    if (!t.trim()) return false;
+    const mentionsS1 = /\b(s1|sarjana)\b/i.test(t);
+    const mentionsPrograms = /(sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|\bsi\b|\bti\b|\bbd\b|\bsk\b)/i.test(t);
+    const asksWhich = /(mau\s+pilih|pilih|yang\s+mana|prodi|jurusan)/i.test(t);
+    return mentionsS1 && mentionsPrograms && asksWhich;
+  }
+
+  function isDenpasarCampusFollowupPrompt(lastBotText) {
+    const t = String(lastBotText || '').toLowerCase();
+    if (!t.trim()) return false;
+    const endsWithQuestion = /\?\s*$/.test(String(lastBotText || '').trim());
+    return /kampus\s+denpasar/i.test(t) && /\b(email|website|layanan)\b/i.test(t) && endsWithQuestion;
+  }
+
+  function isScholarshipCategoryFollowupPrompt(lastBotText) {
+    const raw = String(lastBotText || '').trim();
+    if (!raw) return false;
+    const t = raw.toLowerCase();
+    const endsWithQuestion = /\?\s*$/.test(raw);
+    if (!endsWithQuestion) return false;
+    // Typical prompt produced by scholarship answer: asks which category (Juara 1–3 vs Harapan/Favorit)
+    const hasCategoryWord = /\bkategori\b/i.test(raw);
+    const hasJuara = /\bjuara\b/i.test(raw);
+    const hasNational = /\bnasional\b/i.test(raw);
+    const hasHarapanOrFavorit = /\bharapan\b|\bfavorit\b/i.test(raw);
+    return hasCategoryWord && hasJuara && hasNational && hasHarapanOrFavorit;
+  }
+
+  function isExplicitChoicePrompt(lastBotText) {
+    const raw = String(lastBotText || '').trim();
+    if (!raw) return false;
+    // Any explicit instruction to reply with a code/choice.
+    if (/\b(balas\s*:|balas\s+dengan|pilih\s+angka|ketik\s+angka)\b/i.test(raw)) return true;
+    // Common numbered menu patterns.
+    if (/\n\s*1\)\s+.+\n\s*2\)\s+/i.test(raw)) return true;
+    // Program code selection.
+    if (/\bBalas:\s*(SI|TI|BD|SK)\b/i.test(raw)) return true;
+    return false;
+  }
+
+  function shouldUseSessionProgramHintForFollowup(ctx) {
+    const lastBot = String(ctx && ctx.lastBot ? ctx.lastBot : '');
+    const lastUser = String(ctx && ctx.lastUser ? ctx.lastUser : '');
+    const combined = `${lastBot}\n${lastUser}`.toLowerCase();
+    // Only borrow session program hint when the recent topic is clearly program/cost/registration related.
+    if (/\b(program\s+studi|prodi|jurusan|s1|s2)\b/i.test(combined)) return true;
+    if (/\b(biaya|dpp|semester|per\s*semester|pendaftaran|registrasi|cicilan|skema\s+pembayaran|alur)\b/i.test(combined)) return true;
+    return false;
+  }
+
+  function lastBotLikelyAskedForFollowup(lastBotText) {
+    const t = String(lastBotText || '').trim();
+    if (!t) return false;
+
+    // Generic prompts like "ada yang bisa dibantu?" should not make acknowledgements trigger RAG.
+    if (/(ada\s+yang\s+bisa\s+dibantu|boleh\s+saya\s+bantu|mau\s+tanya\s+apa|silakan\s+tanya|ada\s+yang\s+bisa\s+saya\s+bantu)/i.test(t)) {
+      return false;
+    }
+
+    // If it ends with a question mark or contains typical follow-up prompts, treat ack as continuation.
+    if (/\?\s*$/.test(t)) return true;
+    if (/(mau\s+saya\s+jelaskan|apakah\s+anda\s+ingin|boleh\s+saya\s+jelaskan|balas\s+dengan\s+ya|pilih\s+angka|ketik\s+angka)/i.test(t)) return true;
+    return false;
+  }
+
+  function isLikelyFollowupQuestion(text) {
+    const t = String(text || '').trim();
+    if (!t) return false;
+    if (/^\d+$/.test(t)) return false;
+    if (isSimpleGreeting(t)) return false;
+
+    const tl = t.toLowerCase();
+
+    // Short questions often rely on previous context.
+    const isShort = tl.length <= parseInt(process.env.CONTEXT_FOLLOWUP_MAX_LEN || '80', 10);
+    const hasQuestionWord = /\b(kapan|dimana|di\s+mana|berapa|gimana|bagaimana|kenapa|kok|apa|yang\s+mana)\b/i.test(tl);
+    const hasReferential = /\b(itu|ini|tersebut|yg|yang\s+(tadi|sebelumnya|kemarin|barusan)|lanjut(kan)?|terus|trus|detail(nya)?|rincian(nya)?|jelas(in)?|maksud(nya)?)\b/i.test(tl);
+    const hasQMark = t.includes('?');
+
+    // If it looks like a referential follow-up, treat it as such.
+    if (hasReferential) return true;
+
+    // If it's a short question, assume it may depend on prior context.
+    if (isShort && (hasQuestionWord || hasQMark)) return true;
+
+    return false;
+  }
+
+  function extractProgramHint(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return null;
+
+    if (/teknologi\s+informasi/i.test(t)) return 'Teknologi Informasi';
+    if (/sistem\s+informasi/i.test(t)) return 'Sistem Informasi';
+    if (/bisnis\s+digital/i.test(t)) return 'Bisnis Digital';
+    if (/sistem\s+komputer/i.test(t)) return 'Sistem Komputer';
+
+    // Conservative abbreviation parsing only when explicitly tied to "program studi" / "prodi".
+    const abbr = /(program\s+studi|prodi)\s*[:\-]?\s*(ti|si|bd|sk)\b/i.exec(t);
+    if (abbr && abbr[2]) {
+      const code = abbr[2].toLowerCase();
+      if (code === 'ti') return 'Teknologi Informasi';
+      if (code === 'si') return 'Sistem Informasi';
+      if (code === 'bd') return 'Bisnis Digital';
+      if (code === 'sk') return 'Sistem Komputer';
+    }
+
+    return null;
+  }
+
+  function extractPendingExplainIntentFromLastBot(lastBotText) {
+    const t = String(lastBotText || '').replace(/\s+/g, ' ').trim();
+    if (!t) return null;
+
+    // If the bot ended with a clear question about explaining a payment plan, reuse that intent.
+    if (/(skema\s+cicilan|cicilan\/?pembayaran|skema\s+pembayaran|pembayaran\s+per\s+komponen|DPP|per\s+semester)/i.test(t) && /\?\s*$/.test(t)) {
+      return 'Jelaskan skema cicilan/pembayaran per komponen (mis. DPP dan per semester) untuk Reg 1.';
+    }
+
+    // Generic: if the last bot message contains "Mau saya jelaskan" or similar, assume the user wants details.
+    if (/(mau\s+saya\s+jelaskan|apakah\s+anda\s+ingin\s+saya\s+jelaskan|boleh\s+saya\s+jelaskan)/i.test(t)) {
+      return 'Tolong jelaskan lebih detail sesuai penjelasan sebelumnya.';
+    }
+
+    return null;
+  }
+
+  function inferSingleProgramHint(text) {
+    const t = String(text || '');
+    if (!t.trim()) return null;
+
+    const found = new Set();
+    if (/teknologi\s+informasi/i.test(t)) found.add('Teknologi Informasi');
+    if (/sistem\s+informasi/i.test(t)) found.add('Sistem Informasi');
+    if (/bisnis\s+digital/i.test(t)) found.add('Bisnis Digital');
+    if (/sistem\s+komputer/i.test(t)) found.add('Sistem Komputer');
+
+    // Also allow short codes ONLY when explicitly tied to program/prodi/jurusan.
+    const code = /(program\s+studi|prodi|jurusan)\s*[:\-]?\s*(ti|si|bd|sk)\b/i.exec(t);
+    if (code && code[2]) {
+      const c = String(code[2]).toLowerCase();
+      if (c === 'ti') found.add('Teknologi Informasi');
+      if (c === 'si') found.add('Sistem Informasi');
+      if (c === 'bd') found.add('Bisnis Digital');
+      if (c === 'sk') found.add('Sistem Komputer');
+    }
+
+    if (found.size === 1) return Array.from(found)[0];
+    return null;
+  }
+
+  async function getConversationContext(chatId, currentUserText = null) {
+    try {
+      const messages = await getChatMessages(chatId);
+      if (!Array.isArray(messages) || messages.length < 2) return { transcript: '', lastUser: '', lastBot: '' };
+
+      // Exclude the current user message we just appended (only when it is actually present).
+      let prior = messages;
+      try {
+        const last = messages[messages.length - 1];
+        const currentNorm = currentUserText ? normalizeTextForDedup(currentUserText) : null;
+        const lastNorm = last && last.direction === 'user' ? normalizeTextForDedup(last.message) : null;
+        if (currentNorm && lastNorm && currentNorm === lastNorm) {
+          prior = messages.slice(0, -1);
+        }
+      } catch (e) {
+        // If normalization fails for any reason, keep full history.
+        prior = messages;
+      }
+      if (!prior.length) return { transcript: '', lastUser: '', lastBot: '' };
+
+      // Find last bot message.
+      let lastBotIndex = -1;
+      for (let i = prior.length - 1; i >= 0; i--) {
+        if (prior[i]?.direction === 'bot' && String(prior[i]?.message || '').trim()) {
+          lastBotIndex = i;
+          break;
+        }
+      }
+      const lastBot = lastBotIndex >= 0 ? String(prior[lastBotIndex].message || '').trim() : '';
+
+      // Find last meaningful user question before the last bot reply.
+      let lastUser = '';
+      const searchEnd = lastBotIndex >= 0 ? lastBotIndex : prior.length;
+      for (let i = searchEnd - 1; i >= 0; i--) {
+        if (prior[i]?.direction !== 'user') continue;
+        const msg = String(prior[i]?.message || '').trim();
+        if (!msg) continue;
+        if (/^\d+$/.test(msg)) continue;
+        if (isSimpleGreeting(msg)) continue;
+        if (isShortAffirmation(msg) || isShortNegation(msg)) continue;
+        if (msg.length >= 8) {
+          lastUser = msg;
+          break;
+        }
+      }
+
+      // Build compact transcript from last N prior messages (user/bot only)
+      const maxLines = parseInt(process.env.CONTEXT_FOLLOWUP_MAX_LINES || '8', 10);
+      const slice = prior
+        .filter(m => m && (m.direction === 'user' || m.direction === 'bot'))
+        .slice(-Math.max(2, maxLines));
+
+      const lines = slice
+        .map(m => {
+          const role = m.direction === 'user' ? 'User' : 'Bot';
+          const msg = String(m.message || '').replace(/[\r\n\t]+/g, ' ').trim();
+          return msg ? `${role}: ${msg}` : null;
+        })
+        .filter(Boolean);
+
+      const transcriptRaw = lines.join('\n');
+      const cap = parseInt(process.env.CONTEXT_FOLLOWUP_MAX_CHARS || '1200', 10);
+      const transcript = transcriptRaw.length > cap ? transcriptRaw.slice(-cap) : transcriptRaw;
+
+      return { transcript, lastUser, lastBot };
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Failed to load conversation context');
+      return { transcript: '', lastUser: '', lastBot: '' };
+    }
+  }
+
+  async function buildContextualRagQuery(chatId, currentText) {
+    try {
+      const messages = await getChatMessages(chatId);
+      if (!Array.isArray(messages) || messages.length < 2) return null;
+
+      // Exclude the current user message we just appended (only when present/matching).
+      let prior = messages;
+      try {
+        const last = messages[messages.length - 1];
+        const currentNorm = currentText ? normalizeTextForDedup(currentText) : null;
+        const lastNorm = last && last.direction === 'user' ? normalizeTextForDedup(last.message) : null;
+        if (currentNorm && lastNorm && currentNorm === lastNorm) {
+          prior = messages.slice(0, -1);
+        }
+      } catch (e) {
+        prior = messages;
+      }
+      if (!prior.length) return null;
+
+      // Find last bot message.
+      let lastBotIndex = -1;
+      for (let i = prior.length - 1; i >= 0; i--) {
+        if (prior[i]?.direction === 'bot' && String(prior[i]?.message || '').trim()) {
+          lastBotIndex = i;
+          break;
+        }
+      }
+      const lastBot = lastBotIndex >= 0 ? String(prior[lastBotIndex].message || '').trim() : '';
+
+      // Find last meaningful user question before the last bot reply.
+      let lastUser = '';
+      const searchEnd = lastBotIndex >= 0 ? lastBotIndex : prior.length;
+      for (let i = searchEnd - 1; i >= 0; i--) {
+        if (prior[i]?.direction !== 'user') continue;
+        const msg = String(prior[i]?.message || '').trim();
+        if (!msg) continue;
+        if (/^\d+$/.test(msg)) continue;
+        if (isSimpleGreeting(msg)) continue;
+        if (isShortAffirmation(msg) || isShortNegation(msg)) continue;
+        // Prefer longer/meaningful messages.
+        if (msg.length >= 10) {
+          lastUser = msg;
+          break;
+        }
+      }
+
+      const parts = [];
+      if (lastUser) parts.push(`Pertanyaan sebelumnya dari user: "${lastUser}"`);
+      if (lastBot) parts.push(`Balasan terakhir dari bot: "${lastBot}"`);
+      parts.push(`Balasan user saat ini: "${String(currentText || '').trim()}"`);
+      parts.push('Tolong jawab lanjutan secara spesifik berdasarkan konteks di atas. Jika user menyetujui penjelasan/rincian, berikan rincian lengkap yang relevan.');
+
+      const combined = parts.join('\n');
+      // Safety cap to avoid overly long prompt.
+      return combined.length > 1500 ? combined.slice(0, 1500) : combined;
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Failed to build contextual RAG query');
+      return null;
+    }
+  }
+
+  async function sendBotMessage(chatId, text) {
+    const outboundText = sanitizeWhatsappText(text);
+    if (OUTBOUND_TEXT_WINDOW_MS > 0) {
+      const nowMs = Date.now();
+      const prev = lastOutboundByChat.get(chatId);
+      const norm = normalizeTextForDedup(outboundText);
+      if (prev && prev.norm === norm && (nowMs - prev.ts) <= OUTBOUND_TEXT_WINDOW_MS) {
+        console.log('[ProviderRoute] Duplicate outbound text suppressed', { chatId, windowMs: OUTBOUND_TEXT_WINDOW_MS });
+        return;
+      }
+      // Reserve immediately to avoid race if two requests run concurrently.
+      lastOutboundByChat.set(chatId, { norm, ts: nowMs });
+      if (lastOutboundByChat.size > 10000) lastOutboundByChat.clear();
+    }
+
+    try {
+      await provider.sendMessage(chatId, outboundText);
+      await appendChatMessage(chatId, 'bot', outboundText);
+    } catch (err) {
+      logger.error({ err }, '[ProviderRoute] sendBotMessage failed');
+      // Record attempt in chat log so operator can see the bot tried to reply
+      try {
+        await appendChatMessage(chatId, 'bot', `(failed to send): ${outboundText}`);
+      } catch (e) {
+        logger.warn({ err: e.message }, '[ProviderRoute] Failed to append failed-send log');
+      }
+    }
+  }
+
+  router.post('/webhook', async (req, res) => {
+    const chatId = req.body.chatId;
+    let text = req.body.text;
+    const messageIdRaw = req.body.messageId || req.body.whatsappMessageId || req.body.id || null;
+    const messageId = messageIdRaw ? String(messageIdRaw) : null;
+    // Parse inbound timestamp early so dedupe can use it (webhook retries often keep original ts).
+    const inboundTsRaw = req.body.ts || req.body.timestamp || req.body.messageTimestamp || null;
+    let inboundTs = null;
+    if (typeof inboundTsRaw === 'number') inboundTs = inboundTsRaw;
+    if (typeof inboundTsRaw === 'string' && inboundTsRaw.trim()) {
+      const parsed = Number(inboundTsRaw);
+      if (!Number.isNaN(parsed)) inboundTs = parsed;
+    }
+    // Normalize seconds -> ms if it looks like unix seconds
+    if (inboundTs && inboundTs < 1e12) inboundTs = inboundTs * 1000;
+
+    console.log('[ProviderRoute] POST /provider/webhook received', { chatId, text, messageId, inboundTs });
+    if (!chatId || typeof text === 'undefined') return res.status(400).send({ error: 'chatId and text required' });
+
+    if (messageId && hasSeenInboundId(messageId)) {
+      console.log('[ProviderRoute] Duplicate inbound messageId ignored', { chatId, messageId });
+      return res.send({ ok: true, deduped: true });
+    }
+
+    // If no messageId (or unstable), dedup by same text.
+    // Prefer inboundTs if present (stable across retries), otherwise fall back to a short arrival-time window.
+    if (!messageId && INBOUND_TEXT_WINDOW_MS > 0) {
+      const prev = lastInboundByChat.get(chatId);
+      const nowMs = Date.now();
+      const norm = normalizeTextForDedup(text);
+
+      // Strong dedupe: if we have inboundTs, keep a TTL cache so retries later won't re-trigger replies.
+      if (inboundTs) {
+        const key = `${chatId}|${inboundTs}|${norm}`;
+        if (hasSeenInboundKey(key)) {
+          console.log('[ProviderRoute] Duplicate inbound ignored via key cache (no messageId)', { chatId });
+          return res.send({ ok: true, deduped: true, reason: 'key_cache' });
+        }
+        // Reserve immediately (before any awaits) to prevent races.
+        rememberInboundKey(key);
+      }
+
+      // Case A: upstream provides a timestamp -> treat exact (chatId+norm+inboundTs) as idempotent.
+      if (inboundTs && prev && prev.norm === norm && prev.inboundTs && prev.inboundTs === inboundTs) {
+        console.log('[ProviderRoute] Duplicate inbound text ignored via inboundTs (no messageId)', { chatId });
+        return res.send({ ok: true, deduped: true, reason: 'text_ts' });
+      }
+
+      // Case B: no timestamp -> best-effort window on arrival time.
+      if (!inboundTs && prev && prev.norm === norm && (nowMs - prev.ts) <= INBOUND_TEXT_WINDOW_MS) {
+        console.log('[ProviderRoute] Duplicate inbound text ignored (no messageId)', { chatId, windowMs: INBOUND_TEXT_WINDOW_MS });
+        return res.send({ ok: true, deduped: true, reason: 'text_window' });
+      }
+
+      lastInboundByChat.set(chatId, { norm, ts: inboundTs || nowMs, inboundTs: inboundTs || null });
+      if (lastInboundByChat.size > 10000) lastInboundByChat.clear();
+    }
+
+    if (messageId) rememberInboundId(messageId);
+
+    const now = new Date();
+
+    // Stale protection: ignore older events (when timestamp is provided)
+    if (inboundTs) {
+      const lastTs = lastInboundTsByChat.get(chatId);
+      if (lastTs && inboundTs < (lastTs - STALE_TOLERANCE_MS)) {
+        console.log('[ProviderRoute] Stale inbound event ignored', { chatId, inboundTs, lastTs });
+        return res.send({ ok: true, deduped: true, reason: 'stale_ts' });
+      }
+      // Reserve immediately to reduce races
+      lastInboundTsByChat.set(chatId, inboundTs);
+      if (lastInboundTsByChat.size > 20000) lastInboundTsByChat.clear();
+    }
+
+    // Ambil session lebih awal untuk keperluan FSM & handover
+    const session = await prisma.session.findUnique({ where: { chatId } });
+    const sessionData = (session && session.data) ? session.data : {};
+
+    // Log incoming user message into session history
+    await appendChatMessage(chatId, 'user', text);
+
+    // Ambil data chat SEBELUM di-update untuk menentukan welcome & human-mode
+    const existingChat = await prisma.chat.findUnique({ where: { chatId } });
+
+    // Human-mode check (do not auto-reply)
+    if (existingChat && existingChat.status === 'HUMAN') {
+      return res.send({ ok: true, info: 'In human mode' });
+    }
+
+    // Out-of-scope/technical question guard
+    if (isOutOfScopeTechnicalQuestion(text)) {
+      // Reset any pending handover offer so the user won't get redirected unexpectedly
+      try {
+        const currentState = session ? session.state : 'root';
+        const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0 };
+        await prisma.session.upsert({
+          where: { chatId },
+          create: { chatId, state: currentState, data: newData },
+          update: { state: currentState, data: newData }
+        });
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Failed to reset handover flags for out-of-scope message');
+      }
+
+      // Still record/update last seen for this chat
+      await prisma.chat.upsert({
+        where: { chatId },
+        create: { chatId, lastSeenAt: now },
+        update: { lastSeenAt: now }
+      });
+
+      await sendBotMessage(chatId, 'Maaf, saya hanya bisa menjawab seputaran STIKOM Bali.');
+      return res.send({ ok: true, source: 'out_of_scope' });
+    }
+
+    // Welcome logic: jika pertama kali chat atau sudah lewat threshold jam
+    const welcomeSetting = await prisma.setting.findUnique({ where: { key: 'welcome_message' } });
+
+    if (welcomeSetting) {
+      // Persisted guard: once welcome has been sent for this chat, don't send it again.
+      const welcomeAlreadySent = !!(sessionData && (sessionData.welcomeSentAt || sessionData.welcomeSent === true));
+      const isGreetingRestart = isPureGreetingRestart(text);
+
+      const thresholdHours = parseInt(process.env.WELCOME_THRESHOLD_HOURS || '24', 10);
+      let needWelcome = false;
+
+      if (!existingChat) {
+        // First-time chat
+        needWelcome = true;
+      } else {
+        const hoursSinceLastSeen = (now - new Date(existingChat.lastSeenAt)) / (1000 * 60 * 60);
+        needWelcome = hoursSinceLastSeen > thresholdHours;
+      }
+
+      // Greeting restart: if user sends a pure greeting (e.g. "Halo", "Hi", "Pagi"),
+      // treat it as restarting the session and re-show welcome. Do not hijack
+      // messages like "halo mau tanya biaya".
+      if (isGreetingRestart) {
+        // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
+        try {
+          const currentState = session ? session.state : 'root';
+          const isNumericMenu = looksLikeNumericWelcomeMenu(welcomeSetting.value);
+          const newData = { ...sessionData };
+
+          // Reset flow-related data so user truly starts fresh.
+          delete newData.registrationFlow;
+          delete newData.lastProgramHint;
+          delete newData.lastUnansweredText;
+          newData.handoverOffered = false;
+          newData.unansweredCount = 0;
+
+          newData.welcomeSent = true;
+          newData.welcomeSentAt = now.toISOString();
+          newData.numericMenuActive = isNumericMenu;
+          newData.numericMenuShownAt = isNumericMenu ? now.toISOString() : null;
+
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
+        }
+
+        await sendBotMessage(chatId, welcomeSetting.value);
+
+        // Greeting: stop after welcome to avoid extra replies.
+        // IMPORTANT: still upsert Chat.lastSeenAt so next message isn't treated as first-time.
+        await prisma.chat.upsert({
+          where: { chatId },
+          create: { chatId, lastSeenAt: now },
+          update: { lastSeenAt: now }
+        });
+
+        if (needWelcome && !welcomeAlreadySent) {
+          return res.send({ ok: true, source: 'welcome_only' });
+        }
+        return res.send({ ok: true, source: 'welcome_restart' });
+      }
+
+      // First-time/threshold welcome: send welcome first, then continue processing the same message
+      // so the user receives 2 separate messages (welcome + answer).
+      if (needWelcome && !welcomeAlreadySent) {
+        // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
+        try {
+          const currentState = session ? session.state : 'root';
+          const isNumericMenu = looksLikeNumericWelcomeMenu(welcomeSetting.value);
+          const newData = { ...(sessionData || {}) };
+
+          // Do not reset the whole flow here; just ensure we don't force handover loops.
+          newData.handoverOffered = false;
+          newData.unansweredCount = 0;
+
+          newData.welcomeSent = true;
+          newData.welcomeSentAt = now.toISOString();
+          newData.numericMenuActive = isNumericMenu;
+          newData.numericMenuShownAt = isNumericMenu ? now.toISOString() : null;
+
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
+        }
+
+        await sendBotMessage(chatId, welcomeSetting.value);
+      }
+    }
+
+    // Pastikan chat tercatat / update lastSeenAt setelah proses welcome
+    const chat = await prisma.chat.upsert({
+      where: { chatId },
+      create: { chatId, lastSeenAt: now },
+      update: { lastSeenAt: now }
+    });
+
+    // Jika sebelumnya bot sudah menawarkan handover, interpretasikan
+    // jawaban user (YA/TIDAK) sebelum memproses sebagai pertanyaan baru.
+    if (sessionData && sessionData.handoverOffered) {
+      const normalized = String(text || '').trim().toLowerCase();
+      const accept = /^(ya|y|iya|ok|oke|admin|cs|1)$/i.test(normalized);
+      const reject = /^(tidak|nggak|gak|ga|no|n|2)$/i.test(normalized);
+
+      if (accept) {
+        await prisma.chat.update({ where: { chatId }, data: { status: 'HUMAN' } });
+
+        const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0 };
+        if (session) {
+          await prisma.session.update({
+            where: { chatId },
+            data: { state: session.state, data: newData }
+          });
+        } else {
+          await prisma.session.create({ data: { chatId, state: 'root', data: newData } });
+        }
+
+        await sendBotMessage(
+          chatId,
+          'Terima kasih, permintaan Anda untuk berbicara dengan admin sudah kami terima.\n' +
+          'Silakan tunggu, admin/human agent kami akan segera menghubungi Anda melalui chat ini.'
+        );
+
+        const adminChatId = process.env.ADMIN_CHAT_ID;
+        if (adminChatId) {
+          const notif = `Handover otomatis dari ${chatId}.
+Pertanyaan terakhir yang tidak bisa dijawab bot:
+"${sessionData.lastUnansweredText || text}"`;
+          await provider.sendMessage(adminChatId, notif);
+        }
+
+        return res.send({ ok: true, handover: true, via: 'user_accept' });
+      }
+
+      if (reject) {
+        const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0 };
+        if (session) {
+          await prisma.session.update({
+            where: { chatId },
+            data: { state: session.state, data: newData }
+          });
+        } else {
+          await prisma.session.create({ data: { chatId, state: 'root', data: newData } });
+        }
+
+        await sendBotMessage(chatId, 'Baik, saya akan tetap mencoba menjawab pertanyaan Anda.');
+        return res.send({ ok: true, handover: false, userDeclined: true });
+      }
+      // Jika user tidak menjawab jelas YA/TIDAK, lanjut proses biasa di bawah.
+    }
+
+    // Pending disambiguation: user needs to choose between total awal masuk vs potongan per gelombang.
+    // This must run before numeric menu handling so replies like "1" or "2" are not hijacked.
+    try {
+      const pending = sessionData && sessionData.pendingFollowupChoice ? sessionData.pendingFollowupChoice : null;
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 10 : false; // 10 minutes
+      if (pending && pending.type === 'total_vs_discount' && pendingFresh) {
+        const choice = parseTotalOrDiscountChoice(text);
+        const currentState = session ? session.state : 'root';
+        const clearedData = { ...sessionData };
+        delete clearedData.pendingFollowupChoice;
+
+        if (choice === 'total') {
+          const ctx = await getConversationContext(chatId);
+          const computed = computeInitialEntryTotalFromBotCostBullets(ctx.lastBot);
+          if (computed && computed.items && computed.items.length === 4) {
+            const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser);
+            const header = program
+              ? `Baik, saya hitungkan total biaya awal masuk (butir 1–4) untuk ${program}:`
+              : 'Baik, saya hitungkan total biaya awal masuk (butir 1–4):';
+            const lines = [
+              header,
+              ...computed.items.map(it => `- ${it.label}: ${formatRupiah(it.amount)}`),
+              `Total biaya awal masuk: ${formatRupiah(computed.total)}`
+            ].join('\n');
+
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: clearedData },
+              update: { state: currentState, data: clearedData }
+            });
+
+            await sendBotMessage(chatId, lines);
+            return res.send({ ok: true, source: 'followup_compute_total', program: program || null });
+          }
+
+          // If we cannot compute locally, fall back to anchored RAG for total.
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: clearedData },
+            update: { state: currentState, data: clearedData }
+          });
+          // Continue normal flow below (RAG may handle it)
+        } else if (choice === 'discount') {
+          const ctx = await getConversationContext(chatId);
+          const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser);
+          const answerQ = 'Jelaskan skema potongan/diskon biaya pendaftaran per gelombang (jika ada), termasuk syarat singkat bila tertulis.';
+          const anchored = program ? `Program Studi: ${program}\n${answerQ}` : answerQ;
+
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: clearedData },
+            update: { state: currentState, data: clearedData }
+          });
+
+          if (process.env.ENABLE_RAG === 'true') {
+            const trainingCount = await prisma.trainingData.count().catch(() => 0);
+            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              const ragResult = await ragQuery(anchored, topK, { conversationContext: ctx.transcript || '', answerQuestion: answerQ });
+              if (ragResult && ragResult.success && ragResult.answer) {
+                await sendBotMessage(chatId, ragResult.answer);
+                return res.send({ ok: true, source: 'followup_discount_gelombang', ragUsed: true });
+              }
+            }
+          }
+
+          // If RAG cannot answer, continue below into fallback.
+        } else {
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: clearedData },
+            update: { state: currentState, data: clearedData }
+          });
+          await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
+          return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending followup choice handler failed');
+    }
+
+    // Pending total-cost computation:
+    // If user previously asked to calculate total, and the bot asked for gelombang,
+    // then a reply like "Gelombang 1" should trigger the computation instead of starting a new menu.
+    try {
+      const gel = parseGelombang(text);
+      if (gel) {
+        const pending = sessionData && sessionData.pendingTotalCost ? sessionData.pendingTotalCost : null;
+        const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+        const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 20 : false; // 20 minutes
+
+        const lastUserMsg = getLastMeaningfulUserMessageFromSessionData(sessionData);
+        const lastBotMsg = getLastBotMessageFromSessionData(sessionData);
+        const looksLikeFollowupForTotal = isTotalCostRequest(lastUserMsg) || lastBotAskedGelombangForTotal(lastBotMsg);
+
+        if ((pending && pendingFresh) || looksLikeFollowupForTotal) {
+          const breakdown = findLastInitialEntryCostBreakdownFromSessionData(sessionData);
+          const discounts = extractPendaftaranDiscountsByGelombangFromSessionData(sessionData);
+          const discountAmt = discounts && Object.prototype.hasOwnProperty.call(discounts, gel) ? discounts[gel] : null;
+
+          if (breakdown && breakdown.computed) {
+            const base = breakdown.computed;
+            const program =
+              (pending && pending.program ? String(pending.program) : null) ||
+              (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program ? String(sessionData.registrationFlow.program) : null) ||
+              (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+              extractProgramHint(breakdown.text) ||
+              null;
+
+            const header = program
+              ? `Baik, saya hitungkan total biaya awal masuk (butir 1–4) untuk ${program} (Gelombang ${gel}):`
+              : `Baik, saya hitungkan total biaya awal masuk (butir 1–4) (Gelombang ${gel}):`;
+
+            const lines = [
+              header,
+              ...base.items.map(it => `- ${it.label}: ${formatRupiah(it.amount)}`)
+            ];
+
+            let total = base.total;
+            if (typeof discountAmt === 'number' && Number.isFinite(discountAmt) && discountAmt > 0) {
+              total = Math.max(0, total - discountAmt);
+              lines.push(`- Potongan biaya pendaftaran (Gelombang ${gel}): -${formatRupiah(discountAmt)}`);
+              lines.push(`Total biaya awal masuk setelah potongan: ${formatRupiah(total)}`);
+              lines.push('Catatan: potongan di atas diasumsikan mengurangi biaya pendaftaran (sesuai penyebutan potongan/diskon).');
+            } else {
+              lines.push(`Total biaya awal masuk: ${formatRupiah(total)}`);
+            }
+
+            // Clear pending flags if any.
+            const currentState = session ? session.state : 'root';
+            const clearedData = { ...sessionData };
+            delete clearedData.pendingTotalCost;
+            delete clearedData.pendingFollowupChoice;
+            try {
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingTotalCost');
+            }
+
+            await sendBotMessage(chatId, lines.join('\n'));
+            return res.send({ ok: true, source: 'pending_total_cost_computed', gelombang: gel, program: program || null });
+          }
+
+          // No deterministic breakdown found; fall back to anchored RAG to compute using history.
+          if (process.env.ENABLE_RAG === 'true') {
+            const trainingCount = await prisma.trainingData.count().catch(() => 0);
+            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              const program =
+                (pending && pending.program ? String(pending.program) : null) ||
+                (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program ? String(sessionData.registrationFlow.program) : null) ||
+                (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+                null;
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              const q =
+                `${program ? `Program Studi: ${program}\n` : ''}` +
+                `User ingin dihitungkan total biaya awal masuk/total bayar untuk mendaftar.\n` +
+                `Gelombang: ${gel}.\n` +
+                `Tolong hitungkan total yang perlu dibayar (awal masuk / butir 1–4 jika tersedia), masukkan potongan biaya pendaftaran untuk gelombang tersebut bila ada, dan tampilkan perhitungannya.`;
+
+              const ragResult = await ragQuery(q, topK, { conversationContext: JSON.stringify((sessionData && sessionData.messages) ? sessionData.messages : []).slice(0, 1200), answerQuestion: q });
+              if (ragResult && ragResult.success && ragResult.answer) {
+                const currentState = session ? session.state : 'root';
+                const clearedData = { ...sessionData };
+                delete clearedData.pendingTotalCost;
+                delete clearedData.pendingFollowupChoice;
+                try {
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: clearedData },
+                    update: { state: currentState, data: clearedData }
+                  });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to clear pendingTotalCost after RAG');
+                }
+
+                await sendBotMessage(chatId, ragResult.answer);
+                return res.send({ ok: true, source: 'pending_total_cost_rag', gelombang: gel, ragUsed: true });
+              }
+            }
+          }
+
+          // If we cannot compute, ask for the missing breakdown explicitly.
+          await sendBotMessage(
+            chatId,
+            `Siap, kak (Gelombang ${gel}). Untuk menghitung totalnya, saya perlu rincian komponen biaya awal masuk (butir 1–4) yang kakak maksud.\n` +
+              'Boleh kirimkan daftar biayanya (pendaftaran, DPP, biaya semester awal, dll) atau screenshot/teks rincian tersebut?'
+          );
+          return res.send({ ok: true, source: 'pending_total_cost_need_breakdown', gelombang: gel });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending total-cost handler failed');
+    }
+
+    // Pending menu 3 (Biaya Pendidikan & Skema Pembayaran):
+    // When user selects menu 3, we ask for prodi (SI/TI/BD/SK) and optionally gelombang.
+    // The follow-up reply should be handled here before numeric menus so that short replies like "TI" are accepted.
+    try {
+      const pending = sessionData && sessionData.pendingMenuCost ? sessionData.pendingMenuCost : null;
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 20 : false; // 20 minutes
+
+      if (pending && pendingFresh) {
+        const trimmed = String(text || '').trim();
+
+        // If user switched back to main numeric menu (1-7), don't hijack.
+        try {
+          const selection = getNumericMenuSelection(trimmed);
+          const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
+          const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
+          const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
+            ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+            : false;
+
+          if (selection && selection >= 1 && selection <= 7 && sessionData && sessionData.numericMenuActive && menuFresh) {
+            try {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingMenuCost;
+              delete sessionData.pendingMenuCost;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingMenuCost (menu override)');
+            }
+            // Let numeric menu handler run below.
+          } else {
+            const program = parseS1ProgramChoice(trimmed);
+            if (program) {
+              const waveKey = parseScheduleWaveKey(trimmed);
+              const currentState = session ? session.state : 'root';
+
+              // Clear pending and remember the program hint for future cost follow-ups.
+              try {
+                const clearedData = { ...(sessionData || {}), lastProgramHint: program };
+                delete clearedData.pendingMenuCost;
+                delete sessionData.pendingMenuCost;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingMenuCost');
+              }
+
+              const basePrefix =
+                `Program Studi: ${program}\n` +
+                `${waveKey ? `Gelombang: ${waveKey}\n` : ''}`;
+
+              // Query 1: rincian biaya & skema pembayaran/cicilan.
+              const biayaQ =
+                'Jelaskan rincian biaya pendidikan untuk program studi ini (komponen seperti pendaftaran, DPP, biaya per semester, atribut, dll jika ada). ' +
+                'Jelaskan skema pembayaran/cicilan bila tertulis (mis. per komponen / tahapan pembayaran). ' +
+                'Jangan fokus ke potongan/diskon gelombang kecuali disebut sebagai bagian skema pembayaran. ' +
+                'Jika rincian biaya atau skema cicilan tidak tercantum, tulis dengan jelas: "tidak tercantum".';
+
+              // Query 2: potongan/diskon per gelombang (jika ada).
+              const discountQ =
+                'Jelaskan potongan/diskon biaya (terutama biaya pendaftaran, dan bila ada: DPP/komponen lain) per gelombang. ' +
+                'Sebutkan angka/nominal dan gelombangnya bila tertulis. ' +
+                'Jika potongan/diskon tidak tercantum, tulis: "tidak tercantum".';
+
+              let biayaAnswer = null;
+              let discountAnswer = null;
+
+              if (process.env.ENABLE_RAG === 'true') {
+                const trainingCount = await prisma.trainingData.count().catch(() => 0);
+                if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                  const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+
+                  try {
+                    const q1 = basePrefix + biayaQ;
+                    const r1 = await ragQuery(q1, topK, { answerQuestion: biayaQ, minScore: 0 });
+                    if (r1 && r1.success && r1.answer) biayaAnswer = String(r1.answer || '').trim();
+                  } catch (e) {
+                    logger.warn({ err: e.message }, '[Provider] pendingMenuCost biaya RAG query failed');
+                  }
+
+                  try {
+                    const q2 = basePrefix + discountQ;
+                    const r2 = await ragQuery(q2, topK, { answerQuestion: discountQ, minScore: 0 });
+                    if (r2 && r2.success && r2.answer) discountAnswer = String(r2.answer || '').trim();
+                  } catch (e) {
+                    logger.warn({ err: e.message }, '[Provider] pendingMenuCost discount RAG query failed');
+                  }
+                }
+              }
+
+              const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+              if (biayaAnswer && discountAnswer && norm(biayaAnswer) === norm(discountAnswer)) discountAnswer = null;
+
+              if (biayaAnswer || discountAnswer) {
+                let finalAnswer = '';
+                if (biayaAnswer && discountAnswer) {
+                  finalAnswer = `${biayaAnswer}\n\nPotongan/Diskon (jika ada)\n${discountAnswer}`;
+                } else if (biayaAnswer) {
+                  finalAnswer = biayaAnswer;
+                } else {
+                  finalAnswer =
+                    'Saya menemukan info potongan/diskon, namun rincian biaya pendidikan & skema pembayaran/cicilan yang lengkap belum terlihat jelas di informasi yang tersedia saat ini.\n\n' +
+                    discountAnswer;
+                }
+
+                await sendBotMessage(chatId, finalAnswer);
+                return res.send({ ok: true, source: 'pending_menu_cost_answer', program, ragUsed: true });
+              }
+
+              await sendBotMessage(
+                chatId,
+                `Saya belum menemukan rincian biaya & skema pembayaran untuk ${program} di informasi yang tersedia saat ini. ` +
+                  'Kalau kakak mau, tulis bagian yang ingin dicek (mis. biaya pendaftaran/DPP/biaya semester/cicilan), ' +
+                  'atau kirimkan rincian biayanya (teks/screenshot) supaya bisa saya hitungkan/uraikan.'
+              );
+              return res.send({ ok: true, source: 'pending_menu_cost_no_data', program, ragUsed: false });
+            }
+
+            // If user asks a brand new question with a topic, don't keep hijacking.
+            if (looksLikeProgramSpecificQuestion(trimmed) && !isPureS1ProgramSelection(trimmed)) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const clearedData = { ...(sessionData || {}) };
+                delete clearedData.pendingMenuCost;
+                delete sessionData.pendingMenuCost;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingMenuCost (new topic)');
+              }
+              // Continue normal processing.
+            } else {
+              await sendBotMessage(
+                chatId,
+                'Untuk info biaya & skema pembayaran, kakak mau untuk prodi apa?\n' +
+                  'Balas: SI / TI / BD / SK.\n' +
+                  'Kalau sudah tahu gelombang, tulis juga (contoh: "TI gelombang 2B").'
+              );
+              return res.send({ ok: true, source: 'pending_menu_cost_need_program' });
+            }
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Pending menu-cost guard failed');
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending menu-cost handler failed');
+    }
+    // If the bot just asked "gelombang yang mana?" for jadwal PMB,
+    // accept replies like "2 b" (arabic) as well as roman, then rewrite
+    // into a concrete schedule question for RAG.
+    try {
+      const pending = sessionData && sessionData.pendingScheduleWave ? sessionData.pendingScheduleWave : null;
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 30 : false; // 30 minutes
+
+      if (pending && pendingFresh) {
+        // If the user is replying to the main numeric welcome menu (1-7), do NOT hijack.
+        // This prevents cases where a stale pendingScheduleWave causes menu selection "1" to be treated as a wave.
+        try {
+          const lastBot = getLastBotMessageFromSessionData(sessionData);
+          const selection = getNumericMenuSelection(text);
+          const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
+          const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
+          const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
+            ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+            : false;
+
+          // If user sends a bare 1-7 while the numeric menu is active/fresh, treat it as
+          // switching back to the main menu (even if we're currently waiting for a schedule wave).
+          // This avoids confusing replies like "1" being interpreted as a wave selection.
+          if (selection && selection >= 1 && selection <= 7 && sessionData && sessionData.numericMenuActive && menuFresh) {
+            // User switched context back to the main menu; clear the pending schedule state.
+            try {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingScheduleWave;
+              delete sessionData.pendingScheduleWave;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingScheduleWave (menu override)');
+            }
+            // Let the numeric menu handler run below.
+          } else {
+            // Normal pending schedule handling continues below.
+            const trimmed = String(text || '').trim();
+            const waveKey = parseScheduleWaveKey(trimmed);
+            const looksLikeWaveReply = looksLikeScheduleWaveSelectionReply(trimmed);
+
+            // Only accept waveKey when reply is unambiguous.
+            const isExplicitWaveWord = /\b(gelombang|gel\.?|gbg)\b/i.test(trimmed);
+            const isSpecialWave = waveKey === 'KHUSUS' || /^SISIPAN\s+/i.test(String(waveKey || ''));
+            const hasLetter = /\b[A-C]\b/.test(String(waveKey || ''));
+            const acceptWave = (isSpecialWave || hasLetter) && (looksLikeWaveReply || isExplicitWaveWord);
+
+            if (acceptWave && waveKey) {
+              // Clear pending state early so we don't re-trigger if RAG takes time.
+              try {
+                const currentState = session ? session.state : 'root';
+                const clearedData = { ...(sessionData || {}) };
+                delete clearedData.pendingScheduleWave;
+                delete sessionData.pendingScheduleWave;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingScheduleWave');
+              }
+
+              if (waveKey === 'KHUSUS') text = 'jadwal gelombang khusus';
+              else text = `jadwal gelombang ${waveKey}`;
+            } else {
+              // If the user asks a new topic (e.g. alur/syarat/info PMB), don't hijack.
+              // Clear pending and continue normal processing.
+              if (looksLikeNewTopicQuestion(trimmed) && !looksLikeWaveReply && !isAcknowledgementOnly(trimmed)) {
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const clearedData = { ...(sessionData || {}) };
+                  delete clearedData.pendingScheduleWave;
+                  delete sessionData.pendingScheduleWave;
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: clearedData },
+                    update: { state: currentState, data: clearedData }
+                  });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to clear pendingScheduleWave (new topic)');
+                }
+              } else {
+                // Otherwise, keep pending and ask user to specify the wave.
+                await sendBotMessage(
+                  chatId,
+                  'Siap, kak. Untuk cek jadwal PMB, kakak maksud gelombang yang mana?\n' +
+                    'Contoh balasan: "2 B" / "Gelombang II B" / "Khusus" / "Sisipan 1".'
+                );
+                return res.send({ ok: true, source: 'pending_schedule_wave_clarify' });
+              }
+            }
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Pending schedule-wave guard failed');
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending schedule-wave handler failed');
+    }
+
+    // Pending wave clarification (from RAG clarify-wave prompt):
+    // If the user previously mentioned a specific wave (e.g., "gelombang 2 B") and the bot asked
+    // what kind of info they want (schedule/discount/cost), then a follow-up like "Jadwal pendaftaran"
+    // should reuse that wave instead of asking for it again.
+    try {
+      const pending = sessionData && sessionData.pendingWaveClarification ? sessionData.pendingWaveClarification : null;
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 30 : false; // 30 minutes
+
+      if (pending && pendingFresh) {
+        const trimmed = String(text || '').trim();
+        const t = trimmed.toLowerCase();
+
+        // Avoid hijacking numeric welcome menu choices.
+        const selection = getNumericMenuSelection(trimmed);
+        if (!(selection && sessionData && sessionData.numericMenuActive)) {
+          const waveKey = pending.scheduleWaveKey ? String(pending.scheduleWaveKey) : null;
+          const gel = pending.gelombang ? String(pending.gelombang) : null;
+          const chosenWave = waveKey || gel;
+
+          const wantsSchedule = /(jadwal|tanggal|pendaftaran|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|sampai\s+kapan|deadline|penutupan|batas\s+waktu)/i.test(t);
+          const wantsDiscount = /(potongan|diskon)/i.test(t);
+          const wantsCost = /(biaya|dpp|tanpa\s+potongan|pembayaran|cicil|cicilan)/i.test(t);
+
+          if (chosenWave && (wantsSchedule || wantsDiscount || wantsCost)) {
+            // Clear pending state early to avoid loops.
+            try {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingWaveClarification;
+              delete sessionData.pendingWaveClarification;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingWaveClarification');
+            }
+
+            if (wantsSchedule) {
+              text = `jadwal pendaftaran gelombang ${chosenWave}`;
+            } else if (wantsDiscount) {
+              const base = gel || chosenWave;
+              text = `potongan biaya pendaftaran gelombang ${base}`;
+            } else if (wantsCost) {
+              const base = gel || chosenWave;
+              if (/tanpa\s+potongan/i.test(trimmed)) text = `biaya pendaftaran gelombang ${base} tanpa potongan`;
+              else text = `biaya pendaftaran gelombang ${base}`;
+            }
+          } else {
+            // If user changes topic, clear pending so it won't interfere later.
+            if (looksLikeNewTopicQuestion(trimmed) && !isAcknowledgementOnly(trimmed)) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const clearedData = { ...(sessionData || {}) };
+                delete clearedData.pendingWaveClarification;
+                delete sessionData.pendingWaveClarification;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingWaveClarification (new topic)');
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending wave-clarification handler failed');
+    }
+
+    // Contextual numeric selection:
+    // If the last bot message contains numbered options and the user replies with a bare number,
+    // interpret it as selecting that option (prevents welcome menu from hijacking).
+    let contextualNumericHandled = false;
+    try {
+      const selection = getNumericMenuSelection(text);
+      if (selection) {
+        const lastBot = await getLastBotMessage(sessionData, chatId);
+
+        // Robust PMB submenu handling:
+        // If the bot recently showed the PMB submenu but the last bot message isn't readable yet
+        // (race condition), use a short-lived pending flag to interpret 1-4.
+        const pendingPmb = sessionData && sessionData.pendingPmbMenu ? sessionData.pendingPmbMenu : null;
+        const pendingTs = pendingPmb && pendingPmb.ts ? new Date(pendingPmb.ts) : null;
+        const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 10 : false; // 10 minutes
+
+        if (!lastBot && pendingFresh && selection >= 1 && selection <= 4) {
+          if (selection === 3) text = 'jadwal PMB';
+          else if (selection === 2) text = 'syarat dan dokumen PMB';
+          else if (selection === 4) text = 'kontak PMB';
+          else if (selection === 1) text = 'alur / cara daftar PMB';
+          contextualNumericHandled = true;
+          console.log('[ProviderRoute] Contextual numeric selection applied via pendingPmbMenu', { chatId, selection });
+
+          // Clear pending flag so future numbers won't be misinterpreted.
+          try {
+            const currentState = session ? session.state : 'root';
+            const cleared = { ...(sessionData || {}) };
+            delete cleared.pendingPmbMenu;
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: cleared },
+              update: { state: currentState, data: cleared }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pendingPmbMenu');
+          }
+        } else if (lastBot) {
+          const isPmbSubmenu = /\bmenu\s+pmb\b/i.test(lastBot);
+
+          // If this is the PMB submenu, always treat numeric reply as a submenu choice
+          // even if the message resembles the numeric welcome menu.
+          if (isPmbSubmenu) {
+            const options = parseNumberedOptionsFromBotMessage(lastBot);
+            const chosen = options && options[selection] ? String(options[selection]).trim() : '';
+            if (chosen || (selection >= 1 && selection <= 4)) {
+              const chosenText = chosen || String(selection);
+              if (/jadwal/i.test(chosenText) || selection === 3) text = 'jadwal PMB';
+              else if (/(syarat|dokumen)/i.test(chosenText) || selection === 2) text = 'syarat dan dokumen PMB';
+              else if (/kontak/i.test(chosenText) || selection === 4) text = 'kontak PMB';
+              else if (/(alur|cara\s+daftar|langkah)/i.test(chosenText) || selection === 1) text = 'alur / cara daftar PMB';
+              else text = `info PMB: ${chosenText}`;
+
+              contextualNumericHandled = true;
+              console.log('[ProviderRoute] Contextual numeric selection applied (PMB submenu)', { chatId, selection });
+
+              // Clear pending PMB flag if any.
+              try {
+                const currentState = session ? session.state : 'root';
+                const cleared = { ...(sessionData || {}) };
+                delete cleared.pendingPmbMenu;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: cleared },
+                  update: { state: currentState, data: cleared }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingPmbMenu');
+              }
+            }
+          } else if (!looksLikeNumericWelcomeMenu(lastBot) && looksLikeNumberedChoicePrompt(lastBot)) {
+            const options = parseNumberedOptionsFromBotMessage(lastBot);
+            const chosen = options && options[selection] ? String(options[selection]).trim() : '';
+            if (chosen) {
+              text = `Saya memilih opsi ${selection}: ${chosen}`;
+              contextualNumericHandled = true;
+              console.log('[ProviderRoute] Contextual numeric selection applied', { chatId, selection });
+            }
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Contextual numeric selection handler failed');
+    }
+
+    // Bare numeric reply outside any numbered-choice prompt:
+    // If the user sends just a number but the last bot message was NOT the welcome menu
+    // and also not a numbered-choice prompt, prefer re-showing the welcome menu.
+    // This prevents accidental hijacking (e.g., user says "1" after receiving a schedule answer).
+    try {
+      if (!contextualNumericHandled) {
+        const selection = getNumericMenuSelection(text);
+        const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
+        const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
+        const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
+          ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+          : false;
+
+        if (selection && sessionData && sessionData.numericMenuActive && menuFresh) {
+          const lastBot = await getLastBotMessage(sessionData, chatId);
+          // Only apply re-show logic when we have a last bot message to judge context.
+          // If lastBot is missing (older sessions/tests), skip this block so the normal
+          // numeric menu handler can process the selection.
+          if (!lastBot) {
+            // Do nothing; continue to numeric-menu handler below.
+          } else {
+            const lastWasWelcomeMenu = looksLikeNumericWelcomeMenu(lastBot);
+            const lastWasChoicePrompt = looksLikeNumberedChoicePrompt(lastBot);
+
+            if (!lastWasWelcomeMenu && !lastWasChoicePrompt) {
+              if (welcomeSetting && welcomeSetting.value) {
+                // Refresh shownAt so menu remains selectable.
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const newData = { ...(sessionData || {}), numericMenuActive: true, numericMenuShownAt: now.toISOString() };
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: newData },
+                    update: { state: currentState, data: newData }
+                  });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to refresh numericMenuShownAt');
+                }
+
+                await sendBotMessage(chatId, welcomeSetting.value);
+                return res.send({ ok: true, source: 'numeric_menu_reshow' });
+              }
+
+              await sendBotMessage(chatId, 'Siap, kak. Kakak mau pilih menu utama?\nKetik: "menu" untuk melihat pilihan, atau tulis pertanyaan lengkapnya ya.');
+              return res.send({ ok: true, source: 'numeric_menu_need_context' });
+            }
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Bare numeric re-show handler failed');
+    }
+
+    // Numeric welcome-menu selection (1-7)
+    // Triggered only when the welcome message looks like a numbered menu and was recently shown.
+    try {
+      if (!contextualNumericHandled) {
+        const selection = getNumericMenuSelection(text);
+        const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
+        const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
+        const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
+          ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+          : false;
+
+        // IMPORTANT: only treat numbers as welcome-menu selections when the last bot message
+        // actually looks like the numeric welcome menu. This avoids hijacking other flows.
+        // Also: only load lastBot when we actually have a numeric selection to interpret.
+        let lastWasWelcomeMenu = false;
+        if (selection && sessionData && sessionData.numericMenuActive && menuFresh) {
+          const lastBot = await getLastBotMessage(sessionData, chatId);
+          // If we can't see the last bot message (older sessions/tests), fall back to
+          // numericMenuActive+fresh as the indicator that the welcome menu context is active.
+          lastWasWelcomeMenu = !lastBot ? true : looksLikeNumericWelcomeMenu(lastBot);
+        }
+
+        if (selection && sessionData && sessionData.numericMenuActive && menuFresh && lastWasWelcomeMenu) {
+        // Dynamic routing based on the actual welcome menu option text.
+        // This prevents mismatches when welcome_message numbering is customized.
+        const welcomeLabel = resolveWelcomeMenuLabel(sessionData, welcomeSetting && welcomeSetting.value ? welcomeSetting.value : '', selection);
+        const effective = welcomeLabel ? inferWelcomeMenuEffectiveSelectionFromLabel(welcomeLabel) : null;
+
+        if (welcomeLabel && (effective === 'handover' || labelLooksLikeAdminHandover(welcomeLabel))) {
+          // Offer handover (do not switch immediately), consistent with existing behavior.
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = { ...prevData, handoverOffered: true };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+
+          await sendBotMessage(
+            chatId,
+            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
+            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+          );
+          return res.send({ ok: true, source: 'numeric_menu', selection });
+        }
+
+        if (welcomeLabel && (effective === 'location' || labelLooksLikeCampusLocation(welcomeLabel))) {
+          const question = 'Berikan lokasi/alamat kampus ITB STIKOM Bali (Denpasar/Renon, Jimbaran, Abiansemal) dan kontak singkat jika ada.';
+
+          let answer = null;
+          if (process.env.ENABLE_RAG === 'true') {
+            const trainingCount = await prisma.trainingData.count().catch(() => 0);
+            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              const ragResult = await ragQuery(question, topK, { answerQuestion: question, minScore: 0 });
+              if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
+            }
+          }
+
+          if (!answer) {
+            try {
+              const enableWeb = String(process.env.ENABLE_WEB_SEARCH_FALLBACK || 'false').toLowerCase() === 'true';
+              if (enableWeb) {
+                const web = await webSearchFallbackAnswer('Lokasi dan alamat kampus ITB STIKOM Bali (Denpasar/Renon, Jimbaran, Abiansemal) beserta kontak', {
+                  seedUrl: process.env.WEB_SEARCH_SEED_URL || 'https://www.stikom-bali.ac.id/id/'
+                });
+                if (web && web.ok && web.answer) answer = web.answer;
+              }
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Location web fallback failed');
+            }
+          }
+
+          if (!answer) {
+            answer = 'Untuk lokasi kampus, kakak ingin yang mana: Denpasar/Renon, Jimbaran, atau Abiansemal? Nanti saya kirim alamat & kontak yang tersedia.';
+          }
+
+          await sendBotMessage(chatId, answer);
+          return res.send({ ok: true, source: 'numeric_menu', selection, label: welcomeLabel, ragUsed: !!(answer && process.env.ENABLE_RAG === 'true') });
+        }
+
+        // Backward-compatible numeric 7 still triggers handover even if labels weren't parsed.
+        if (selection === 7) {
+          // Offer handover (do not switch immediately), consistent with existing behavior.
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = { ...prevData, handoverOffered: true };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+
+          await sendBotMessage(
+            chatId,
+            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
+            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+          );
+          return res.send({ ok: true, source: 'numeric_menu', selection });
+        }
+
+        const effectiveSelection = (typeof effective === 'number' && Number.isFinite(effective)) ? effective : selection;
+
+        const menu = NUMERIC_MENU_MAP[effectiveSelection];
+        if (menu) {
+          // Persist last selection so future follow-ups can be interpreted.
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = {
+              ...sessionData,
+              lastNumericMenuSelection: selection,
+              lastNumericMenuLabel: welcomeLabel || menu.label,
+              lastNumericMenuEffectiveSelection: effectiveSelection
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist numeric menu selection');
+          }
+
+          // Menu 3 (Biaya Pendidikan & Skema Pembayaran): always ask for prodi first.
+          // This avoids generic replies and yields more accurate RAG queries.
+          if (effectiveSelection === 3) {
+            try {
+              const currentState = session ? session.state : 'root';
+              const newData = {
+                ...(sessionData || {}),
+                lastNumericMenuSelection: selection,
+                lastNumericMenuLabel: welcomeLabel || menu.label,
+                lastNumericMenuEffectiveSelection: effectiveSelection,
+                pendingMenuCost: { ts: new Date().toISOString() }
+              };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingMenuCost');
+            }
+
+            await sendBotMessage(
+              chatId,
+              `Baik, Anda memilih: ${menu.label}.\n` +
+                'Untuk biaya & skema pembayaran, kakak mau untuk prodi apa?\n' +
+                'Balas: SI / TI / BD / SK.\n' +
+                'Kalau sudah tahu gelombang, tulis juga (contoh: "TI gelombang 2B").'
+            );
+            return res.send({ ok: true, source: 'numeric_menu', selection });
+          }
+
+          // Prefer RAG if enabled/training exists.
+          let answer = null;
+          if (process.env.ENABLE_RAG === 'true') {
+            const trainingCount = await prisma.trainingData.count().catch(() => 0);
+            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              const ragResult = await ragQuery(menu.ragQuestion, topK, { answerQuestion: menu.ragQuestion, minScore: 0 });
+              if (ragResult && ragResult.success && ragResult.answer && contextsLookRelevantForMenu(effectiveSelection, ragResult.contexts)) {
+                answer = ragResult.answer;
+              }
+            }
+          }
+
+          // If RAG doesn't have relevant context (common for Facilities/Career), try web excerpt fallback.
+          if (!answer && (effectiveSelection === 5 || effectiveSelection === 6)) {
+            try {
+              const enableWeb = String(process.env.ENABLE_WEB_SEARCH_FALLBACK || 'false').toLowerCase() === 'true';
+              if (enableWeb) {
+                const q = effectiveSelection === 5
+                  ? 'Fasilitas kampus ITB STIKOM Bali'
+                  : effectiveSelection === 6
+                    ? 'Prospek karier lulusan ITB STIKOM Bali'
+                    : menu.ragQuestion;
+
+                const web = await webSearchFallbackAnswer(q, { seedUrl: process.env.WEB_SEARCH_SEED_URL || 'https://www.stikom-bali.ac.id/id/' });
+                if (web && web.ok && web.answer) answer = web.answer;
+              }
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Numeric menu web fallback failed');
+            }
+          }
+
+          if (!answer) {
+            if (effectiveSelection === 1) {
+              // Important: avoid wording that looks like the main welcome menu.
+              // We want contextual numeric selection to pick up the next reply (1-4)
+              // without being hijacked by the welcome menu handler.
+              answer =
+                `Baik, Anda memilih: ${menu.label}.\n\n` +
+                'Menu PMB:\n' +
+                '1) Alur / cara daftar\n' +
+                '2) Syarat & dokumen\n' +
+                '3) Jadwal PMB\n' +
+                '4) Kontak PMB\n\n' +
+                'Balas angka 1-4.';
+
+              // Persist a short-lived flag so a fast user reply (race) can still be interpreted.
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...(sessionData || {}), pendingPmbMenu: { ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingPmbMenu');
+              }
+            } else if (effectiveSelection === 5) {
+              // Facilities often needs a campus context.
+              answer =
+                `Baik, Anda memilih: ${menu.label}.\n` +
+                'Kakak ingin info fasilitas untuk kampus yang mana? (Denpasar/Renon, Jimbaran, atau Abiansemal)\n' +
+                'Atau kakak cari fasilitas tertentu (mis. lab, perpustakaan, wifi, parkir)?';
+            } else {
+              answer =
+                `Baik, Anda memilih: ${menu.label}.\n` +
+                `Agar saya jawab tepat, boleh tulis pertanyaan spesifiknya?\n` +
+                `Contoh: "jadwal pendaftaran", "syarat pendaftaran", "biaya gelombang 1", atau "program studi yang tersedia".`;
+            }
+          }
+
+          if (effectiveSelection === 2) {
+            const base = String(answer || '');
+            const saysSkNotListed = /sistem\s*komputer[\s\S]{0,40}tidak\s*tercantum|\bsk\b[\s\S]{0,20}tidak\s*tercantum/i.test(base);
+            const mentionsSk = /(sistem\s*komputer|\bsk\b)/i.test(base);
+
+            // If the model says SK is not listed (or simply omits it), double-check directly from training chunks.
+            if (process.env.ENABLE_RAG === 'true') {
+              const detectedS1 = await detectProgramsFromTrainingViaProbes(ragQuery);
+              const detectedNonS1 = await detectNonS1ProgramsFromTrainingViaProbes(ragQuery);
+
+              // If the model is omitting SK or claiming it's not listed, prefer deterministic lists.
+              if ((!mentionsSk || saysSkNotListed) && detectedS1 && detectedS1.found && detectedS1.found.length > 0) {
+                const s1Lines = detectedS1.found.map((p) => `- ${p.label}`);
+                const nonS1Lines = (detectedNonS1 && detectedNonS1.found && detectedNonS1.found.length > 0)
+                  ? detectedNonS1.found.map((p) => `- ${p.label}`)
+                  : [];
+
+                let msg =
+                  'Program studi yang tersedia:\n\n' +
+                  'S1 (Sarjana)\n' +
+                  s1Lines.join('\n');
+
+                if (nonS1Lines.length > 0) {
+                  msg += '\n\nD3/Diploma atau S2/Pascasarjana\n' + nonS1Lines.join('\n');
+                }
+
+                msg +=
+                  '\n\nKalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+                answer = msg;
+              } else if (answer) {
+                // Keep existing answer, but ensure the operational list is visible and avoid misleading omissions.
+                answer = augmentProgramStudyAnswer(answer);
+              }
+            } else if (answer) {
+              answer = augmentProgramStudyAnswer(answer);
+            }
+          }
+
+          await sendBotMessage(chatId, answer);
+          return res.send({ ok: true, source: 'numeric_menu', selection });
+        }
+      }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Numeric menu handler failed');
+    }
+
+    // Gratitude / compliment: respond politely, don't trigger RAG.
+    if (isGratitudeOrCompliment(text)) {
+      await sendBotMessage(chatId, gratitudeReply());
+      return res.send({ ok: true, source: 'gratitude' });
+    }
+
+    // Registration onboarding flow (deterministic)
+    // "mau daftar" -> pilih jenjang (S1/S2) -> pilih prodi (S1)
+    try {
+      const trimmed = String(text || '').trim();
+      const degree = parseDegreeChoice(trimmed);
+      const s1Program = parseS1ProgramChoice(trimmed);
+
+      // Escape hatch: if a registration flow is in progress but the user is clearly asking for info
+      // (jadwal/syarat/kontak/biaya), do not keep hijacking them into registration steps.
+      try {
+        const flow = sessionData && sessionData.registrationFlow ? sessionData.registrationFlow : null;
+        const stage = flow && flow.stage ? String(flow.stage) : '';
+        const looksLikeInfoAsk = /\b(jadwal|syarat|dokumen|kontak|biaya|beasiswa|akreditasi|fasilitas|karier|karir|lulusan)\b/i.test(trimmed);
+        const explicitRegisterIntent = looksLikeRegistrationIntent(trimmed);
+        if ((stage === 'choose_degree' || stage === 'choose_program') && looksLikeInfoAsk && !explicitRegisterIntent) {
+          const currentState = session ? session.state : 'root';
+          const newData = { ...sessionData };
+          delete newData.registrationFlow;
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Registration flow escape hatch failed');
+      }
+
+      // If user already chose a program, allow simple follow-up keywords.
+      // Example: after choosing TI, user can reply: "biaya" / "alur" / "kontak".
+      if (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.stage === 'done') {
+        const flow = sessionData.registrationFlow;
+        const program = flow && flow.program ? String(flow.program) : (sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+        const wantsTotal = isTotalCostRequest(trimmed);
+        const choice = parseRegistrationInfoChoice(trimmed);
+        const keywordOnly = /^(alur|biaya|kontak)$/i.test(trimmed);
+
+        if (flow && flow.degree === 'S1' && program && wantsTotal) {
+          const answer = await answerTotalCostForS1Program(chatId, program, trimmed);
+          if (answer) {
+            // If the answer asks for gelombang to compute total, persist a pending follow-up.
+            if (answerAsksGelombangForTotal(answer)) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...sessionData, pendingTotalCost: { type: 's1_total', program, ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingTotalCost');
+              }
+            }
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'registration_followup', choice: 'total', degree: 'S1', program });
+          }
+        }
+
+        // If the message is already a specific question (not just "biaya/kontak/alur"), answer directly.
+        if (flow && flow.degree === 'S1' && program && !keywordOnly && looksLikeProgramSpecificQuestion(trimmed)) {
+          let answer = null;
+          if (process.env.ENABLE_RAG === 'true') {
+            const trainingCount = await prisma.trainingData.count().catch(() => 0);
+            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              const q = `Program Studi: ${program}\n${trimmed}`;
+              const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+              if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
+            }
+          }
+
+          if (answer) {
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'registration_followup', choice: 'rag', degree: 'S1', program });
+          }
+        }
+
+        if (flow && flow.degree === 'S1' && program && choice) {
+          if (choice === 'alur') {
+            await sendBotMessage(
+              chatId,
+              'Untuk alur/langkah pendaftaran, di data yang tersedia saat ini belum ada panduan langkah demi langkah yang lengkap.\n' +
+              'Saya bisa bantu berikan kontak kampus/PMB untuk panduan pendaftaran resmi.\n\n' +
+              'Kalau mau, balas: "kontak".'
+            );
+            return res.send({ ok: true, source: 'registration_followup', choice, degree: 'S1', program });
+          }
+
+          if (choice === 'kontak') {
+            // Prefer web excerpt fallback for contacts if enabled.
+            let answer = null;
+            try {
+              const enableWeb = String(process.env.ENABLE_WEB_SEARCH_FALLBACK || 'false').toLowerCase() === 'true';
+              if (enableWeb) {
+                const web = await webSearchFallbackAnswer('Kontak pendaftaran ITB STIKOM Bali (telepon/WA, email, website, alamat)', {
+                  seedUrl: process.env.WEB_SEARCH_SEED_URL || 'https://www.stikom-bali.ac.id/id/'
+                });
+                if (web && web.ok && web.answer) answer = web.answer;
+              }
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Registration follow-up web fallback failed');
+            }
+
+            if (!answer && process.env.ENABLE_RAG === 'true') {
+              try {
+                const trainingCount = await prisma.trainingData.count().catch(() => 0);
+                if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                  const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+                  const q = 'Berikan kontak pendaftaran ITB STIKOM Bali: nomor telepon/WA, email, website, dan alamat kampus (jika ada di dokumen).';
+                  const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+                  if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
+                }
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Registration follow-up RAG contact failed');
+              }
+            }
+
+            if (!answer) {
+              answer = 'Boleh sebutkan kampus yang dimaksud (Denpasar / Jimbaran / Abiansemal)? Nanti saya bantu kirim kontak yang sesuai.';
+            }
+
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'registration_followup', choice, degree: 'S1', program });
+          }
+
+          if (choice === 'biaya') {
+            let answer = null;
+            if (process.env.ENABLE_RAG === 'true') {
+              const trainingCount = await prisma.trainingData.count().catch(() => 0);
+              if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+                const q = `Program Studi: ${program}\nJelaskan rincian biaya pendidikan untuk S1 (pendaftaran, DPP, biaya per semester, dan komponen awal masuk) serta skema cicilan/pembayaran yang tertulis di dokumen.`;
+                const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+                if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
+              }
+            }
+
+            if (!answer) {
+              answer = `Baik, untuk S1 Program Studi ${program}.\n` +
+                'Agar saya jawab tepat, mau ditanyakan bagian biaya yang mana?\n' +
+                '- Biaya pendaftaran\n' +
+                '- DPP\n' +
+                '- Biaya per semester\n' +
+                '- Skema cicilan/pembayaran';
+            }
+
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'registration_followup', choice, degree: 'S1', program });
+          }
+        }
+      }
+
+      // If user starts with "mau daftar" (or similar), ask degree first.
+      if (looksLikeRegistrationIntent(trimmed) && !degree && !s1Program) {
+        try {
+          const currentState = session ? session.state : 'root';
+          const newData = { ...sessionData, registrationFlow: { stage: 'choose_degree', startedAt: now.toISOString() } };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist registrationFlow.choose_degree');
+        }
+
+        await sendBotMessage(
+          chatId,
+          'Boleh, kak. Mau daftar jenjang yang mana?\n' +
+          '- S1 (Reguler)\n' +
+          '- S2 / Pascasarjana\n\n' +
+          'Balas: S1 atau S2.'
+        );
+        return res.send({ ok: true, source: 'registration_flow', stage: 'choose_degree' });
+      }
+
+      // If last bot asked degree choice, and user replies just S1/S2, move to program choice.
+      if (degree && !s1Program) {
+        const ctx = await getConversationContext(chatId);
+        const lastBot = ctx && ctx.lastBot ? ctx.lastBot : '';
+        if (!lastBotAskedDegreeChoice(lastBot)) {
+          // If the bot didn't ask, don't force the flow.
+        } else {
+        try {
+          const currentState = session ? session.state : 'root';
+          const newData = { ...sessionData, registrationFlow: { stage: 'choose_program', degree, startedAt: now.toISOString() } };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist registrationFlow.choose_program');
+        }
+
+        if (degree === 'S1') {
+          await sendBotMessage(
+            chatId,
+            'Oke, untuk S1 Reguler. Mau pilih Program Studi/Jurusan yang mana?\n' +
+            '- Sistem Informasi (SI)\n' +
+            '- Teknologi Informasi (TI)\n' +
+            '- Bisnis Digital (BD)\n' +
+            '- Sistem Komputer (SK)\n\n' +
+            'Balas: SI / TI / BD / SK.'
+          );
+          return res.send({ ok: true, source: 'registration_flow', stage: 'choose_program', degree });
+        }
+
+        await sendBotMessage(
+          chatId,
+          'Oke, untuk S2 / Pascasarjana. Kakak ingin ambil program pascasarjana yang mana?\n' +
+          'Kalau belum yakin, sebutkan minatnya (mis. manajemen TI, data, keamanan, dll) nanti saya bantu cek info yang tersedia.'
+        );
+        return res.send({ ok: true, source: 'registration_flow', stage: 'choose_program', degree });
+        }
+      }
+
+      // If user says "mau daftar s1" but doesn't choose a program, ask programs (avoid defaulting).
+      if (degree === 'S1' && !s1Program && (looksLikeRegistrationIntent(trimmed) || /\bmau\s+daftar\s+s1\b/i.test(trimmed))) {
+        try {
+          const currentState = session ? session.state : 'root';
+          const newData = { ...sessionData, registrationFlow: { stage: 'choose_program', degree: 'S1', startedAt: now.toISOString() } };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist registrationFlow.choose_program (S1)');
+        }
+
+        await sendBotMessage(
+          chatId,
+          'Siap, kak. Untuk S1 Reguler, mau pilih Program Studi/Jurusan yang mana?\n' +
+          '- Sistem Informasi (SI)\n' +
+          '- Teknologi Informasi (TI)\n' +
+          '- Bisnis Digital (BD)\n' +
+          '- Sistem Komputer (SK)\n\n' +
+          'Balas: SI / TI / BD / SK.'
+        );
+        return res.send({ ok: true, source: 'registration_flow', stage: 'choose_program', degree: 'S1' });
+      }
+
+      // If user chooses an S1 program as part of registration flow, acknowledge and ask what details they need.
+      if (s1Program && (looksLikeRegistrationIntent(trimmed) || (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.degree === 'S1'))) {
+        try {
+          const currentState = session ? session.state : 'root';
+          const newData = {
+            ...sessionData,
+            registrationFlow: { stage: 'done', degree: 'S1', program: s1Program, startedAt: now.toISOString() },
+            lastProgramHint: s1Program
+          };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist registrationFlow.done');
+        }
+
+        // If the same message also asks to calculate total cost, answer it directly (skip the mini-menu).
+        if (isTotalCostRequest(trimmed)) {
+          const answer = await answerTotalCostForS1Program(chatId, s1Program, trimmed);
+          if (answer) {
+            if (answerAsksGelombangForTotal(answer)) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...sessionData, pendingTotalCost: { type: 's1_total', program: s1Program, ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingTotalCost (flow done)');
+              }
+            }
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'registration_flow', stage: 'done', degree: 'S1', program: s1Program, followup: 'total' });
+          }
+        }
+
+        // If the same message already includes a specific question (e.g. biaya gelombang 1), answer directly.
+        if (!isPureS1ProgramSelection(trimmed) && looksLikeProgramSpecificQuestion(trimmed)) {
+          let answer = null;
+          if (process.env.ENABLE_RAG === 'true') {
+            const trainingCount = await prisma.trainingData.count().catch(() => 0);
+            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              const q = `Program Studi: ${s1Program}\n${trimmed}`;
+              const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+              if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
+            }
+          }
+
+          if (answer) {
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'registration_flow', stage: 'done', degree: 'S1', program: s1Program, followup: 'rag' });
+          }
+        }
+
+        await sendBotMessage(
+          chatId,
+          `Oke, kak. Untuk S1 Program Studi ${s1Program}.\n` +
+            'Kakak mau info yang mana?\n' +
+            '- Alur/langkah pendaftaran\n' +
+            '- Biaya\n' +
+            '- Kontak\n\n' +
+            'Balas: alur / biaya / kontak.'
+        );
+        return res.send({ ok: true, source: 'registration_flow', stage: 'done', degree: 'S1', program: s1Program });
+      }
+
+      // If the bot asked Denpasar campus follow-up and user replies "boleh", answer that directly (avoid RAG drift).
+      if (/^\s*(ya+\s*)?boleh\b/i.test(trimmed)) {
+        const ctx = await getConversationContext(chatId);
+        const lastBot = ctx && ctx.lastBot ? ctx.lastBot : '';
+        if (isDenpasarCampusFollowupPrompt(lastBot)) {
+        await sendBotMessage(
+          chatId,
+          'Baik, info tambahan Kampus Denpasar:\n' +
+          '- Email: info@stikom-bali.ac.id\n' +
+          '- Website: www.stikom-bali.ac.id\n' +
+          '- Hotline: 082277389999\n\n' +
+          'Kalau mau, sebutkan info apa yang dicari (mis. layanan PMB, jam operasional, atau lokasi di maps).'
+        );
+        return res.send({ ok: true, source: 'campus_followup', campus: 'denpasar' });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Registration/campus flow handler failed');
+    }
+
+    // Acknowledgement-only like "siap" should not trigger RAG.
+    // By default treat it as a conversation closing, except when the bot is explicitly waiting for a choice.
+    if (isAcknowledgementOnly(text)) {
+      try {
+        const ctx = await getConversationContext(chatId);
+
+        // If the bot asked for a scholarship category, an ack-only reply provides no info.
+        if (isScholarshipCategoryFollowupPrompt(ctx.lastBot)) {
+          await sendBotMessage(
+            chatId,
+            'Siap, kak. Biar saya pastikan potongannya, kakak termasuk kategori yang mana?\n' +
+              '1) Juara 1–3 tingkat Nasional\n' +
+              '2) Harapan 1–3 / Favorit tingkat Nasional\n\n' +
+              'Balas: 1 atau 2 (atau tulis langsung kategorinya).'
+          );
+          return res.send({ ok: true, source: 'scholarship_followup_category' });
+        }
+
+        // If we're waiting for an explicit choice and user only says "siap", prompt them to pick.
+        if (isExplicitChoicePrompt(ctx.lastBot)) {
+          await sendBotMessage(chatId, 'Siap, kak. Silakan balas sesuai pilihan di pesan sebelumnya ya.');
+          return res.send({ ok: true, source: 'ack_only_choice_needed' });
+        }
+
+        // Otherwise, treat as closing.
+        await sendBotMessage(chatId, 'Siap, kak. Terima kasih ya. Kalau ada pertanyaan lain, silakan chat lagi kapan saja.');
+        return res.send({ ok: true, source: 'ack_only' });
+      } catch (e) {
+        // If context lookup fails, be safe and just acknowledge.
+        await sendBotMessage(chatId, 'Siap, kak. Terima kasih ya. Kalau ada pertanyaan lain, silakan chat lagi kapan saja.');
+        return res.send({ ok: true, source: 'ack_only' });
+      }
+    }
+
+    // FSM first (menu / structured flows)
+    const fsmReply = await handleFSM(chatId, text);
+    if (fsmReply) {
+      await sendBotMessage(chatId, fsmReply);
+      return res.send({ ok: true });
+    }
+    // Deteksi sederhana untuk handover ke human agent
+    if (/\b(admin|cs|complain|komplain)\b/i.test(text)) {
+      // Default behavior: offer handover first (do not switch immediately)
+      const keywordMode = (process.env.HANDOVER_KEYWORD_MODE || 'offer').toLowerCase();
+
+      if (keywordMode === 'immediate') {
+        await prisma.chat.update({ where: { chatId }, data: { status: 'HUMAN' } });
+        await sendBotMessage(
+          chatId,
+          'Terima kasih, permintaan Anda untuk berbicara dengan admin sudah kami terima.\n' +
+          'Silakan tunggu, admin/human agent kami akan segera menghubungi Anda melalui chat ini.'
+        );
+        return res.send({ ok: true, handover: true, via: 'keyword_immediate' });
+      }
+
+      try {
+        const currentState = session ? session.state : 'root';
+        const prevData = sessionData || {};
+        const newData = { ...prevData, handoverOffered: true };
+        await prisma.session.upsert({
+          where: { chatId },
+          create: { chatId, state: currentState, data: newData },
+          update: { state: currentState, data: newData }
+        });
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Failed to set handoverOffered on keyword');
+      }
+
+      await sendBotMessage(
+        chatId,
+        'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
+        'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+      );
+      return res.send({ ok: true, handoverOffer: true, via: 'keyword_offer' });
+    }
+
+    // RAG-powered reply: gunakan data training sebagai sumber utama
+    let shouldCountAsBotFail = false;
+    if (process.env.ENABLE_RAG === 'true') {
+      const trainingCount = await prisma.trainingData.count().catch(() => 0);
+      if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+        // Follow-up handling: short confirmations like "iya kak" should be resolved
+        // using recent context instead of querying RAG with the short text.
+        const enableContextFollowups = String(process.env.ENABLE_CONTEXT_FOLLOWUPS || 'true').toLowerCase() === 'true';
+        const trimmed = String(text || '').trim();
+
+        if (enableContextFollowups && isShortNegation(trimmed)) {
+          // If user declines a proposed follow-up, don't let RAG answer something unrelated.
+          await sendBotMessage(chatId, 'Baik, kak. Kalau ada pertanyaan lain, silakan ditanyakan ya.');
+          return res.send({ ok: true, source: 'followup_declined' });
+        }
+
+        // Naikkan default topK supaya lebih banyak konteks relevan terbaca.
+        // Bisa di-override via env RAG_TOP_K bila perlu.
+        const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+        let ragQuestion = text;
+        let ragOptions = null;
+
+        // Follow-up handling:
+        // - For ultra-short replies ("iya/ok/lanjut"), use contextual question for retrieval + answering.
+        // - For short follow-up questions ("berapa biayanya?"), keep retrieval focused on user question,
+        //   but add conversation transcript to improve the final answer.
+        if (enableContextFollowups && trimmed && !/^\d+$/.test(trimmed) && !isSimpleGreeting(trimmed)) {
+          const isUltraShort = trimmed.length <= 24;
+          const isReferential = /\b(itu|yang\s+tadi|yang\s+sebelumnya|lanjut|lanjutkan|terus|trus|detail|rincian)\b/i.test(trimmed);
+
+          if (isUltraShort && isShortComputeRequest(trimmed)) {
+            const ctx = await getConversationContext(chatId);
+            const computed = computeInitialEntryTotalFromLastBot(ctx.lastBot);
+            if (computed && computed.items && computed.items.length === 4) {
+              const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+              const header = program
+                ? `Baik, saya hitungkan total biaya awal masuk (butir 1–4) untuk ${program}:`
+                : 'Baik, saya hitungkan total biaya awal masuk (butir 1–4):';
+              const lines = [
+                header,
+                ...computed.items.map(it => `- ${it.label}: ${formatRupiah(it.amount)}`),
+                `Total biaya awal masuk: ${formatRupiah(computed.total)}`,
+                '',
+                'Catatan: total di atas hanya untuk butir 1–4 (komponen awal masuk). Biaya per semester/komponen lain dibayar sesuai ketentuan di dokumen.'
+              ].join('\n');
+              await sendBotMessage(chatId, lines);
+              return res.send({ ok: true, source: 'followup_compute_total', program: program || null });
+            }
+
+            // If we couldn't compute deterministically, fall back to anchored follow-up retrieval.
+            const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+            const pending = extractPendingExplainIntentFromLastBot(ctx.lastBot);
+            const answerQ = pending || (ctx.lastUser ? `Tolong hitungkan total berdasarkan rincian berikut: ${ctx.lastUser}` : 'Tolong hitungkan total sesuai pembahasan sebelumnya.');
+            const anchored = program ? `Program Studi: ${program}\n${answerQ}` : answerQ;
+            ragQuestion = anchored;
+            ragOptions = { conversationContext: ctx.transcript || '', answerQuestion: answerQ };
+          } else if (isUltraShort && (isShortAffirmation(trimmed) || isReferential || isShortContinueRequest(trimmed))) {
+            // Important: don't use a long transcript as the retrieval query (can drift to other similar docs).
+            // Instead, anchor retrieval on the pending intent + program hint from the last bot reply,
+            // while still passing conversation transcript for answer generation.
+            const ctx = await getConversationContext(chatId);
+
+            // If the bot just asked for a scholarship category, an ack-only reply like "siap" provides no info.
+            // Ask for the category explicitly instead of drifting to other topics.
+            if (isScholarshipCategoryFollowupPrompt(ctx.lastBot) && isAcknowledgementOnly(trimmed)) {
+              await sendBotMessage(
+                chatId,
+                'Siap, kak. Biar saya pastikan potongannya, kakak termasuk kategori yang mana?\n' +
+                  '1) Juara 1–3 tingkat Nasional\n' +
+                  '2) Harapan 1–3 / Favorit tingkat Nasional\n\n' +
+                  'Balas: 1 atau 2 (atau tulis langsung kategorinya).'
+              );
+              return res.send({ ok: true, source: 'scholarship_followup_category' });
+            }
+
+            // If the last bot message offered two different follow-ups (total awal masuk vs potongan gelombang)
+            // and the user only replied "ya/boleh", ask a simple 1/2 choice to avoid drift.
+            if (lastBotOfferedTotalOrDiscount(ctx.lastBot)) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = {
+                  ...sessionData,
+                  pendingFollowupChoice: { type: 'total_vs_discount', ts: new Date().toISOString() }
+                };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice');
+              }
+              await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
+              return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
+            }
+
+            const programFromContext = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser);
+            const programFromSession =
+              !programFromContext && shouldUseSessionProgramHintForFollowup(ctx) && sessionData && sessionData.lastProgramHint
+                ? String(sessionData.lastProgramHint)
+                : null;
+            const program = programFromContext || programFromSession;
+            const pending = extractPendingExplainIntentFromLastBot(ctx.lastBot);
+            const answerQ = pending || (ctx.lastUser ? `Tolong jelaskan lebih detail tentang: ${ctx.lastUser}` : 'Tolong jelaskan lebih detail sesuai pembahasan sebelumnya.');
+            const anchored = program ? `Program Studi: ${program}\n${answerQ}` : answerQ;
+
+            ragQuestion = anchored;
+            ragOptions = {
+              conversationContext: ctx.transcript || '',
+              answerQuestion: answerQ
+            };
+          } else if (isUltraShort && looksLikeWaveOnlyFollowup(trimmed)) {
+            const ctx = await getConversationContext(chatId);
+            const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+            const gel = parseGelombang(trimmed);
+            const inferred = inferWaveIntentFromLastBot(ctx.lastBot);
+
+            if (gel && inferred) {
+              if (inferred === 'discount') {
+                ragQuestion = `potongan biaya pendaftaran gelombang ${gel}`;
+                if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+                ragOptions = {
+                  conversationContext: ctx.transcript || '',
+                  answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `potongan pendaftaran gelombang ${gel}` })
+                };
+              } else if (inferred === 'schedule') {
+                ragQuestion = `jadwal pendaftaran gelombang ${gel}`;
+                if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+                ragOptions = {
+                  conversationContext: ctx.transcript || '',
+                  answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `jadwal gelombang ${gel}` })
+                };
+              } else if (inferred === 'cost') {
+                ragQuestion = `rincian biaya pendaftaran gelombang ${gel}`;
+                if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+                ragOptions = {
+                  conversationContext: ctx.transcript || '',
+                  answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `biaya untuk gelombang ${gel}` })
+                };
+              }
+            }
+          } else if (isLikelyFollowupQuestion(trimmed)) {
+            const ctx = await getConversationContext(chatId);
+            const hasTranscript = !!(ctx && ctx.transcript);
+            const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+
+            // Help retrieval for short follow-ups that depend on prior context.
+            // This is especially important for cost/fee questions where the follow-up
+            // omits the program name (e.g. "bisa hitungkan totalnya?").
+            const referential = /\b(itu|ini|tersebut|yang\s+(tadi|sebelumnya|kemarin|barusan)|yg)\b/i.test(trimmed);
+            const looksLikeCostFollowup = /\b(total|totalnya|rincian|detail|biaya|dpp|semester|per\s*semester|pendaftaran|registrasi|potongan|diskon|gelombang)\b/i.test(trimmed);
+            const canBorrowLastUser = !!(ctx && ctx.lastUser && trimmed.length <= 80);
+
+            // Special case: user only replies with a wave ("gelombang 1") after the bot talked about discounts/schedule/cost.
+            // Turn it into a specific question so RAG doesn't ask "Anda ingin info apa" again.
+            const gel = parseGelombang(trimmed);
+            let waveSpecialHandled = false;
+            if (gel && looksLikeWaveOnlyFollowup(trimmed) && ctx && ctx.lastBot) {
+              const inferred = inferWaveIntentFromLastBot(ctx.lastBot);
+              if (inferred === 'discount') {
+                ragQuestion = `potongan biaya pendaftaran gelombang ${gel}`;
+                if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+                if (hasTranscript) {
+                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `potongan pendaftaran gelombang ${gel}` }) };
+                }
+                waveSpecialHandled = true;
+              } else if (inferred === 'schedule') {
+                ragQuestion = `jadwal pendaftaran gelombang ${gel}`;
+                if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+                if (hasTranscript) {
+                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `jadwal gelombang ${gel}` }) };
+                }
+                waveSpecialHandled = true;
+              } else if (inferred === 'cost') {
+                ragQuestion = `rincian biaya pendaftaran gelombang ${gel}`;
+                if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+                if (hasTranscript) {
+                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `biaya untuk gelombang ${gel}` }) };
+                }
+                waveSpecialHandled = true;
+              }
+            }
+
+            // If not handled by the wave-only special case above, do normal follow-up anchoring.
+            if (!waveSpecialHandled && !ragOptions && (referential || looksLikeCostFollowup) && canBorrowLastUser) {
+              ragQuestion = `${ctx.lastUser}\nFollow-up: ${trimmed}`;
+            } else if (!waveSpecialHandled && !ragOptions) {
+              ragQuestion = trimmed;
+            }
+
+            // Anchor retrieval to the last known program when the follow-up is cost/total-like.
+            // This prevents drift (e.g., jumping to a different prodi) on short follow-ups.
+            if (programHint && (referential || looksLikeCostFollowup) && !/^Program Studi:/i.test(ragQuestion)) {
+              ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+            }
+
+            if (hasTranscript) {
+              // Use stricter follow-up instruction to prevent topic drift.
+              ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed) };
+            }
+          }
+        }
+
+        const ragResult = await ragQuery(ragQuestion, topK, ragOptions);
+        if (ragResult.success && ragResult.answer) {
+          await sendBotMessage(chatId, ragResult.answer);
+
+          // If the answer is a wave clarification prompt (e.g. "Anda ingin informasi apa untuk gelombang 2 B?"),
+          // persist the wave so follow-ups like "jadwal pendaftaran" won't ask wave again.
+          try {
+            if (ragResult && ragResult.source === 'rag-clarify-wave') {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const scheduleWaveKey = parseScheduleWaveKey(ragQuestion);
+              const gelombang = parseGelombang(ragQuestion);
+              const newData = {
+                ...prevData,
+                pendingWaveClarification: {
+                  ts: new Date().toISOString(),
+                  scheduleWaveKey: scheduleWaveKey || null,
+                  gelombang: gelombang || null
+                }
+              };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingWaveClarification');
+          }
+
+          // If the answer is asking the user to pick a schedule wave,
+          // persist a pending state so short replies like "2 b" are understood.
+          try {
+            if (ragResult && (ragResult.source === 'rag-schedule-overview' || answerAsksScheduleWaveSelection(ragResult.answer))) {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave');
+          }
+
+          // Persist last known program hint to reduce drift on short follow-ups.
+          try {
+            const hinted = inferSingleProgramHint(ragResult.answer) || inferSingleProgramHint(ragQuestion) || extractProgramHint(ragQuestion);
+            if (hinted) {
+              const prev = sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null;
+              if (!prev || prev !== hinted) {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...(sessionData || {}), lastProgramHint: hinted };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              }
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint from RAG answer');
+          }
+
+          return res.send({ ok: true, ragUsed: true });
+        }
+
+        // Hanya dihitung sebagai kegagalan bot kalau RAG aktif & ada training,
+        // tapi tetap tidak bisa memberikan jawaban.
+        shouldCountAsBotFail = true;
+      }
+    }
+
+    // Non-AI web search fallback (link + excerpt) for simple intents like location/contact.
+    // This respects robots.txt Content-Signal search=yes and avoids AI summaries.
+    if (shouldCountAsBotFail) {
+      try {
+        const web = await webSearchFallbackAnswer(text, { seedUrl: process.env.WEB_SEARCH_SEED_URL || 'https://www.stikom-bali.ac.id/id/' });
+        if (web && web.ok && web.answer) {
+          await sendBotMessage(chatId, web.answer);
+          shouldCountAsBotFail = false;
+          return res.send({ ok: true, source: 'web_search_fallback', intent: web.intent });
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Web search fallback failed');
+      }
+    }
+
+    // Jika bot beberapa kali berturut-turut tidak bisa menjawab,
+    // arahkan otomatis ke human agent dan kirim notifikasi ke admin.
+    const HANDOVER_THRESHOLD = parseInt(process.env.BOT_FAIL_HANDOVER_THRESHOLD || '3', 10);
+    if (shouldCountAsBotFail && HANDOVER_THRESHOLD > 0) {
+      try {
+        const currentState = session ? session.state : 'root';
+        const prevData = sessionData || {};
+        const prevCount = Number(prevData.unansweredCount || 0);
+        const newCount = prevCount + 1;
+        let newData = { ...prevData, unansweredCount: newCount, lastUnansweredText: text };
+
+        if (newCount >= HANDOVER_THRESHOLD) {
+          newData = { ...newData, handoverOffered: true };
+        }
+
+        await prisma.session.upsert({
+          where: { chatId },
+          create: { chatId, state: currentState, data: newData },
+          update: { state: currentState, data: newData }
+        });
+
+        if (newCount >= HANDOVER_THRESHOLD) {
+          // Tawarkan handover ke user, jangan langsung ubah ke HUMAN
+          await sendBotMessage(
+            chatId,
+            'Saya belum bisa menjawab pertanyaan ini dengan pasti.\n' +
+            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
+            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+          );
+          return res.send({ ok: true, handoverOffer: true, reason: 'bot_fail_threshold' });
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Failed to update unansweredCount / handover');
+      }
+    }
+
+    // Fallback jika tidak ada data training atau RAG tidak menemukan jawaban
+    const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
+    const defaultFallback = 'Maaf, saya hanya bisa menjawab pertanyaan seputar informasi STIKOM Bali dan data yang sudah dimasukkan ke sistem. Untuk pertanyaan di luar itu, silakan hubungi admin kampus secara langsung.';
+
+    if (fallback && fallback.value) {
+      await sendBotMessage(chatId, fallback.value || defaultFallback);
+    } else {
+      await sendBotMessage(chatId, defaultFallback);
+    }
+
+    res.send({ ok: true, ragUsed: false, source: 'fallback' });
+  });
+
+  return router;
+};

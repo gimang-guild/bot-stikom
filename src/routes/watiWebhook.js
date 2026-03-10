@@ -1,0 +1,198 @@
+const express = require('express');
+const axios = require('axios');
+const router = express.Router();
+const logger = require('../logger');
+
+function getString(v) {
+  return (typeof v === 'string') ? v : '';
+}
+
+function firstNonEmptyString(...values) {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return null;
+}
+
+function safeObjectKeys(value) {
+  try {
+    if (!value || typeof value !== 'object') return [];
+    return Object.keys(value).slice(0, 80);
+  } catch (e) {
+    return [];
+  }
+}
+
+function sanitizePreview(body) {
+  // Avoid logging secrets; keep only high-level shape + a few safe fields.
+  const preview = {
+    keys: safeObjectKeys(body),
+    eventType: body?.eventType || body?.type || body?.event || null,
+    waId: body?.waId || body?.data?.waId || body?.messageContact?.waId || null,
+    from: body?.from || body?.data?.from || null,
+    sender: body?.sender || body?.data?.sender || null,
+    hasText: Boolean(
+      (typeof body?.text === 'string' && body.text.trim()) ||
+      (typeof body?.messageText === 'string' && body.messageText.trim()) ||
+      (typeof body?.data?.text === 'string' && body.data.text.trim())
+    ),
+    id: body?.whatsappMessageId || body?.messageId || body?.id || null
+  };
+
+  // Truncate any accidental long strings
+  for (const k of Object.keys(preview)) {
+    if (typeof preview[k] === 'string' && preview[k].length > 160) {
+      preview[k] = preview[k].slice(0, 160) + '…';
+    }
+  }
+  return preview;
+}
+
+function extractPhoneAndText(body) {
+  // Phone candidates
+  const phone = firstNonEmptyString(
+    body?.waId,
+    body?.senderPhone,
+    body?.senderPhoneNumber,
+    body?.from,
+    body?.fromNumber,
+    body?.phone,
+    body?.sender,
+    body?.senderId,
+    body?.data?.waId,
+    body?.data?.senderPhone,
+    body?.data?.senderPhoneNumber,
+    body?.data?.from,
+    body?.data?.fromNumber,
+    body?.data?.phone,
+    body?.data?.sender,
+    body?.messageContact?.waId,
+    body?.messageContact?.phone,
+    body?.contact?.waId,
+    body?.contact?.phone,
+    body?.contacts?.[0]?.waId,
+    body?.contacts?.[0]?.phone
+  );
+
+  // Text candidates
+  const text = firstNonEmptyString(
+    (typeof body?.text === 'string') ? body.text : null,
+    body?.messageText,
+    body?.text?.body,
+    body?.message?.text,
+    body?.message?.body,
+    body?.message?.text?.body,
+    body?.data?.text,
+    body?.data?.messageText,
+    body?.data?.text?.body,
+    body?.data?.message?.text,
+    body?.data?.message?.body,
+    body?.data?.message?.text?.body,
+    body?.data?.data?.text,
+    body?.messages?.[0]?.text,
+    body?.messages?.[0]?.text?.body,
+    body?.messages?.[0]?.body
+  ) || '';
+
+  const messageId = firstNonEmptyString(body?.whatsappMessageId, body?.id, body?.messageId, body?.data?.id, body?.data?.messageId);
+  const ts = body?.created || body?.timestamp || body?.ts || body?.data?.created || body?.data?.timestamp || body?.data?.ts || null;
+
+  return { phone, text, messageId, ts };
+}
+
+// Simple WATI webhook
+// - No HMAC/signature verification here (WATI uses token)
+// - Default behavior: forward inbound message to internal /provider/webhook
+//   so only ONE logic path generates replies (prevents duplicate/irrelevant replies).
+
+router.get('/webhook', (req, res) => {
+  // Optional simple verification: accept ?token or ?verify_token
+  const token = req.query.token || req.query.verify_token || null;
+  if (token && process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN && token === process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN) {
+    return res.status(200).send(req.query.challenge || 'ok');
+  }
+  // health check
+  res.status(200).send('ok');
+});
+
+router.post('/webhook', async (req, res) => {
+  try {
+    const body = req.body || {};
+
+    const { phone, text, messageId, ts } = extractPhoneAndText(body);
+
+    const debugPayload = String(process.env.WATI_LOG_PAYLOAD || '').toLowerCase() === 'true';
+    logger.info({ path: req.originalUrl, hasPhone: !!phone, hasText: !!String(text || '').trim(), messageId }, '[WATI Webhook] incoming');
+    if (debugPayload && (!phone || !String(text || '').trim())) {
+      logger.info({ preview: sanitizePreview(body) }, '[WATI Webhook] payload preview (missing phone/text)');
+    }
+
+    // Acknowledge immediately
+    res.status(200).send('ok');
+
+    if (!phone) {
+      logger.warn({ preview: sanitizePreview(body) }, '[WATI Webhook] no phone found in payload');
+      return;
+    }
+
+    // Many WATI event types are delivery/read/status updates and won't include inbound user text.
+    // Only forward actual inbound messages.
+    if (!String(text || '').trim()) {
+      logger.info({ phone, messageId, preview: sanitizePreview(body) }, '[WATI Webhook] ignoring event with empty text (likely status update)');
+      return;
+    }
+
+    const mode = String(process.env.WATI_WEBHOOK_MODE || 'forward').toLowerCase();
+    if (mode === 'echo') {
+      // Legacy behavior (not recommended): echo back the same text.
+      // Keeping this behind a switch for backward compatibility.
+      const watiBase = (process.env.WHATSAPP_API_ENDPOINT || '').replace(/\/$/, '') || 'https://app-server.wati.io';
+      const sendUrl = `${watiBase}/api/v1/sendSessionMessage`;
+
+      const payload = {
+        to: phone,
+        message: text || 'Terima kasih, pesan Anda telah diterima.'
+      };
+
+      const headers = {
+        Authorization: `Bearer ${process.env.WHATSAPP_API_KEY}`,
+        'Content-Type': 'application/json'
+      };
+
+      try {
+        const resp = await axios.post(sendUrl, payload, { headers, timeout: 10000 });
+        logger.info('[WATI Webhook] echo sent', { status: resp.status, data: resp.data });
+      } catch (sendErr) {
+        logger.error({ err: sendErr.response ? sendErr.response.data || sendErr.message : sendErr.message }, '[WATI Webhook] echo failed');
+      }
+
+      return;
+    }
+
+    if (mode !== 'forward') {
+      logger.warn('[WATI Webhook] mode not forward/echo; ignoring message', { mode });
+      return;
+    }
+
+    // Forward to internal provider route
+    try {
+      const internalPort = process.env.PORT || 4000;
+      const timeoutMs = parseInt(process.env.WATI_FORWARD_TIMEOUT_MS || '60000', 10);
+      await axios.post(`http://localhost:${internalPort}/provider/webhook`, {
+        chatId: phone,
+        text,
+        messageId,
+        ts
+      }, { timeout: Number.isFinite(timeoutMs) ? timeoutMs : 60000 });
+      logger.info('[WATI Webhook] forwarded to /provider/webhook', { phone, messageId });
+    } catch (forwardErr) {
+      logger.error({ err: forwardErr.response ? forwardErr.response.data || forwardErr.message : forwardErr.message }, '[WATI Webhook] forward failed');
+    }
+  } catch (err) {
+    logger.error({ err }, '[WATI Webhook] handler error');
+    // Ensure request gets acknowledged
+    try { res.status(200).send('ok'); } catch (e) { /* ignore */ }
+  }
+});
+
+module.exports = router;

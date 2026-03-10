@@ -1,0 +1,1536 @@
+const express = require('express');
+const prisma = require('../db');
+const logger = require('../logger');
+const { logAdminAction } = require('../middleware/adminAudit');
+const { 
+  upload, 
+  validateUploadRequest, 
+  handleUploadResponse, 
+  handleMulterError, 
+  cleanupUploadedFile 
+} = require('../middleware/uploadSecurity');
+const { FileParser } = require('../engine/fileParser');
+const { AnalyticsEngine } = require('../engine/analyticsEngine');
+const { ingestTrainingData } = require('../engine/ragEngine');
+const path = require('path');
+const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
+
+// Helper: validasi field wajib
+function validateRequired(data, fields) {
+  for (const field of fields) {
+    if (typeof data[field] === 'undefined' || data[field] === null || data[field] === '') {
+      return { valid: false, error: `Field '${field}' wajib diisi` };
+    }
+  }
+  return { valid: true };
+}
+
+module.exports = function (provider) {
+  const router = express.Router();
+
+  // Keywords CRUD
+  router.get('/keywords', async (req, res, next) => {
+  try {
+    logger.info('[GET /admin/keywords] Mengambil daftar keyword...');
+    const query = (req.query.q || '').toString().trim().toLowerCase();
+    let items = await prisma.keywordReply.findMany();
+    if (query) {
+      items = items.filter(item => {
+        const keyword = (item.keyword || '').toLowerCase();
+        const response = (item.response || '').toLowerCase();
+        const matchType = (item.matchType || '').toLowerCase();
+        return keyword.includes(query) || response.includes(query) || matchType.includes(query);
+      });
+    }
+    logger.info({ count: items.length }, '[GET /admin/keywords] Berhasil mengambil keyword');
+    res.send(items);
+  } catch (err) {
+    logger.error({ err: err.message }, '[GET /admin/keywords] Error');
+    next(err);
+  }
+  });
+
+  router.post('/keywords', async (req, res, next) => {
+  try {
+    logger.info('[POST /admin/keywords] Body diterima');
+    const { keyword, matchType, response, priority } = req.body;
+    
+    // Validasi input
+    const validation = validateRequired({ keyword, matchType, response }, ['keyword', 'matchType', 'response']);
+    if (!validation.valid) {
+      return res.status(400).send({ error: validation.error });
+    }
+    
+    const item = await prisma.keywordReply.create({
+      data: { keyword, matchType, response, priority: priority || 0 }
+    });
+    await logAdminAction(req, 'create_keyword', 'KeywordReply', { id: item.id, keyword });
+    logger.info({ id: item.id }, '[POST /admin/keywords] Keyword berhasil dibuat');
+    res.status(201).send(item);
+  } catch (err) {
+    logger.error({ err: err.message }, '[POST /admin/keywords] Error');
+    next(err);
+  }
+  });
+
+  router.put('/keywords/:id', async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    const { keyword, matchType, response, priority } = req.body;
+    
+    const validation = validateRequired({ keyword, matchType, response }, ['keyword', 'matchType', 'response']);
+    if (!validation.valid) {
+      return res.status(400).send({ error: validation.error });
+    }
+    
+    const item = await prisma.keywordReply.update({ 
+      where: { id }, 
+      data: { keyword, matchType, response, priority: priority || 0 }
+    });
+    await logAdminAction(req, 'update_keyword', 'KeywordReply', { id });
+    logger.info({ id }, '[PUT /admin/keywords/:id] Keyword berhasil diupdate');
+    res.send(item);
+  } catch (err) {
+    logger.error({ err: err.message }, '[PUT /admin/keywords/:id] Error');
+    next(err);
+  }
+  });
+
+  router.delete('/keywords/:id', async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    await prisma.keywordReply.delete({ where: { id } });
+    await logAdminAction(req, 'delete_keyword', 'KeywordReply', { id });
+    logger.info({ id }, '[DELETE /admin/keywords/:id] Keyword berhasil dihapus');
+    res.send({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.message }, '[DELETE /admin/keywords/:id] Error');
+    next(err);
+  }
+  });
+
+  // Settings
+  router.get('/settings', async (req, res, next) => {
+  try {
+    console.log('[GET /admin/settings] Mengambil settings...');
+    const items = await prisma.setting.findMany();
+    console.log(`[GET /admin/settings] Berhasil mengambil ${items.length} setting`);
+    res.send(items);
+  } catch (err) {
+    console.error('[GET /admin/settings] Error:', err.message);
+    next(err);
+  }
+  });
+
+  router.post('/settings', async (req, res, next) => {
+  try {
+    logger.info('[POST /admin/settings] Body diterima');
+    const { key, value } = req.body;
+    
+    const validation = validateRequired({ key, value }, ['key', 'value']);
+    if (!validation.valid) {
+      return res.status(400).send({ error: validation.error });
+    }
+    
+    const s = await prisma.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
+    await logAdminAction(req, 'upsert_setting', 'Setting', { key });
+    logger.info({ key }, '[POST /admin/settings] Setting berhasil disimpan');
+    res.status(201).send(s);
+  } catch (err) {
+    logger.error({ err: err.message }, '[POST /admin/settings] Error');
+    next(err);
+  }
+  });
+
+  router.delete('/settings/:id', async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    logger.info({ id }, '[DELETE /admin/settings/:id] Menghapus setting');
+    await prisma.setting.delete({ where: { id } });
+    await logAdminAction(req, 'delete_setting', 'Setting', { id });
+    logger.info({ id }, '[DELETE /admin/settings/:id] Setting berhasil dihapus');
+    res.send({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.message }, '[DELETE /admin/settings/:id] Error');
+    next(err);
+  }
+  });
+
+  // Menu CRUD
+  router.get('/menu', async (req, res, next) => {
+  try {
+    console.log('[GET /admin/menu] Mengambil menu items...');
+    const items = await prisma.menuItem.findMany({ orderBy: { order: 'asc' } });
+    console.log(`[GET /admin/menu] Berhasil mengambil ${items.length} menu item`);
+    res.send(items);
+  } catch (err) {
+    console.error('[GET /admin/menu] Error:', err.message);
+    next(err);
+  }
+  });
+
+  router.post('/menu', async (req, res, next) => {
+  try {
+    logger.info('[POST /admin/menu] Body diterima');
+    const { key, text, parentId, order } = req.body;
+    
+    const validation = validateRequired({ key, text }, ['key', 'text']);
+    if (!validation.valid) {
+      return res.status(400).send({ error: validation.error });
+    }
+    
+    const m = await prisma.menuItem.create({ data: { key, text, parentId, order: order || 0 } });
+    await logAdminAction(req, 'create_menu_item', 'MenuItem', { id: m.id, key });
+    logger.info({ id: m.id }, '[POST /admin/menu] Menu item berhasil dibuat');
+    res.status(201).send(m);
+  } catch (err) {
+    logger.error({ err: err.message }, '[POST /admin/menu] Error');
+    next(err);
+  }
+  });
+
+  router.delete('/menu/:id', async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    logger.info({ id }, '[DELETE /admin/menu/:id] Menghapus menu');
+    await prisma.menuItem.delete({ where: { id } });
+    await logAdminAction(req, 'delete_menu_item', 'MenuItem', { id });
+    logger.info({ id }, '[DELETE /admin/menu/:id] Menu berhasil dihapus');
+    res.send({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.message }, '[DELETE /admin/menu/:id] Error');
+    next(err);
+  }
+  });
+
+  // === BROADCAST MANAGEMENT (dengan scheduling) ===
+
+  // Create broadcast dengan opsi scheduling
+  router.post('/broadcast', async (req, res, next) => {
+  try {
+    console.log('[POST /admin/broadcast] Body diterima:', req.body);
+    const { title, body, scheduledAt, recipientList } = req.body;
+    
+    const validation = validateRequired({ title, body }, ['title', 'body']);
+    if (!validation.valid) {
+      return res.status(400).send({ error: validation.error });
+    }
+
+    // Security: batasan ukuran pesan & jumlah penerima
+    const MAX_BROADCAST_RECIPIENTS = parseInt(process.env.MAX_BROADCAST_RECIPIENTS || '5000', 10);
+    const MAX_BROADCAST_BODY_LENGTH = parseInt(process.env.MAX_BROADCAST_BODY_LENGTH || '2000', 10);
+
+    if (typeof body === 'string' && body.length > MAX_BROADCAST_BODY_LENGTH) {
+      return res.status(400).send({ error: `Body terlalu panjang (max ${MAX_BROADCAST_BODY_LENGTH} chars)` });
+    }
+
+    // Parse recipientList jika ada dan validasi
+    let processedRecipientList = recipientList;
+    if (recipientList && typeof recipientList !== 'string') {
+      if (!Array.isArray(recipientList)) {
+        return res.status(400).send({ error: 'recipientList harus berupa array chatId atau string "all_opted_in"' });
+      }
+
+      if (recipientList.length > MAX_BROADCAST_RECIPIENTS) {
+        return res.status(400).send({ error: `Jumlah penerima terlalu banyak (max ${MAX_BROADCAST_RECIPIENTS})` });
+      }
+
+      // Pastikan semua chatId adalah string sederhana
+      for (const id of recipientList) {
+        if (typeof id !== 'string' || id.trim() === '') {
+          return res.status(400).send({ error: 'recipientList berisi chatId yang tidak valid' });
+        }
+      }
+
+      // Store as JSON array (Prisma Json) for type-correctness.
+      processedRecipientList = recipientList;
+    }
+
+    const b = await prisma.broadcast.create({
+      data: {
+        title,
+        body,
+        recipientList: processedRecipientList || 'all_opted_in',
+        scheduledAt: scheduledAt ? new Date(scheduledAt) : new Date(),
+        status: scheduledAt ? 'scheduled' : 'queued'
+      }
+    });
+    console.log('[POST /admin/broadcast] Broadcast berhasil dibuat:', b.id);
+    res.status(201).send(b);
+  } catch (err) {
+    console.error('[POST /admin/broadcast] Error:', err.message);
+    next(err);
+  }
+  });
+
+  // Get broadcasts
+  router.get('/broadcast', async (req, res, next) => {
+  try {
+    console.log('[GET /admin/broadcast] Mengambil list broadcast...');
+    const items = await prisma.broadcast.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: { logs: false }
+    });
+    console.log(`[GET /admin/broadcast] Berhasil mengambil ${items.length} broadcast`);
+    res.send(items);
+  } catch (err) {
+    console.error('[GET /admin/broadcast] Error:', err.message);
+    next(err);
+  }
+  });
+
+    // Get broadcast detail dengan logs
+    router.get('/broadcast/:id', async (req, res, next) => {
+  try {
+    const broadcast = await prisma.broadcast.findUnique({
+      where: { id: req.params.id },
+      include: { logs: true }
+    });
+    if (!broadcast) {
+      return res.status(404).send({ error: 'Broadcast tidak ditemukan' });
+    }
+    res.send(broadcast);
+  } catch (err) {
+    console.error('[GET /admin/broadcast/:id] Error:', err.message);
+    next(err);
+  }
+  });
+
+// Update broadcast (hanya jika belum diproses)
+router.put('/broadcast/:id', async (req, res, next) => {
+  try {
+    const { title, body, scheduledAt, recipientList } = req.body;
+    const broadcast = await prisma.broadcast.findUnique({ where: { id: req.params.id } });
+    
+    if (!broadcast) {
+      return res.status(404).send({ error: 'Broadcast tidak ditemukan' });
+    }
+    
+    if (broadcast.status !== 'queued' && broadcast.status !== 'scheduled') {
+      return res.status(400).send({ error: 'Hanya broadcast yang queued/scheduled yang bisa diupdate' });
+    }
+
+    // Validate body length and recipientList size when updating
+    const MAX_BROADCAST_RECIPIENTS = parseInt(process.env.MAX_BROADCAST_RECIPIENTS || '5000', 10);
+    const MAX_BROADCAST_BODY_LENGTH = parseInt(process.env.MAX_BROADCAST_BODY_LENGTH || '2000', 10);
+
+    if (typeof body === 'string' && body.length > MAX_BROADCAST_BODY_LENGTH) {
+      return res.status(400).send({ error: `Body terlalu panjang (max ${MAX_BROADCAST_BODY_LENGTH} chars)` });
+    }
+
+    if (recipientList && typeof recipientList !== 'string') {
+      if (!Array.isArray(recipientList)) {
+        return res.status(400).send({ error: 'recipientList harus berupa array chatId atau string "all_opted_in"' });
+      }
+
+      if (recipientList.length > MAX_BROADCAST_RECIPIENTS) {
+        return res.status(400).send({ error: `Jumlah penerima terlalu banyak (max ${MAX_BROADCAST_RECIPIENTS})` });
+      }
+    }
+
+    const processedRecipientList = recipientList && typeof recipientList !== 'string' 
+      ? JSON.stringify(recipientList)
+      : recipientList;
+
+    const updated = await prisma.broadcast.update({
+      where: { id: req.params.id },
+      data: {
+        title: title || broadcast.title,
+        body: body || broadcast.body,
+        scheduledAt: scheduledAt ? new Date(scheduledAt) : broadcast.scheduledAt,
+        recipientList: processedRecipientList || broadcast.recipientList
+      }
+    });
+    
+    res.send(updated);
+  } catch (err) {
+    console.error('[PUT /admin/broadcast/:id] Error:', err.message);
+    next(err);
+  }
+});
+
+// Delete broadcast (hanya jika belum diproses)
+router.delete('/broadcast/:id', async (req, res, next) => {
+  try {
+    const broadcast = await prisma.broadcast.findUnique({ where: { id: req.params.id } });
+    
+    if (!broadcast) {
+      return res.status(404).send({ error: 'Broadcast tidak ditemukan' });
+    }
+    
+    if (broadcast.status !== 'queued' && broadcast.status !== 'scheduled') {
+      return res.status(400).send({ error: 'Hanya broadcast yang queued/scheduled yang bisa dihapus' });
+    }
+
+    await prisma.broadcast.delete({ where: { id: req.params.id } });
+    res.send({ ok: true });
+  } catch (err) {
+    console.error('[DELETE /admin/broadcast/:id] Error:', err.message);
+    next(err);
+  }
+});
+
+// === TRAINING DATA MANAGEMENT ===
+
+// Upload dan parse training file
+// Middleware stack: upload.single -> handleUploadResponse
+router.post(
+  '/training/upload', 
+  validateUploadRequest,
+  upload.single('file'),
+  handleMulterError,
+  handleUploadResponse,
+  async (req, res, next) => {
+    let uploadedPath = null;
+    try {
+      console.log('[POST /admin/training/upload] File diterima:', req.uploadInfo?.originalname);
+      
+      if (!req.uploadInfo) {
+        return res.status(400).send({ error: 'File wajib diunggah' });
+      }
+
+      uploadedPath = req.uploadInfo.path;
+
+      // Parse file
+      const result = await FileParser.parseAndStoreFile(uploadedPath, req.uploadInfo.originalname);
+      
+      if (!result.success) {
+        // Cleanup file jika parsing gagal
+        await cleanupUploadedFile(uploadedPath);
+        
+        // Improved error response dengan suggestions
+        const errorResponse = {
+          error: result.error,
+          errorCode: result.errorCode || 'PARSE_ERROR',
+          suggestions: []
+        };
+        
+        // Add helpful suggestions based on error type
+        if (result.errorCode === 'OCR_FAILED_LOW_QUALITY') {
+          errorResponse.suggestions = [
+            '📝 Gunakan form "Input Manual Teks" untuk paste text hasil scan',
+            '📄 Convert PDF ke DOCX/TXT gunakan aplikasi lain terlebih dulu',
+            '🔄 Coba gunakan PDF berkualitas lebih tinggi (res lebih tinggi)'
+          ];
+          errorResponse.showManualInput = true;
+        } else if (result.errorCode === 'OCR_DISABLED_FOR_SCAN') {
+          errorResponse.suggestions = [
+            '⚙️ OCR perlu di-enable di .env (ENABLE_OCR=true)',
+            '📝 Atau gunakan form "Input Manual Teks"'
+          ];
+        }
+        
+        return res.status(400).send(errorResponse);
+      }
+
+      console.log('[POST /admin/training/upload] File successfully processed:', result.trainingDataId);
+      
+      res.status(201).send({
+        ok: true,
+        trainingDataId: result.trainingDataId,
+        filename: req.uploadInfo.originalname,
+        fileSize: req.uploadInfo.size,
+        contentPreview: result.content.substring(0, 200) + '...'
+      });
+
+      // Trigger RAG ingestion in background (do not block response)
+      setImmediate(async () => {
+        try {
+          console.log('[RAG] Starting ingestion for training:', result.trainingDataId);
+          const ing = await ingestTrainingData(result.trainingDataId, result.content, 'upload');
+          console.log('[RAG] Ingestion result:', ing);
+        } catch (err) {
+          console.error('[RAG] Ingestion failed:', err.message);
+        }
+      });
+    } catch (err) {
+      // Cleanup file jika ada error
+      if (uploadedPath) {
+        await cleanupUploadedFile(uploadedPath);
+      }
+      console.error('[POST /admin/training/upload] Error:', err.message);
+      res.status(500).send({ 
+        error: err.message,
+        errorCode: err.code || 'UNKNOWN_ERROR',
+        suggestions: [
+          '📝 Coba gunakan form "Input Manual Teks" sebagai alternatif',
+          '💡 Atau hubungi administrator untuk bantuan'
+        ]
+      });
+    }
+  }
+);
+
+// Manual text input untuk training (fallback kalau OCR gagal)
+router.post('/training/manual', async (req, res, next) => {
+  try {
+    console.log('[POST /admin/training/manual] Received manual text input');
+    const { text, title, source } = req.body;
+    
+    if (!text || !text.trim()) {
+      return res.status(400).send({ error: 'Text content required' });
+    }
+    
+    if (text.trim().length < 10) {
+      return res.status(400).send({ error: 'Text too short (minimum 10 characters)' });
+    }
+    
+    // Create training data dari manual text
+    const training = await prisma.trainingData.create({
+      data: {
+        filename: title || `manual-${new Date().toISOString()}`,
+        content: text.trim(),
+        source: source || 'manual',
+        active: true
+      }
+    });
+    
+    console.log('[POST /admin/training/manual] Training created:', training.id);
+    
+    res.status(201).send({
+      ok: true,
+      trainingDataId: training.id,
+      filename: training.filename,
+      contentLength: training.content.length
+    });
+    
+    // Trigger RAG ingestion in background
+    setImmediate(async () => {
+      try {
+        console.log('[RAG] Starting ingestion for manual training:', training.id);
+        const ing = await ingestTrainingData(training.id, training.content, 'manual');
+        console.log('[RAG] Ingestion result:', ing);
+      } catch (err) {
+        console.error('[RAG] Ingestion failed:', err.message);
+      }
+    });
+  } catch (err) {
+    console.error('[POST /admin/training/manual] Error:', err.message);
+    res.status(500).send({ error: 'Failed to create training data' });
+  }
+});
+
+// URL ingest untuk training (ambil teks dari halaman web publik)
+router.post('/training/url', async (req, res, next) => {
+  try {
+    const { url, mode, maxPages } = req.body || {};
+    const {
+      normalizeUrl,
+      hostAllowed,
+      checkAiInputAllowed,
+      fetchHtml,
+      htmlToText,
+      extractTitle,
+      parseSitemapXml,
+      discoverSitemap,
+      shouldKeepUrl
+    } = require('../engine/webIngest');
+
+    const parsed = normalizeUrl(url);
+    if (!hostAllowed(parsed)) {
+      return res.status(400).send({
+        error: 'URL host not allowed',
+        hint: 'Set TRAINING_URL_ALLOWLIST to allow specific domains (comma-separated).'
+      });
+    }
+
+    // Respect robots.txt Content-Signal policy for AI input.
+    const policy = await checkAiInputAllowed(parsed);
+    if (!policy.allowed) {
+      return res.status(403).send({
+        error: 'Website does not allow AI ingestion (ai-input)',
+        reason: policy.reason,
+        contentSignal: policy.contentSignal,
+        hint: 'Alternatif: gunakan upload dokumen resmi (PDF/DOCX) atau paste teks via /admin/training/manual.'
+      });
+    }
+
+    const requestedMode = String(mode || '').toLowerCase();
+    const isSitemapMode = requestedMode === 'sitemap' || String(parsed.pathname || '').toLowerCase().includes('sitemap');
+
+    const created = [];
+    const maxPagesSafe = Math.min(
+      parseInt(maxPages || process.env.URL_INGEST_MAX_PAGES || '5', 10) || 5,
+      parseInt(process.env.URL_INGEST_MAX_PAGES_HARD || '25', 10)
+    );
+
+    if (!isSitemapMode) {
+      const html = await fetchHtml(parsed);
+      const title = extractTitle(html);
+      const text = htmlToText(html);
+
+      if (!text || text.trim().length < 200) {
+        return res.status(400).send({ error: 'Extracted text too short. The page may be mostly dynamic or blocked.' });
+      }
+
+      const training = await prisma.trainingData.create({
+        data: {
+          filename: title ? `${title} (${parsed.toString()})` : parsed.toString(),
+          content: text.trim(),
+          source: 'url',
+          active: true
+        }
+      });
+
+      created.push({ id: training.id, url: parsed.toString(), title });
+
+      res.status(201).send({ ok: true, mode: 'single', created });
+
+      setImmediate(async () => {
+        try {
+          console.log('[RAG] Starting ingestion for URL training:', training.id);
+          const ing = await ingestTrainingData(training.id, training.content, 'url');
+          console.log('[RAG] Ingestion result:', ing);
+        } catch (err) {
+          console.error('[RAG] URL ingestion failed:', err.message);
+        }
+      });
+
+      return;
+    }
+
+    // Sitemap mode: discover sitemap and ingest up to maxPagesSafe pages
+    const { sitemapUrl, xml } = await discoverSitemap(parsed.toString());
+    const locs = parseSitemapXml(xml);
+    const baseHost = parsed.hostname;
+
+    const urls = [];
+    for (const loc of locs) {
+      try {
+        const u = normalizeUrl(loc);
+        if (!hostAllowed(u)) continue;
+        if (!shouldKeepUrl(u, baseHost)) continue;
+        urls.push(u.toString());
+        if (urls.length >= maxPagesSafe) break;
+      } catch (e) {
+        // ignore invalid URLs
+      }
+    }
+
+    if (urls.length === 0) {
+      return res.status(400).send({
+        error: 'No ingestable URLs found from sitemap',
+        sitemapUrl,
+        hint: 'Try setting URL_INGEST_PATH_PREFIX="/" if the site does not use /id/ paths.'
+      });
+    }
+
+    // Create TrainingData records first; ingest in background afterwards.
+    for (const u of urls) {
+      try {
+        const html = await fetchHtml(normalizeUrl(u));
+        const title = extractTitle(html);
+        const text = htmlToText(html);
+        if (!text || text.trim().length < 200) continue;
+
+        const training = await prisma.trainingData.create({
+          data: {
+            filename: title ? `${title} (${u})` : u,
+            content: text.trim(),
+            source: 'url',
+            active: true
+          }
+        });
+        created.push({ id: training.id, url: u, title });
+
+        setImmediate(async () => {
+          try {
+            console.log('[RAG] Starting ingestion for sitemap URL training:', training.id);
+            const ing = await ingestTrainingData(training.id, training.content, 'url');
+            console.log('[RAG] Ingestion result:', ing);
+          } catch (err) {
+            console.error('[RAG] Sitemap URL ingestion failed:', err.message);
+          }
+        });
+
+        const delayMs = parseInt(process.env.URL_INGEST_DELAY_MS || '200', 10);
+        if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
+      } catch (e) {
+        console.warn('[URL Ingest] Failed to ingest url:', u, e.message);
+      }
+    }
+
+    res.status(201).send({
+      ok: true,
+      mode: 'sitemap',
+      sitemapUrl,
+      requested: urls.length,
+      createdCount: created.length,
+      created
+    });
+  } catch (err) {
+    console.error('[POST /admin/training/url] Error:', err.message);
+    res.status(500).send({ error: err.message || 'Failed to ingest URL' });
+  }
+});
+  
+  // RAG: query endpoint
+  router.post('/rag/query', async (req, res, next) => {
+    try {
+      const { question, topK } = req.body;
+      if (!question) return res.status(400).send({ error: 'question required' });
+
+      const { query: ragQuery } = require('../engine/ragEngine');
+      const result = await ragQuery(question, parseInt(topK || '3', 10));
+      res.send(result);
+    } catch (err) {
+      console.error('[POST /admin/rag/query] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // RAG: manual ingest from existing training data
+  router.post('/rag/ingest/:id', async (req, res, next) => {
+    try {
+      const trainingId = req.params.id;
+      const training = await prisma.trainingData.findUnique({ where: { id: trainingId } });
+      if (!training) return res.status(404).send({ error: 'Training data not found' });
+
+      const { ingestTrainingData: ragIngest } = require('../engine/ragEngine');
+      const result = await ragIngest(trainingId, training.content, training.source);
+      res.send(result);
+    } catch (err) {
+      console.error('[POST /admin/rag/ingest/:id] Error:', err.message);
+      next(err);
+    }
+  });
+ 
+
+// List training data
+router.get('/training', async (req, res, next) => {
+  try {
+    console.log('[GET /admin/training] Mengambil training data...');
+    const items = await FileParser.listTrainingData();
+    res.send(items);
+  } catch (err) {
+    console.error('[GET /admin/training] Error:', err.message);
+    next(err);
+  }
+});
+
+// Preview training data content (for OCR/debug)
+router.get('/training/:id/preview', async (req, res, next) => {
+  try {
+    const trainingId = req.params.id;
+    const training = await prisma.trainingData.findUnique({
+      where: { id: trainingId },
+      select: { id: true, filename: true, content: true, source: true, createdAt: true }
+    });
+    if (!training) {
+      return res.status(404).send({ error: 'Training data not found' });
+    }
+
+    const full = (req.query.full || '').toString().toLowerCase();
+    const wantFull = full === '1' || full === 'true' || full === 'yes';
+
+    const rawContent = training.content || '';
+    const totalLength = rawContent.length;
+
+    let preview = rawContent;
+    let truncated = false;
+
+    if (!wantFull) {
+      const previewLength = parseInt(process.env.TRAINING_PREVIEW_LENGTH || '2000', 10);
+      preview = rawContent.substring(0, previewLength);
+      truncated = preview.length < totalLength;
+    }
+
+    res.send({
+      id: training.id,
+      filename: training.filename,
+      source: training.source,
+      createdAt: training.createdAt,
+      preview,
+      length: totalLength,
+      truncated
+    });
+  } catch (err) {
+    console.error('[GET /admin/training/:id/preview] Error:', err.message);
+    next(err);
+  }
+});
+
+// Delete training data
+router.delete('/training/:id', async (req, res, next) => {
+  try {
+    const result = await FileParser.deactivateTrainingData(req.params.id);
+    if (!result.success) {
+      return res.status(400).send(result);
+    }
+    res.send({ ok: true });
+  } catch (err) {
+    console.error('[DELETE /admin/training/:id] Error:', err.message);
+    next(err);
+  }
+});
+
+// Old upload endpoint (deprecated, kept for backward compatibility)
+router.post('/upload', upload.single('file'), async (req, res, next) => {
+  try {
+    console.log('[POST /admin/upload] File diterima:', req.file?.originalname);
+    if (!req.file) {
+      return res.status(400).send({ error: 'File wajib diunggah' });
+    }
+    res.send({ ok: true, path: req.file.path, filename: req.file.originalname });
+  } catch (err) {
+    console.error('[POST /admin/upload] Error:', err.message);
+    next(err);
+  }
+});
+
+  // ============ LIVE CHAT (HUMAN HANDOVER) ============
+
+  // List active human-handover chats
+  router.get('/live-chats', async (req, res, next) => {
+    try {
+      const chats = await prisma.chat.findMany({
+        where: { status: 'HUMAN' },
+        orderBy: { lastSeenAt: 'desc' }
+      });
+
+      if (!chats || chats.length === 0) {
+        return res.send([]);
+      }
+
+      const chatIds = chats.map(c => c.chatId);
+      const sessions = await prisma.session.findMany({
+        where: { chatId: { in: chatIds } }
+      });
+
+      const sessionMap = new Map();
+      sessions.forEach(s => {
+        sessionMap.set(s.chatId, s);
+      });
+
+      const result = chats.map(chat => {
+        const session = sessionMap.get(chat.chatId);
+        const data = session && session.data ? session.data : {};
+        const messages = Array.isArray(data.messages) ? data.messages : [];
+        const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+
+        return {
+          chatId: chat.chatId,
+          status: chat.status,
+          lastSeenAt: chat.lastSeenAt,
+          optIn: chat.optIn,
+          lastMessage
+        };
+      });
+
+      res.send(result);
+    } catch (err) {
+      console.error('[GET /admin/live-chats] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // ============ DATA ERASURE / PRIVACY ============
+
+  // Delete all data related to a chatId (chat, session, messages-in-session)
+  router.delete('/chats/:chatId', async (req, res, next) => {
+    try {
+      const { chatId } = req.params;
+      if (!chatId) {
+        return res.status(400).send({ error: 'chatId required' });
+      }
+
+      logger.info({ chatId }, '[DELETE /admin/chats/:chatId] Erasing user data');
+
+      // Delete Session (which also holds message history in data.messages)
+      await prisma.session.deleteMany({ where: { chatId } });
+
+      // Delete Chat row itself
+      await prisma.chat.deleteMany({ where: { chatId } });
+
+      // Note: broadcast logs are kept for system reporting; if full erasure
+      // is required, an additional deleteMany on BroadcastLog by chatId
+      // could be added here.
+
+      res.send({ ok: true });
+    } catch (err) {
+      logger.error({ err: err.message }, '[DELETE /admin/chats/:chatId] Error');
+      next(err);
+    }
+  });
+
+  // Get full message history for a chat
+  router.get('/live-chats/:chatId/messages', async (req, res, next) => {
+    try {
+      const chatId = req.params.chatId;
+      if (!chatId) {
+        return res.status(400).send({ error: 'chatId required' });
+      }
+
+      const messages = await getChatMessages(chatId);
+      res.send(messages);
+    } catch (err) {
+      console.error('[GET /admin/live-chats/:chatId/messages] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // Manual trigger: start handover for a chat
+  router.post('/live-chats/:chatId/handover', async (req, res, next) => {
+    try {
+      const chatId = req.params.chatId;
+      if (!chatId) {
+        return res.status(400).send({ error: 'chatId required' });
+      }
+
+      const now = new Date();
+      const chat = await prisma.chat.upsert({
+        where: { chatId },
+        create: { chatId, status: 'HUMAN', lastSeenAt: now },
+        update: { status: 'HUMAN', lastSeenAt: now }
+      });
+
+      await appendChatMessage(chatId, 'system', 'Handover dimulai oleh admin.');
+
+      res.send({ ok: true, chat });
+    } catch (err) {
+      console.error('[POST /admin/live-chats/:chatId/handover] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // Manual end handover: back to BOT mode
+  router.post('/live-chats/:chatId/end-handover', async (req, res, next) => {
+    try {
+      const chatId = req.params.chatId;
+      if (!chatId) {
+        return res.status(400).send({ error: 'chatId required' });
+      }
+
+      let chat;
+      try {
+        chat = await prisma.chat.update({
+          where: { chatId },
+          data: { status: 'BOT' }
+        });
+      } catch (err) {
+        if (err.code === 'P2025') {
+          return res.status(404).send({ error: 'Chat tidak ditemukan' });
+        }
+        throw err;
+      }
+
+      await appendChatMessage(chatId, 'system', 'Handover diakhiri oleh admin.');
+
+      res.send({ ok: true, chat });
+    } catch (err) {
+      console.error('[POST /admin/live-chats/:chatId/end-handover] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // Agent reply to user via WhatsApp
+  router.post('/live-chats/:chatId/reply', async (req, res, next) => {
+    try {
+      const chatId = req.params.chatId;
+      const { message } = req.body || {};
+
+      if (!chatId) {
+        return res.status(400).send({ error: 'chatId required' });
+      }
+      if (!message || !message.trim()) {
+        return res.status(400).send({ error: 'message required' });
+      }
+
+      const text = message.trim();
+      const now = new Date();
+
+      // Pastikan chat tercatat dan status di-set ke HUMAN
+      await prisma.chat.upsert({
+        where: { chatId },
+        create: { chatId, status: 'HUMAN', lastSeenAt: now },
+        update: { status: 'HUMAN', lastSeenAt: now }
+      });
+
+      if (!provider || typeof provider.sendMessage !== 'function') {
+        console.error('[POST /admin/live-chats/:chatId/reply] Provider not available');
+        return res.status(500).send({ error: 'Provider not available to send message' });
+      }
+
+      await provider.sendMessage(chatId, text);
+      await appendChatMessage(chatId, 'agent', text);
+
+      res.send({ ok: true });
+    } catch (err) {
+      console.error('[POST /admin/live-chats/:chatId/reply] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // === ANALYTICS ENDPOINTS ===
+
+// Get retention rate
+router.get('/analytics/retention', async (req, res, next) => {
+  try {
+    const retention = await AnalyticsEngine.getRetentionRate();
+    res.send(retention);
+  } catch (err) {
+    console.error('[GET /admin/analytics/retention] Error:', err.message);
+    next(err);
+  }
+});
+
+// Get cohort analysis
+router.get('/analytics/cohort', async (req, res, next) => {
+  try {
+    const cohort = await AnalyticsEngine.getCohortAnalysis();
+    res.send(cohort);
+  } catch (err) {
+    console.error('[GET /admin/analytics/cohort] Error:', err.message);
+    next(err);
+  }
+});
+
+// Get engagement summary
+router.get('/analytics/engagement', async (req, res, next) => {
+  try {
+    const summary = await AnalyticsEngine.getEngagementSummary();
+    res.send(summary);
+  } catch (err) {
+    console.error('[GET /admin/analytics/engagement] Error:', err.message);
+    next(err);
+  }
+});
+
+// Get handover rate
+router.get('/analytics/handover', async (req, res, next) => {
+  try {
+    const handover = await AnalyticsEngine.getHandoverRate();
+    res.send(handover);
+  } catch (err) {
+    console.error('[GET /admin/analytics/handover] Error:', err.message);
+    next(err);
+  }
+});
+
+// Get popular topics
+router.get('/analytics/topics', async (req, res, next) => {
+  try {
+    const topics = await AnalyticsEngine.getPopularTopics();
+    res.send(topics);
+  } catch (err) {
+    console.error('[GET /admin/analytics/topics] Error:', err.message);
+    next(err);
+  }
+});
+
+// Get active heatmap
+router.get('/analytics/heatmap', async (req, res, next) => {
+  try {
+    const heatmap = await AnalyticsEngine.getActiveHeatmap();
+    res.send(heatmap);
+  } catch (err) {
+    console.error('[GET /admin/analytics/heatmap] Error:', err.message);
+    next(err);
+  }
+});
+
+// Export analytics as CSV
+router.get('/analytics/export/csv', async (req, res, next) => {
+  try {
+    const csv = await AnalyticsEngine.exportToCSV();
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', 'attachment; filename="analytics-report.csv"');
+    res.send(csv);
+  } catch (err) {
+    console.error('[GET /admin/analytics/export/csv] Error:', err.message);
+    next(err);
+  }
+});
+
+// ============ WHATSAPP BUSINESS API CONFIG ============
+
+/**
+ * GET /admin/whatsapp/config
+ * Retrieve current WhatsApp configuration (without sensitive data)
+ */
+router.get('/whatsapp/config', async (req, res, next) => {
+  try {
+    console.log('[GET /admin/whatsapp/config] Mengambil konfigurasi WhatsApp...');
+    
+    const config = {
+      provider: process.env.WHATSAPP_PROVIDER || 'mock',
+      phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID ? '***' + process.env.WHATSAPP_PHONE_NUMBER_ID.slice(-6) : '',
+      businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID ? '***' + process.env.WHATSAPP_BUSINESS_ACCOUNT_ID.slice(-6) : '',
+      webhookVerifyToken: process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '',
+      webhookUrl: process.env.WHATSAPP_WEBHOOK_URL || '',
+      isConfigured: !!(process.env.WHATSAPP_API_KEY && process.env.WHATSAPP_PHONE_NUMBER_ID)
+    };
+
+    res.send(config);
+  } catch (err) {
+    console.error('[GET /admin/whatsapp/config] Error:', err.message);
+    next(err);
+  }
+});
+
+/**
+ * POST /admin/whatsapp/config
+ * Update WhatsApp configuration (update .env simulation - dalam production gunakan config management service)
+ */
+router.post('/admin/whatsapp/config', async (req, res, next) => {
+  try {
+    console.log('[POST /admin/whatsapp/config] Updating WhatsApp config...');
+
+    const { apiKey, phoneNumberId, businessAccountId, webhookVerifyToken, provider } = req.body;
+
+    // Validasi
+    if (provider === 'business' && (!apiKey || !phoneNumberId)) {
+      return res.status(400).send({ 
+        error: 'API Key dan Phone Number ID wajib untuk Business provider' 
+      });
+    }
+
+    // Dalam production, simpan ke secure config service (AWS Secrets Manager, Vault, dll)
+    // Untuk development, update process.env sementara
+    if (apiKey) process.env.WHATSAPP_API_KEY = apiKey;
+    if (phoneNumberId) process.env.WHATSAPP_PHONE_NUMBER_ID = phoneNumberId;
+    if (businessAccountId) process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = businessAccountId;
+    if (webhookVerifyToken) process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = webhookVerifyToken;
+    if (provider) process.env.WHATSAPP_PROVIDER = provider;
+
+    // Simpan ke database sebagai settings
+    await prisma.setting.upsert({
+      where: { key: 'whatsapp_provider' },
+      create: { key: 'whatsapp_provider', value: provider || 'mock' },
+      update: { value: provider || 'mock' }
+    });
+
+    console.log('[POST /admin/whatsapp/config] ✓ Configuration updated');
+    
+    res.send({ 
+      success: true, 
+      message: 'WhatsApp configuration updated (perlu restart server untuk apply)',
+      config: {
+        provider: process.env.WHATSAPP_PROVIDER,
+        phoneNumberId: '***' + (phoneNumberId || '').slice(-6),
+        isConfigured: !!(apiKey && phoneNumberId)
+      }
+    });
+  } catch (err) {
+    console.error('[POST /admin/whatsapp/config] Error:', err.message);
+    next(err);
+  }
+});
+
+/**
+ * POST /admin/whatsapp/health
+ * Test WhatsApp Business API connection
+ */
+router.post('/admin/whatsapp/health', async (req, res, next) => {
+  try {
+    console.log('[POST /admin/whatsapp/health] Testing WhatsApp connection...');
+
+    if (process.env.WHATSAPP_PROVIDER !== 'business') {
+      return res.send({ 
+        healthy: false, 
+        error: 'WhatsApp Business API tidak diaktifkan. Provider saat ini: ' + process.env.WHATSAPP_PROVIDER 
+      });
+    }
+
+    // Cek credentials tersedia
+    if (!process.env.WHATSAPP_API_KEY || !process.env.WHATSAPP_PHONE_NUMBER_ID) {
+      return res.send({ 
+        healthy: false, 
+        error: 'WhatsApp credentials belum dikonfigurasi lengkap' 
+      });
+    }
+
+    // Test dengan memanggil WhatsApp API
+    // Import provider untuk test
+    const { WhatsAppBusinessProvider } = require('../providers/whatsappBusinessProvider');
+    const testProvider = new WhatsAppBusinessProvider(
+      process.env.WHATSAPP_API_KEY,
+      process.env.WHATSAPP_PHONE_NUMBER_ID,
+      process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
+    );
+
+    const healthCheck = await testProvider.healthCheck();
+    
+    if (healthCheck.healthy) {
+      console.log('[POST /admin/whatsapp/health] ✓ Connection successful');
+      res.send(healthCheck);
+    } else {
+      console.error('[POST /admin/whatsapp/health] ✗ Connection failed:', healthCheck.error);
+      res.status(400).send(healthCheck);
+    }
+  } catch (err) {
+    console.error('[POST /admin/whatsapp/health] Error:', err.message);
+    res.status(400).send({ 
+      healthy: false, 
+      error: err.message 
+    });
+  }
+});
+
+/**
+ * GET /admin/whatsapp/webhook-setup
+ * Dapatkan instruksi setup webhook
+ */
+router.get('/admin/whatsapp/webhook-setup', async (req, res, next) => {
+  try {
+    const webhookUrl = process.env.WHATSAPP_WEBHOOK_URL || 'https://your-domain.com/webhook';
+    const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'your_verify_token_here';
+
+    const isWatiMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati') ||
+      String(process.env.WHATSAPP_PROVIDER || '').toLowerCase() === 'wati';
+
+    // Best-effort suggestion for the correct callback URL.
+    // - Meta Cloud API expects `/webhook`
+    // - WATI should point to `/wati/webhook` (we also accept `/webhook` for compatibility)
+    let suggestedWebhookUrl = webhookUrl;
+    try {
+      const u = new URL(webhookUrl);
+      // Normalize path before appending
+      const basePath = String(u.pathname || '/').replace(/\/+$/, '');
+      const base = basePath.replace(/\/(wati\/webhook|webhook)$/i, '');
+      u.pathname = isWatiMode ? `${base}/wati/webhook` : `${base}/webhook`;
+      suggestedWebhookUrl = u.toString();
+    } catch (e) {
+      // keep as-is if invalid URL
+    }
+
+    res.send({
+      instructions: {
+        step1: isWatiMode
+          ? 'Login ke WATI Dashboard dan buka pengaturan Webhook'
+          : 'Login ke Facebook Developers (https://developers.facebook.com)',
+        step2: isWatiMode
+          ? 'Atur webhook untuk event pesan masuk (incoming messages)'
+          : 'Buka WhatsApp Business App > Settings > Webhooks',
+        step3: `Atur URL callback: ${suggestedWebhookUrl}`,
+        step4: `Atur Verify Token/Token: ${verifyToken}`,
+        step5: isWatiMode
+          ? 'Pastikan event inbound message aktif (nama event tergantung WATI)'
+          : 'Subscribe ke events: messages, message_status',
+        step6: 'Save konfigurasi'
+      },
+      currentConfig: {
+        webhookUrl,
+        suggestedWebhookUrl,
+        verifyToken,
+        environment: process.env.NODE_ENV || 'development',
+        note: isWatiMode
+          ? 'Mode WATI terdeteksi. Gunakan /wati/webhook (server juga menerima /webhook sebagai alias). Untuk development, gunakan ngrok untuk expose server lokal.'
+          : 'Untuk development, gunakan ngrok: https://ngrok.com untuk expose server lokal'
+      }
+    });
+  } catch (err) {
+    console.error('[GET /admin/whatsapp/webhook-setup] Error:', err.message);
+    next(err);
+  }
+});
+
+// ============ WHATSAPP TESTING ============
+
+/**
+ * GET /admin/test/sample-messages
+ * Dapatkan sample messages untuk testing
+ */
+router.get('/test/sample-messages', async (req, res, next) => {
+  try {
+    console.log('[GET /admin/test/sample-messages] Retrieving sample messages...');
+    
+    const samples = [
+      { chatId: '628123456789', text: 'halo', label: 'Test Keyword Match' },
+      { chatId: '628987654321', text: 'Halo admin saya punya pertanyaan', label: 'Test Welcome + Fallback' },
+      { chatId: '628111111111', text: 'admin', label: 'Test Exact Match Trigger Handover' },
+      { chatId: '628222222222', text: 'saya ingin komplain', label: 'Test Handover Trigger' },
+      { chatId: '628333333333', text: 'info produk', label: 'Test Menu/FSM' },
+      { chatId: '628444444444', text: 'random question untuk AI', label: 'Test AI Reply (if enabled)' }
+    ];
+
+    res.send(samples);
+  } catch (err) {
+    console.error('[GET /admin/test/sample-messages] Error:', err.message);
+    next(err);
+  }
+});
+
+/**
+ * POST /admin/test/simulate-message
+ * Simulate incoming WhatsApp message untuk testing bot flow
+ * 
+ * Body: { chatId, text, contact? }
+ * Response: { ok, botReply, processingFlow }
+ */
+router.post('/test/simulate-message', async (req, res, next) => {
+  try {
+    const { chatId, text, contact } = req.body;
+    
+    console.log(`[POST /admin/test/simulate-message] Simulating message from ${chatId}: "${text}"`);
+
+    // Validasi input
+    if (!chatId || !text) {
+      return res.status(400).send({ error: 'chatId dan text required' });
+    }
+    const now = new Date();
+
+    // Helper untuk menggabungkan welcome_message dengan reply utama
+    const combineReplies = (welcomeMsg, mainMsg) => {
+      const w = (welcomeMsg || '').trim();
+      const m = (mainMsg || '').trim();
+      if (w && m) return `${w}\n\n${m}`;
+      if (w) return w;
+      return m;
+    };
+
+    // Ambil data chat SEBELUM di-update untuk simulasi welcome
+    const existingChat = await prisma.chat.findUnique({ where: { chatId } });
+
+    let flow = [];
+    let botReply = null;
+    let handoverTriggered = false;
+    let welcomeToSend = null;
+
+    // === STEP 1: Check Welcome Message ===
+    flow.push({ step: 1, action: 'check_welcome', status: 'running' });
+    const welcomeSetting = await prisma.setting.findUnique({ where: { key: 'welcome_message' } });
+    
+    if (welcomeSetting) {
+      const thresholdHours = parseInt(process.env.WELCOME_THRESHOLD_HOURS || '24', 10);
+      let needWelcome = false;
+      let hoursSinceLastSeen = null;
+      let isFirstChat = false;
+
+      if (!existingChat) {
+        // First-time chat
+        needWelcome = true;
+        isFirstChat = true;
+      } else {
+        hoursSinceLastSeen = (now - new Date(existingChat.lastSeenAt)) / (1000 * 60 * 60);
+        needWelcome = hoursSinceLastSeen > thresholdHours;
+      }
+
+      flow[0].result = {
+        needWelcome,
+        isFirstChat,
+        hoursSinceLastSeen: hoursSinceLastSeen !== null ? hoursSinceLastSeen.toFixed(2) : null,
+        welcomeMessage: welcomeSetting.value
+      };
+
+      if (needWelcome) {
+        flow[0].note = 'Welcome message would be sent';
+        welcomeToSend = welcomeSetting.value;
+      }
+    } else {
+      flow[0].result = {
+        needWelcome: false,
+        isFirstChat: !existingChat,
+        hoursSinceLastSeen: null,
+        welcomeMessage: null
+      };
+    }
+    flow[0].status = 'completed';
+
+    // Simulasikan update lastSeenAt seperti di webhook provider
+    const chat = await prisma.chat.upsert({
+      where: { chatId },
+      create: { chatId, lastSeenAt: now },
+      update: { lastSeenAt: now }
+    });
+
+    // === STEP 2: Check Handover Status ===
+    flow.push({ step: 2, action: 'check_handover', status: 'running' });
+    
+    flow[1].result = { currentStatus: chat.status };
+    if (chat.status === 'HUMAN') {
+      flow[1].note = 'Chat in human handover mode - no auto-reply';
+      flow[1].status = 'completed';
+      botReply = 'Chat dalam mode human handover. Pesan akan diteruskan ke agent.';
+      botReply = combineReplies(welcomeToSend, botReply);
+      return res.send({ ok: true, botReply, processingFlow: flow, handover: true });
+    }
+    flow[1].status = 'completed';
+
+    // === STEP 3: Try FSM (Menu Flow) ===
+    flow.push({ step: 3, action: 'try_fsm', status: 'running' });
+    const { handleFSM } = require('../engine/fsm');
+    const fsmReply = await handleFSM(chatId, text);
+    
+    flow[2].result = { fsmMatched: !!fsmReply };
+    if (fsmReply) {
+      flow[2].note = 'FSM menu matched';
+      flow[2].status = 'completed';
+      botReply = fsmReply;
+      botReply = combineReplies(welcomeToSend, botReply);
+      return res.send({ ok: true, botReply, processingFlow: flow, source: 'fsm' });
+    }
+    flow[2].status = 'completed';
+
+    // === STEP 4: Try Rule-Based Reply ===
+    flow.push({ step: 4, action: 'try_keywords', status: 'running' });
+    const { findReplyByRules } = require('../engine/replyEngine');
+    const reply = await findReplyByRules(text);
+    
+    flow[3].result = { keywordMatched: !!reply, reply: reply?.substring(0, 50) };
+    if (reply) {
+      flow[3].note = 'Keyword rule matched';
+      flow[3].status = 'completed';
+      
+      // Detect handover keywords
+      if (/\b(admin|cs|complain|komplain)\b/i.test(text)) {
+        flow.push({ step: 'handover_detect', action: 'detect_handover', status: 'completed', result: { triggered: true } });
+        
+        await prisma.chat.update({ where: { chatId }, data: { status: 'HUMAN' } });
+        botReply = 'Anda akan disambungkan ke agent manusia.';
+        handoverTriggered = true;
+      } else {
+        botReply = reply;
+      }
+      
+      botReply = combineReplies(welcomeToSend, botReply);
+      return res.send({ ok: true, botReply, processingFlow: flow, source: 'keywords', handover: handoverTriggered });
+    }
+    flow[3].status = 'completed';
+
+    // === STEP 5: Try RAG Reply ===
+    flow.push({ step: 5, action: 'try_rag', status: 'running' });
+    if (process.env.ENABLE_RAG === 'true') {
+      const trainingCount = await prisma.trainingData.count();
+      if (trainingCount > 0) {
+        const { query: ragQuery } = require('../engine/ragEngine');
+        const topK = parseInt(process.env.RAG_TOP_K || '3', 10);
+        const ragResult = await ragQuery(text, topK);
+        flow[4].result = { ragEnabled: true, ragReplied: ragResult.success && !!ragResult.answer };
+        if (ragResult.success && ragResult.answer) {
+          flow[4].note = 'RAG engine replied';
+          flow[4].status = 'completed';
+          botReply = ragResult.answer;
+          botReply = combineReplies(welcomeToSend, botReply);
+          return res.send({ ok: true, botReply, processingFlow: flow, source: 'rag' });
+        }
+      } else {
+        flow[4].result = { ragEnabled: true, ragReplied: false, reason: 'no_training_data' };
+      }
+    } else {
+      flow[4].result = { ragEnabled: false };
+      flow[4].note = 'RAG disabled';
+    }
+    flow[4].status = 'completed';
+
+    // === STEP 6: Try AI Reply ===
+    flow.push({ step: 6, action: 'try_ai', status: 'running' });
+    if (process.env.ENABLE_AI === 'true') {
+      const { AIReplyEngine, MockAIReplyEngine } = require('../engine/aiEngine');
+      let aiEngine = null;
+      
+      if (process.env.AI_PROVIDER === 'openai') {
+        aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, process.env.OPENAI_MODEL);
+      } else {
+        aiEngine = new MockAIReplyEngine();
+      }
+      
+      const trainingData = await prisma.setting.findUnique({ where: { key: 'training_data' } });
+      const aiResult = await aiEngine.getReply(text, trainingData?.value || '');
+      
+      flow[5].result = { aiEnabled: true, aiReplied: aiResult.success && !!aiResult.reply };
+      
+      if (aiResult.success && aiResult.reply) {
+        flow[5].note = 'AI engine replied';
+        flow[5].status = 'completed';
+        botReply = aiResult.reply;
+        botReply = combineReplies(welcomeToSend, botReply);
+        return res.send({ ok: true, botReply, processingFlow: flow, source: 'ai' });
+      }
+    } else {
+      flow[5].result = { aiEnabled: false };
+      flow[5].note = 'AI engine disabled';
+    }
+    flow[5].status = 'completed';
+
+    // === STEP 7: Fallback Reply ===
+    flow.push({ step: 7, action: 'fallback', status: 'running' });
+    const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
+    
+    flow[6].result = { fallbackUsed: true, fallbackMessage: fallback?.value };
+    flow[6].status = 'completed';
+    botReply = fallback?.value || 'Maaf, saya tidak mengerti. Coba tanya hal lain.';
+
+    botReply = combineReplies(welcomeToSend, botReply);
+
+    res.send({ 
+      ok: true, 
+      botReply, 
+      processingFlow: flow,
+      source: 'fallback'
+    });
+
+  } catch (err) {
+    console.error('[POST /admin/test/simulate-message] Exception:', err.message);
+    next(err);
+  }
+});
+
+/**
+ * GET /admin/test/status
+ * Check bot status & configuration
+ */
+router.get('/test/status', async (req, res, next) => {
+  try {
+    console.log('[GET /admin/test/status] Checking bot status...');
+    
+    const keywordCount = await prisma.keywordReply.count();
+    const menuitems = await prisma.menuItem.count();
+    const broadcastCount = await prisma.broadcast.count();
+    const trainingCount = await prisma.trainingData.count();
+    const chatCount = await prisma.chat.count();
+
+    // Check provider status
+    const providerStatus = process.env.WHATSAPP_PROVIDER;
+    const isBusinessConfigured = !!(process.env.WHATSAPP_API_KEY && process.env.WHATSAPP_PHONE_NUMBER_ID);
+
+    // Check AI status
+    const aiEnabled = process.env.ENABLE_AI === 'true';
+    const aiProvider = process.env.AI_PROVIDER || 'mock';
+
+    res.send({
+      status: 'online',
+      timestamp: new Date().toISOString(),
+      database: {
+        keywords: keywordCount,
+        menuItems: menuitems,
+        broadcasts: broadcastCount,
+        trainingData: trainingCount,
+        chats: chatCount
+      },
+      provider: {
+        type: providerStatus,
+        businessConfigured: isBusinessConfigured,
+        environment: process.env.NODE_ENV || 'development'
+      },
+      ai: {
+        enabled: aiEnabled,
+        provider: aiProvider
+      },
+      features: {
+        welcome: !!await prisma.setting.findUnique({ where: { key: 'welcome_message' } }),
+        fallback: !!await prisma.setting.findUnique({ where: { key: 'fallback_message' } }),
+        training: trainingCount > 0
+      }
+    });
+  } catch (err) {
+    console.error('[GET /admin/test/status] Error:', err.message);
+    next(err);
+  }
+});
+  // Admin documentation endpoint (serves README_ADMIN.md)
+  router.get('/docs', async (req, res, next) => {
+    try {
+      const fs = require('fs').promises;
+      const mdPath = path.join(__dirname, '..', '..', 'README_ADMIN.md');
+      const md = await fs.readFile(mdPath, 'utf8');
+      res.setHeader('Content-Type', 'text/markdown');
+      res.send(md);
+    } catch (err) {
+      console.error('[GET /admin/docs] Error reading docs:', err.message);
+      next(err);
+    }
+  });
+
+  return router;
+};

@@ -1,0 +1,112 @@
+const { chunkText, cleanAnswerLanguage, query } = require('../src/engine/ragEngine');
+
+describe('ragEngine helpers', () => {
+  test('chunkText respects size and overlap', () => {
+    const text = 'A'.repeat(3000);
+    const chunks = chunkText(text, 1000, 200);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0].length).toBeLessThanOrEqual(1000);
+  });
+
+  test('cleanAnswerLanguage removes confusing phrases', () => {
+    const answer = 'Informasi ini sesuai tabel di dokumen dan di konteks.';
+    const cleaned = cleanAnswerLanguage(answer);
+    expect(cleaned).not.toMatch(/di tabel/i);
+    expect(cleaned).not.toMatch(/di konteks/i);
+  });
+});
+
+describe('ragEngine schedule overview guard', () => {
+  const prevEnv = { ...process.env };
+
+  beforeAll(() => {
+    // Keep tests deterministic and avoid depending on embedding similarity thresholds.
+    process.env.RAG_MIN_SCORE = '0';
+    delete process.env.OPENAI_API_KEY;
+  });
+
+  afterAll(() => {
+    process.env = prevEnv;
+  });
+
+  test('schedule-only question without wave triggers schedule overview prompt', async () => {
+    const res = await query('jadwal PMB');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-schedule-overview');
+    expect(String(res.answer || '')).toMatch(/gelombang/i);
+  });
+
+  test('wave list question returns available waves (no wave guessing)', async () => {
+    const res = await query('Ada gelombang berapa aja emangnya kak?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-wave-list');
+    expect(String(res.answer || '')).toMatch(/gelombang\s+pmb/i);
+    expect(String(res.answer || '')).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
+  });
+
+  test('wave list phrasing variants still return wave list', async () => {
+    const qs = [
+      'gelombang apa aja?',
+      'gelombang berapa?',
+      'berapa gelombang?',
+      'ada gelombang apa saja?'
+    ];
+
+    for (const q of qs) {
+      const res = await query(q);
+      expect(res && res.success).toBe(true);
+      expect(res.source).toBe('rag-wave-list');
+    }
+  });
+
+  test('anchored follow-up still parses wave list from current question only', async () => {
+    const q = 'jadwal PMB\nFollow-up: ada gelombang berapa aja?';
+    const res = await query(q);
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-wave-list');
+  });
+
+  test('mentions specific wave without intent triggers clarify-wave (not wave list)', async () => {
+    const res = await query('gelombang 3 a');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-clarify-wave');
+    expect(String(res.answer || '')).toMatch(/Anda ingin informasi apa/i);
+  });
+
+  test('PMB overview multi-aspect question should not be hijacked by schedule overview prompt', async () => {
+    const q = 'Jelaskan informasi Penerimaan Mahasiswa Baru (PMB) ITB STIKOM Bali berdasarkan dokumen: alur pendaftaran, syarat/dokumen, jadwal (jika ada), dan kontak/kanal pendaftaran (jika ada).';
+    const res = await query(q);
+    expect(res && res.success).toBe(true);
+    expect(res.source).not.toBe('rag-schedule-overview');
+    expect(res.source).not.toBe('rag-schedule-rule');
+    // Without OPENAI_API_KEY the engine should fall back to this response.
+    expect(res.source).toBe('rag-no-ai');
+  });
+
+  test('ranking scholarship question is not misrouted to enrollment discount', async () => {
+    const res = await query('Saya ingin tanya apakah ada potongan/beasiswa kalau saya ranking di kelas?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-scholarship-ranking-rule');
+    expect(String(res.answer || '')).toMatch(/potongan\s+dpp/i);
+    expect(String(res.answer || '')).toMatch(/ranking/i);
+    expect(String(res.answer || '')).not.toMatch(/Potongan biaya pendaftaran yang tersedia/i);
+    // Avoid confusing duplicate category bullets when the % is identical.
+    const answer = String(res.answer || '');
+    expect(answer).not.toMatch(/-\s*Sekolah tertentu[\s\S]*-\s*SMA\/K\/MA lainnya/i);
+  });
+
+  test('follow-up question about "sekolah tertentu" is answered (no web fallback)', async () => {
+    const res = await query('apa yang dimaksud sekolah tertentu?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-scholarship-ranking-rule');
+    expect(String(res.answer || '')).toMatch(/Maksud\s+"sekolah tertentu"/i);
+  });
+
+  test('asking which schools are in the lampiran does not return a misleading short list', async () => {
+    const res = await query('sekolah apa saja yang ada di daftar?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-scholarship-ranking-rule');
+    expect(String(res.answer || '')).toMatch(/daftar\s+sekolah/i);
+    expect(String(res.answer || '')).toMatch(/cukup\s+panjang/i);
+  });
+});

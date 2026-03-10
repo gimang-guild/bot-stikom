@@ -1,0 +1,366 @@
+# WhatsApp Business API Integration Setup Guide
+
+## Overview
+
+Sistem ini mendukung integrasi dengan WhatsApp Business API (Meta Cloud API) untuk menghubungkan bot ke WhatsApp secara langsung.
+
+**Dua mode provider tersedia:**
+- ✅ **Mock Mode** (default) - Untuk development/testing tanpa WhatsApp real
+- 🚀 **Business Mode** - Integrasi real dengan WhatsApp Business API
+
+---
+
+## Quick Start (Development)
+
+### 1. Konfigurasi saat ini
+
+```
+WHATSAPP_PROVIDER="mock"      # Development default
+```
+
+Bot akan menerima pesan simulasi. Tidak perlu API key.
+
+### 2. Test dengan Mock Provider
+
+```bash
+# POST ke /provider/webhook dengan format:
+{
+  "chatId": "628123456789",    # Nomor WhatsApp lengkap (62 untuk Indonesia)
+  "text": "Halo bot!"           # Pesan yang akan diproses
+}
+```
+
+Respons akan diproses sesuai keywords yang dikonfigurasi di admin panel.
+
+---
+
+## Production Setup (WhatsApp Business API)
+
+### Step 1: Buat Facebook App
+
+1. Kunjungi https://developers.facebook.com
+2. Buat "New App" dengan tipe **Business**
+3. Di App Dashboard, tambahkan produk **WhatsApp**
+4. Pilih **Cloud API** (bukan On-Premises)
+
+### Step 2: Setup WhatsApp Business Account
+
+1. Di WhatsApp Settings > Getting Started
+2. Pilih atau buat **WhatsApp Business Account**
+3. Verifikasi nomor telepon bisnis Anda
+4. Tunggu approval (biasanya instant untuk nomor verified)
+
+### Step 3: Dapatkan Credentials
+
+Dari WhatsApp Settings > API Setup, ambil:
+
+- **Access Token**: 
+  - Klik "Generate Token"
+  - Format: `EAAx...` (long-lived token priority)
+  
+- **Phone Number ID**: 
+  - Dari "Numbers" section
+  - Format: `11234567890123`
+
+- **Business Account ID** (optional):
+  - Dari Account Overview
+  - Format: `123456789123456`
+
+### Step 4: Konfigurasi Environment
+
+Update file `.env`:
+
+```env
+WHATSAPP_PROVIDER="business"
+WHATSAPP_API_KEY="EAAx...your-long-lived-token-here...zXW"
+WHATSAPP_PHONE_NUMBER_ID="11234567890123"
+WHATSAPP_BUSINESS_ACCOUNT_ID="123456789123456"
+WHATSAPP_WEBHOOK_VERIFY_TOKEN="my_secure_webhook_token_12345"
+WHATSAPP_WEBHOOK_URL="https://yourdomain.com/webhook"
+```
+
+### Step 5: Setup Webhook (untuk receive pesan)
+
+#### A. Generate Webhook URL (untuk Production)
+
+Untuk production dengan domain real:
+```
+https://yourdomain.com/webhook
+```
+
+Untuk development lokal, gunakan **ngrok**:
+
+```bash
+# Install ngrok: https://ngrok.com/download
+ngrok http 4000
+
+# Output:
+# Forwarding https://abc123.ngrok.io -> http://localhost:4000
+```
+
+URL webhook: `https://abc123.ngrok.io/webhook`
+
+#### B. Register Webhook di Facebook
+
+1. Login ke Facebook Developers
+2. Buka App > Settings > Basic
+3. Copy App ID dan App Secret
+4. Dashboard > WhatsApp > Configuration
+5. Di bagian "Webhooks":
+   - **Callback URL**: `https://yourdomain.com/webhook` (atau ngrok URL)
+   - **Verify Token**: `my_secure_webhook_token_12345` (harus match di .env)
+   - Klik "Verify and Save"
+
+#### C. Subscribe ke Events
+
+Di bagian "Webhook fields":
+- ✓ messages
+- ✓ message_status
+- ✓ message_template_status_update (opsional)
+
+Klik "Subscribe"
+
+### Step 6: Test Koneksi
+
+#### Via Admin Panel API:
+
+```bash
+# 1. Check current config
+curl http://localhost:4000/admin/whatsapp/config \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN"
+
+# 2. Test connection ke WhatsApp API
+curl -X POST http://localhost:4000/admin/whatsapp/health \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN" \
+  -H "Content-Type: application/json"
+
+# Expected Success Response:
+{
+  "healthy": true,
+  "phoneNumberId": "11234567890123",
+  "displayPhoneNumber": "+6281234567890",
+  "verifiedName": "My Bot Business"
+}
+```
+
+#### Via WhatsApp:
+1. Kirim pesan ke nomor bot Anda dari any mobile
+2. Seharusnya menerima welcome message (jika configured)
+3. Bot akan memproses keyword dan mengirim reply otomatis
+
+### Step 7: Restart Server
+
+```bash
+# Stop
+Ctrl+C atau Get-Process node | Stop-Process -Force
+
+# Start
+npm run dev
+```
+
+Console output should show:
+```
+[Server] WhatsApp Provider: Business API (production)
+[Server] Listening on port 4000
+```
+
+---
+
+## API Endpoints untuk WhatsApp Config
+
+### 1. GET /admin/whatsapp/config
+Ambil konfigurasi WhatsApp saat ini (tanpa sensitive data)
+
+**Response:**
+```json
+{
+  "provider": "business",
+  "phoneNumberId": "***890123",
+  "businessAccountId": "***789456",
+  "webhookVerifyToken": "my_secure_...",
+  "webhookUrl": "https://yourdomain.com/webhook",
+  "isConfigured": true
+}
+```
+
+### 2. POST /admin/whatsapp/config
+Update konfigurasi WhatsApp
+
+**Request Body:**
+```json
+{
+  "provider": "business",
+  "apiKey": "EAAx...token...",
+  "phoneNumberId": "11234567890123",
+  "businessAccountId": "123456789123456",
+  "webhookVerifyToken": "my_secure_token",
+  "webhookUrl": "https://yourdomain.com/webhook"
+}
+```
+
+### 3. POST /admin/whatsapp/health
+Test koneksi ke WhatsApp Business API
+
+**Response (Success):**
+```json
+{
+  "healthy": true,
+  "phoneNumberId": "11234567890123",
+  "displayPhoneNumber": "+6281234567890",
+  "verifiedName": "My Business Name"
+}
+```
+
+**Response (Error):**
+```json
+{
+  "healthy": false,
+  "error": "Invalid access token"
+}
+```
+
+### 4. GET /admin/whatsapp/webhook-setup
+Dapatkan instruksi setup webhook
+
+**Response:**
+```json
+{
+  "instructions": { ... },
+  "currentConfig": {
+    "webhookUrl": "https://yourdomain.com/webhook",
+    "verifyToken": "my_token",
+    "environment": "production"
+  }
+}
+```
+
+---
+
+## Incoming Message Handling
+
+Ketika ada pesan masuk dari WhatsApp:
+
+1. **Webhook Receive** (`POST /webhook`)
+   - Meta POST pesan ke webhook URL
+   - Sistem acknowledge dengan 200 OK dalam 5 detik
+
+2. **Parse Message** 
+   - Extract: chatId, text, contact name, timestamp
+
+3. **Bot Processing**
+   - Welcome check
+   - FSM (menu flow)
+   - Rule-based reply (keywords)
+   - AI reply (jika enabled)
+   - Fallback message
+
+4. **Send Response**
+   - Call `provider.sendMessage(chatId, reply)`
+   - Emit 'sent' event dengan messageId
+
+5. **Status Tracking**
+   - Meta send status: sent → delivered → read
+   - Bot track di `Message` table
+
+---
+
+## Message Types Supported
+
+### Text Message
+```
+User: "Halo bot!"
+Bot: "Halo! Ada yang bisa kami bantu?"
+```
+
+### Interactive Buttons
+```javascript
+await provider.sendButtons(chatId, "Pilih opsi:", [
+  { label: "Info" },
+  { label: "Komplain" }
+]);
+```
+
+### Template Messages
+```javascript
+await provider.sendTemplate(chatId, "hello_world");
+```
+
+---
+
+## Troubleshooting
+
+### Error: "Invalid access token"
+- Check WHATSAPP_API_KEY di .env
+- Pastikan token belum expired (gunakan long-lived)
+- Regenerate token dari Facebook Developers
+
+### Error: "Webhook failed to verify"
+- WHATSAPP_WEBHOOK_VERIFY_TOKEN harus eksak match
+- Verify Token di .env harus sama dengan di Facebook
+- Test dengan curl:
+  ```bash
+  curl "http://localhost:4000/webhook?hub.mode=subscribe&hub.verify_token=my_token&hub.challenge=challenge123"
+  ```
+
+### Webhook tidak terima pesan
+- Pastikan webhook URL accessible dari internet
+- Gunakan ngrok untuk development
+- Check Facebook Logs (App > Activity Log)
+- Verify webhook subscription di Facebook
+
+### Message tidak terkirim
+- Check whatsapp/health endpoint
+- Verify nomor WhatsApp format (62 untuk Indonesia)
+- Check daily message limit (WhatsApp Business memiliki constraints)
+
+---
+
+## Rate Limiting & Best Practices
+
+- **Message Queue**: Bot punya internal queue untuk rate limiting
+- **Retry Logic**: Automatic retry 3x dengan exponential backoff untuk rate limit (429)
+- **Status Tracking**: Track sent/delivered/read status
+- **Session Management**: Maintain session per user untuk context
+
+---
+
+## Migration ke Production
+
+### Saat siap production:
+
+1. **Ganti Mock ke Business**
+   ```env
+   WHATSAPP_PROVIDER="business"
+   ```
+
+2. **Secure Credentials**
+   - Jangan commit .env ke git
+   - Gunakan env manager (AWS Secrets, HashiCorp Vault)
+   - Rotate token regularly
+
+3. **Setup Domain**
+   - Ganti ngrok URL dengan domain real
+   - Setup SSL/TLS (https)
+
+4. **Monitor**
+   - Setup logging aggregation (Sentry, DataDog)
+   - Monitor message queue depth
+   - Track API rate limits
+
+5. **Backup & Recovery**
+   - Backup database regularly
+   - Setup redundancy untuk provider
+
+---
+
+## Useful Links
+
+- **WhatsApp Business Cloud API Docs**: https://developers.facebook.com/docs/whatsapp/cloud-api
+- **Meta Developer Docs**: https://developers.facebook.com/docs
+- **ngrok**: https://ngrok.com
+- **WhatsApp Business API Status**: https://status.cloud.facebook.com
+
+---
+
+**Last Updated**: Feb 10, 2026
+**Status**: ✅ Ready for Development & Production

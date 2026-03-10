@@ -1,0 +1,107 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model KeywordReply {
+  id        String  @id @default(uuid())
+  keyword   String
+  matchType String  // "exact" | "contains" | "regex"
+  response  String
+  priority  Int     @default(0)
+  active    Boolean @default(true)
+  createdAt DateTime @default(now())
+}
+
+model Setting {
+  id    String @id @default(uuid())
+  key   String @unique
+  value String
+}
+
+model MenuItem {
+  id        String @id @default(uuid())
+  key       String
+  text      String
+  parentId  String?
+  order     Int     @default(0)
+}
+
+model Session {
+  id        String   @id @default(uuid())
+  chatId    String   @unique
+  state     String
+  data      Json?
+  updatedAt DateTime @updatedAt
+}
+
+model Chat {
+  id           String   @id @default(uuid())
+  chatId       String   @unique
+  status       String   @default("BOT")
+  lastSeenAt   DateTime @default(now())
+  optIn        Boolean  @default(true)
+}
+
+model Broadcast {
+  id           String   @id @default(uuid())
+  title        String
+  body         String
+  status       String   @default("queued") // "queued", "scheduled", "in_progress", "completed", "failed"
+  recipientList Json? // JSON array of chatIds or "all_opted_in"
+  scheduledAt  DateTime? // waktu kapan broadcast akan dikirim
+  sentCount    Int      @default(0)
+  failedCount  Int      @default(0)
+  completedAt  DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  logs         BroadcastLog[]
+}
+
+model BroadcastLog {
+  id          String   @id @default(uuid())
+  broadcastId String
+  broadcast   Broadcast @relation(fields: [broadcastId], references: [id], onDelete: Cascade)
+  chatId      String
+  status      String   // "sent", "failed"
+  error       String?
+  sentAt      DateTime?
+  createdAt   DateTime @default(now())
+}
+
+model TrainingData {
+  id        String   @id @default(uuid())
+  filename  String
+  content   String   // extracted text content
+  source    String   // "upload", "url", "manual"
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model AdminUser {
+  id           String   @id @default(uuid())
+  username     String   @unique
+  displayName  String?
+  role         String   @default("admin") // e.g. "admin", "viewer"
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  logs         AdminAuditLog[]
+}
+
+model AdminAuditLog {
+  id        String   @id @default(uuid())
+  adminId   String?
+  admin     AdminUser? @relation(fields: [adminId], references: [id])
+  username  String?
+  action    String
+  resource  String?
+  details   Json?
+  ip        String?
+  createdAt DateTime @default(now())
+}

@@ -1,0 +1,60 @@
+## Dokumentasi Admin — Sistem WhatsApp Bot
+
+Panduan singkat untuk admin agar dapat menggunakan fitur-fitur sistem.
+
+1) Autentikasi (Login)
+- Endpoint: `POST /auth/login`
+- Body: `{ "username": "admin", "password": "..." }`
+- Response: `{ ok: true, token, refreshToken, expiresIn }`
+- Gunakan header `Authorization: Bearer <token>` untuk semua endpoint `/admin/*`.
+
+2) Konfigurasi WhatsApp Business
+- File environment: atur variabel di file `.env`:
+  - `WHATSAPP_PROVIDER=business`
+  - `WHATSAPP_API_KEY` — API key dari Meta WhatsApp Cloud API
+  - `WHATSAPP_PHONE_NUMBER_ID` — Phone Number ID
+  - `WHATSAPP_BUSINESS_ACCOUNT_ID` — (opsional)
+  - `WHATSAPP_WEBHOOK_VERIFY_TOKEN` — token verifikasi webhook
+- Cara setup webhook:
+  1. Deploy server atau gunakan `ngrok` untuk expose `http://localhost:4000`.
+  2. Di Facebook Developers > WhatsApp Cloud API, tambahkan webhook URL: `https://<your-domain>/provider/webhook`.
+  3. Isi Verify Token sesuai `WHATSAPP_WEBHOOK_VERIFY_TOKEN`.
+  4. Subscribe ke events: `messages`, `message_status`.
+- Endpoint admin untuk bantu:
+  - `GET /admin/whatsapp/webhook-setup` — instruksi setup webhook.
+  - `POST /admin/whatsapp/health` — tes koneksi (mengembalikan `{ healthy: true/false }`).
+
+3) Upload Training & RAG (Retrieval-Augmented Generation)
+- Endpoint: `POST /admin/training/upload` (multipart form, field `file`)
+- Setelah upload, sistem memproses file dan men-trigger ingest RAG di background.
+- Query RAG: `POST /admin/rag/query` Body: `{ "question": "...", "topK": 3 }` (butuh token)
+- Manual ingest existing training: `POST /admin/rag/ingest/:id`.
+
+4) Broadcast Management
+- Create: `POST /admin/broadcast` Body: `{ title, body, scheduledAt?, recipientList? }`.
+- List: `GET /admin/broadcast`
+- Update/Delete: `PUT /admin/broadcast/:id`, `DELETE /admin/broadcast/:id` (hanya untuk queued/scheduled).
+
+5) Testing & Utilities
+- Test simulate incoming message (dev only): `POST /_simulate` Body: `{ chatId, text }`.
+- Admin testing endpoints:
+  - `GET /admin/test/sample-messages`
+  - `POST /admin/test/simulate-message`
+  - `GET /admin/test/status`
+
+6) Analytics
+- Endpoints available under `/admin/analytics/*` (retention, cohort, engagement, handover, topics, heatmap).
+- Export CSV: `GET /admin/analytics/export/csv`.
+
+7) Environment / Security notes
+- Admin credentials live in `.env`: `ADMIN_USERNAME`, `ADMIN_PASSWORD` (dev) or hashed password in production.
+- Set a strong `JWT_SECRET` in `.env` before exposing to production.
+- For production, replace mock providers with `WHATSAPP_PROVIDER=business` and configure secrets in a secrets manager.
+
+8) Troubleshooting cepat
+- Jika server tidak merespon: pastikan port `PORT` (default `4000`) tidak dipakai.
+- Untuk masalah webhook verification, pastikan `WHATSAPP_WEBHOOK_VERIFY_TOKEN` sama di server dan di Facebook Developers.
+- Jika RAG tidak mengembalikan hasil, cek `OPENAI_API_KEY` (jika ingin embeddings OpenAI) atau cek log untuk proses ingest.
+
+----
+Jika ingin, saya bisa menambahkan tab 'Docs' pada `admin-panel.html` untuk menampilkan dokumentasi ini secara langsung di UI.

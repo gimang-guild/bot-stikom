@@ -1,0 +1,1579 @@
+const express = require('express');
+const request = require('supertest');
+
+// Mock DB and engines to avoid hitting real database or OpenAI
+jest.mock('../src/db', () => ({
+  chat: {
+    findUnique: jest.fn().mockResolvedValue(null),
+    upsert: jest.fn().mockResolvedValue({ chatId: 'user1', status: 'BOT' }),
+    update: jest.fn().mockResolvedValue({})
+  },
+  setting: {
+    findUnique: jest.fn().mockResolvedValue(null)
+  },
+  trainingData: {
+    count: jest.fn().mockResolvedValue(0)
+  },
+  session: {
+    findUnique: jest.fn().mockResolvedValue(null),
+    upsert: jest.fn().mockResolvedValue({})
+  },
+  menuItem: {
+    findMany: jest.fn().mockResolvedValue([])
+  }
+}));
+
+jest.mock('../src/engine/chatLog', () => ({
+  appendChatMessage: jest.fn().mockResolvedValue(undefined),
+  getChatMessages: jest.fn().mockResolvedValue([])
+}));
+
+jest.mock('../src/engine/ragEngine', () => ({
+  query: jest.fn().mockResolvedValue({ success: true, answer: null, source: 'rag-no-match', contexts: [] })
+}));
+
+let providerRouterFactory;
+let prisma;
+
+describe('Provider webhook', () => {
+  let app;
+  let provider;
+
+  beforeEach(() => {
+    jest.resetModules();
+    jest.clearAllMocks();
+
+    provider = {
+      sendMessage: jest.fn().mockResolvedValue(undefined)
+    };
+
+    // Re-require after resetModules so the route picks up mocked modules.
+    providerRouterFactory = require('../src/routes/provider');
+    prisma = require('../src/db');
+
+    app = express();
+    app.use(express.json());
+    app.use('/provider', providerRouterFactory(provider));
+  });
+  
+  test('PMB submenu numeric reply works even if last bot menu text is missing (pendingPmbMenu)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    // Session has pending PMB submenu but no message history yet (race).
+    prisma.session.findUnique.mockResolvedValue({
+      chatId: 'chat-1',
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        lastNumericMenuEffectiveSelection: 1,
+        pendingPmbMenu: { ts: new Date().toISOString() }
+      }
+    });
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'JADWAL_OK', contexts: [] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'chat-1', text: '3' })
+      .expect(200);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('JADWAL_OK');
+    expect(sentText).not.toMatch(/Maaf, saya hanya bisa menjawab/i);
+  });
+
+  test('PMB submenu numeric reply works when last bot message contains Menu PMB', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const menuText =
+      'Baik, Anda memilih: Informasi Penerimaan Mahasiswa Baru (PMB).\n\n' +
+      'Menu PMB:\n' +
+      '1) Alur / cara daftar\n' +
+      '2) Syarat & dokumen\n' +
+      '3) Jadwal PMB\n' +
+      '4) Kontak PMB\n\n' +
+      'Balas angka 1-4.';
+
+    prisma.session.findUnique.mockResolvedValue({
+      chatId: 'chat-2',
+      state: 'root',
+      data: {
+        messages: [{ direction: 'bot', message: menuText, ts: new Date().toISOString() }]
+      }
+    });
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'JADWAL_OK', contexts: [] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'chat-2', text: '3' })
+      .expect(200);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('JADWAL_OK');
+    expect(sentText).not.toMatch(/Maaf, saya hanya bisa menjawab/i);
+  });
+
+  test('first non-greeting message: sends welcome first, then main reply (2 separate messages)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    // First-time chat
+    prisma.chat.findUnique.mockResolvedValue(null);
+
+    // Enable welcome
+    prisma.setting.findUnique.mockResolvedValue({ key: 'welcome_message', value: 'WELCOME_FIRST' });
+
+    // Ensure bot can answer
+    prisma.trainingData.count.mockResolvedValue(1);
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'MAIN_ANSWER', contexts: [] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'berapa biaya pendaftaran?' })
+      .expect(200);
+
+    const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
+    expect(sentTexts.length).toBeGreaterThanOrEqual(2);
+    expect(sentTexts[0]).toContain('WELCOME_FIRST');
+    expect(sentTexts.join('\n')).toContain('MAIN_ANSWER');
+  });
+
+  test('post-program follow-up: offers and handles biaya/kontak/alur keywords', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    // Arrange: mock DB session with registration flow already done for S1 TI
+    const session = {
+      id: 'sess-1',
+      chatId: '628111111111',
+      data: {
+        messages: [],
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    };
+
+    prisma.session.findUnique.mockResolvedValue(session);
+    prisma.session.upsert.mockResolvedValue(session);
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Make RAG deterministic
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
+
+    // biaya should anchor to chosen program
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: session.chatId, text: 'biaya' })
+      .expect(200);
+    expect(rag.query).toHaveBeenCalled();
+    const biayaCall = rag.query.mock.calls.find((c) => String(c[0] || '').includes('Program Studi: Teknologi Informasi'));
+    expect(biayaCall).toBeTruthy();
+
+    rag.query.mockClear();
+
+    // kontak should try to answer (may use RAG or fallback); we verify it triggers a contact-style query when RAG enabled
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: session.chatId, text: 'kontak' })
+      .expect(200);
+    expect(rag.query).toHaveBeenCalled();
+    const kontakCall = rag.query.mock.calls.find((c) => String(c[0] || '').toLowerCase().includes('kontak pendaftaran'));
+    expect(kontakCall).toBeTruthy();
+
+    rag.query.mockClear();
+
+    // alur should NOT query RAG (we return a direct message)
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: session.chatId, text: 'alur' })
+      .expect(200);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('post-program follow-up: "hitung total" triggers anchored RAG calculation', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const session = {
+      id: 'sess-2',
+      chatId: '628222222222',
+      data: {
+        messages: [],
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    };
+
+    prisma.session.findUnique.mockResolvedValue(session);
+    prisma.session.upsert.mockResolvedValue(session);
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: session.chatId, text: 'tolong hitungkan total yang perlu saya bayar untuk daftar' })
+      .expect(200);
+
+    const call = rag.query.mock.calls.find((c) => String(c[0] || '').includes('Program Studi: Teknologi Informasi'));
+    expect(call).toBeTruthy();
+    expect(String(call[0] || '').toLowerCase()).toContain('total');
+  });
+
+  test('outbound sanitizer: strips markdown headings (##) from bot reply', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const session = {
+      id: 'sess-heading',
+      chatId: '628333333333',
+      data: {
+        messages: [],
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    };
+
+    prisma.session.findUnique.mockResolvedValue(session);
+    prisma.session.upsert.mockResolvedValue(session);
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({
+      success: true,
+      answer: '## 1) Rincian biaya\n- Pendaftaran: Rp 500.000\n\n## 2) Skema pembayaran\n- DPP: bisa dicicil',
+      contexts: []
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: session.chatId, text: 'biaya' })
+      .expect(200);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).not.toContain('##');
+    expect(sentText).toContain('1) Rincian biaya');
+    expect(sentText).toContain('2) Skema pembayaran');
+  });
+
+  test('outbound sanitizer: normalizes bullets, numbering, blockquotes, and markdown links', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const session = {
+      id: 'sess-pretty',
+      chatId: '628444444444',
+      data: {
+        messages: [],
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    };
+
+    prisma.session.findUnique.mockResolvedValue(session);
+    prisma.session.upsert.mockResolvedValue(session);
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({
+      success: true,
+      answer: '## Info\n> Catatan: ini quote\n\n• item satu\n-Item dua\n1.pertama\n\nLihat [Baca selengkapnya](https://example.com/x).',
+      contexts: []
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: session.chatId, text: 'biaya' })
+      .expect(200);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).not.toContain('##');
+    expect(sentText).not.toContain('>');
+    expect(sentText).toContain('- item satu');
+    expect(sentText).toContain('- Item dua');
+    expect(sentText).toContain('1) pertama');
+    expect(sentText).toContain('Baca selengkapnya: https://example.com/x');
+  });
+
+  test('choose program + total question: answers directly without mini-menu', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    // user is already in S1 choose_program stage
+    prisma.session.findUnique.mockResolvedValue({
+      chatId: 'user-total',
+      state: 'root',
+      data: { registrationFlow: { stage: 'choose_program', degree: 'S1', startedAt: new Date().toISOString() } }
+    });
+    prisma.session.upsert.mockResolvedValue({});
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-total', text: 'hitungkan total yang perlu saya bayar untuk mendaftar jurusan TI' })
+      .expect(200);
+
+    const call = rag.query.mock.calls.find((c) => String(c[0] || '').includes('Program Studi: Teknologi Informasi'));
+    expect(call).toBeTruthy();
+  });
+
+  test('total-cost follow-up: replying with gelombang computes total (no loop)', async () => {
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = '628555555555';
+
+    const baseMessages = [
+      { direction: 'user', message: 'Saya mau daftar TI' },
+      {
+        direction: 'bot',
+        message:
+          'Rincian biaya awal masuk (butir 1–4):\n' +
+          '- Pendaftaran: Rp 500.000\n' +
+          '- DPP: Rp 2.000.000\n' +
+          '- Semester 1: Rp 3.000.000\n' +
+          '- Jas almamater: Rp 200.000'
+      },
+      {
+        direction: 'bot',
+        message:
+          'Skema potongan biaya pendaftaran per gelombang:\n' +
+          '- Gelombang I: potongan pendaftaran Rp 100.000\n' +
+          '- Gelombang II: potongan pendaftaran Rp 50.000'
+      }
+    ];
+
+    // 1) User asks to compute total -> fallback asks gelombang and persists pending.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      id: 'sess-pending-1',
+      chatId,
+      state: 'root',
+      data: {
+        messages: baseMessages,
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    });
+    prisma.session.upsert.mockResolvedValueOnce({});
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'tolong hitungkan total yang perlu saya bayar untuk daftar' })
+      .expect(200);
+
+    const upsertCalls = prisma.session.upsert.mock.calls.map((c) => c[0]);
+    const persistedPending = upsertCalls.find((c) => c && c.update && c.update.data && c.update.data.pendingTotalCost);
+    expect(persistedPending).toBeTruthy();
+
+    // 2) User replies with gelombang -> compute deterministically & clear pending.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      id: 'sess-pending-2',
+      chatId,
+      state: 'root',
+      data: {
+        messages: [...baseMessages, { direction: 'user', message: 'tolong hitungkan total yang perlu saya bayar untuk daftar' }],
+        pendingTotalCost: { type: 's1_total', program: 'Teknologi Informasi', ts: new Date().toISOString() },
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    });
+    prisma.session.upsert.mockResolvedValueOnce({});
+
+    provider.sendMessage.mockClear();
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Saya gelombang 1' })
+      .expect(200);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('Gelombang I');
+    expect(sentText).toContain('Total biaya awal masuk setelah potongan: Rp 5.600.000');
+  });
+
+  test('wave-only follow-up: uses last-bot intent (discount) instead of asking "info apa"', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628777777777';
+
+    prisma.session.findUnique.mockResolvedValue({
+      id: 'sess-wave-1',
+      chatId,
+      state: 'root',
+      data: { messages: [], lastProgramHint: 'Teknologi Informasi' }
+    });
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Provide conversation history so getConversationContext can infer lastBot.
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      { direction: 'user', message: 'Ada potongan biaya pendaftaran?' },
+      {
+        direction: 'bot',
+        message:
+          'Ada skema potongan biaya pendaftaran per gelombang. Mau sebutkan gelombangnya (Khusus/I/II/III/IV)?'
+      },
+      { direction: 'user', message: 'gelombang 1' }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'OK', source: 'rag', contexts: [] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'gelombang 1' })
+      .expect(200);
+
+    // The retrieval query should be made specific (potongan + gelombang I) to avoid ragEngine's clarify-wave rule.
+    const calledWith = rag.query.mock.calls.map((c) => String(c[0] || '')).join('\n');
+    expect(calledWith.toLowerCase()).toContain('potongan');
+    expect(calledWith.toLowerCase()).toContain('gelombang i');
+  });
+
+  test('choose program + specific question: skips mini-menu and answers via anchored RAG', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    // user is already in S1 choose_program stage
+    prisma.session.findUnique.mockResolvedValue({
+      chatId: 'user-specific',
+      state: 'root',
+      data: { registrationFlow: { stage: 'choose_program', degree: 'S1', startedAt: new Date().toISOString() } }
+    });
+    prisma.session.upsert.mockResolvedValue({});
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-specific', text: 'saya mau nanya min untuk rincian biaya sistem informasi gelombang 1 berapa ya' })
+      .expect(200);
+
+    const call = rag.query.mock.calls.find((c) => String(c[0] || '').includes('Program Studi: Sistem Informasi'));
+    expect(call).toBeTruthy();
+
+    // Ensure the outbound message is not the mini-menu prompt.
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent.toLowerCase()).not.toContain('balas: alur / biaya / kontak');
+    expect(sent).toContain('RAG_ANSWER:');
+  });
+
+  test('ack-only "siap" after scholarship category prompt asks category (no cost drift)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628555555555';
+
+    // Session contains a previous program hint (common after earlier registration chat)
+    prisma.session.findUnique.mockResolvedValue({
+      chatId,
+      state: 'root',
+      data: { lastProgramHint: 'Sistem Informasi' }
+    });
+    prisma.session.upsert.mockResolvedValue({});
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Conversation context: bot just asked scholarship category, user replies "siap"
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      { direction: 'user', message: 'kalau saya ada prestasi nasional dapet potongan ga?' },
+      {
+        direction: 'bot',
+        message:
+          'Boleh info Anda kategori yang mana (Juara 1–3 atau Harapan/Favorit) ditingkat Nasional dan bidangnya (akademik/non-akademik)?'
+      },
+      { direction: 'user', message: 'siap' }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
+
+    await request(app).post('/provider/webhook').send({ chatId, text: 'siap' }).expect(200);
+
+    // Should NOT hit RAG; should ask for category explicitly.
+    expect(rag.query).not.toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toContain('kategori');
+    expect(sentText).toContain('1)');
+    expect(sentText).toContain('2)');
+    expect(sentText.toLowerCase()).toContain('juara');
+    expect(sentText.toLowerCase()).toContain('harapan');
+  });
+
+  test('ack-only "siap" after payment-plan follow-up closes (does not elaborate)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628666666666';
+
+    prisma.session.findUnique.mockResolvedValue({
+      chatId,
+      state: 'root',
+      data: { lastProgramHint: 'Sistem Informasi' }
+    });
+    prisma.session.upsert.mockResolvedValue({});
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      { direction: 'user', message: 'biaya prodi si berapa?' },
+      {
+        direction: 'bot',
+        message: 'Mau saya jelaskan skema cicilan/pembayaran per komponen untuk Reg 1?'
+      },
+      { direction: 'user', message: 'siap' }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
+
+    await request(app).post('/provider/webhook').send({ chatId, text: 'siap' }).expect(200);
+
+    expect(rag.query).not.toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toContain('terima kasih');
+    expect(sentText.toLowerCase()).not.toContain('skema cicilan');
+  });
+
+  test('anchors ultra-short affirmation to prior program context (TI)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    // Pretend training exists so the route enters the RAG path.
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    // Session exists but not required beyond default.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: {}
+    });
+
+    // Provide a conversation history where the last bot message clearly refers to Teknologi Informasi
+    // and ends by offering to explain installment/payment scheme.
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      { direction: 'user', message: 'Saya mau tanya biaya kelas reguler Teknologi Informasi', at: new Date(Date.now() - 60000).toISOString() },
+      { direction: 'bot', message: 'Ringkasan biaya Reguler – Program Studi Teknologi Informasi. Mau saya jelaskan juga skema cicilan/pembayaran per komponen (mis. DPP dan per semester) untuk Reg 1?', at: new Date(Date.now() - 50000).toISOString() },
+      { direction: 'user', message: 'Ya tolong jelaskan', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Ya tolong jelaskan' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    // Ensure the retrieval query is anchored to TI and not to other programs.
+    expect(rag.query).toHaveBeenCalledTimes(1);
+    const q = String(rag.query.mock.calls[0][0] || '');
+    expect(q).toMatch(/Teknologi\s+Informasi/i);
+    expect(q).not.toMatch(/Sistem\s+Komputer/i);
+  });
+
+  test('anchors short continue request variant (oke jelasin) to prior program context (TI)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: {}
+    });
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      { direction: 'user', message: 'Saya mau tanya biaya kelas reguler Teknologi Informasi', at: new Date(Date.now() - 60000).toISOString() },
+      { direction: 'bot', message: 'Ringkasan biaya Reguler – Program Studi Teknologi Informasi. Mau saya jelaskan juga skema cicilan/pembayaran per komponen (mis. DPP dan per semester) untuk Reg 1?', at: new Date(Date.now() - 50000).toISOString() },
+      { direction: 'user', message: 'oke jelasin', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'oke jelasin' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    expect(rag.query).toHaveBeenCalledTimes(1);
+    const q = String(rag.query.mock.calls[0][0] || '');
+    expect(q).toMatch(/Teknologi\s+Informasi/i);
+    expect(q).not.toMatch(/Sistem\s+Komputer/i);
+  });
+
+  test('replies politely to gratitude without triggering RAG', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    // Ensure prior bot message doesn't matter.
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      { direction: 'user', message: 'Info biaya pendaftaran?', at: new Date(Date.now() - 60000).toISOString() },
+      { direction: 'bot', message: 'Biaya pendaftaran adalah ...', at: new Date(Date.now() - 50000).toISOString() },
+      { direction: 'user', message: 'Makasih ya', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Makasih ya' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('gratitude');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/terima kasih|sama-?sama/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('does not answer with fees for acknowledgement-only "siap" when no follow-up was asked', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      { direction: 'user', message: 'Halo', at: new Date(Date.now() - 60000).toISOString() },
+      { direction: 'bot', message: 'Baik kak, ada yang bisa dibantu?', at: new Date(Date.now() - 50000).toISOString() },
+      { direction: 'user', message: 'Siap', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Siap' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('ack_only');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/siap/i);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/terima kasih|makasih|sama-?sama/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('registration intent asks degree (S1 vs S2)', async () => {
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      { direction: 'user', message: 'Hallo saya mau daftar stikom', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Hallo saya mau daftar stikom' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('registration_flow');
+    expect(res.body.stage).toBe('choose_degree');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/S1|S2|pascasarjana/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('replying "mau daftar s1" asks program choice (SI/TI/BD/SK) instead of defaulting', async () => {
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      { direction: 'user', message: 'Hallo saya mau daftar stikom', at: new Date(Date.now() - 60000).toISOString() },
+      { direction: 'bot', message: 'Mau daftar untuk program S1 yang mana (SI/TI/Bisnis Digital atau Sistem Komputer) atau Pascasarjana?', at: new Date(Date.now() - 50000).toISOString() },
+      { direction: 'user', message: 'Mau daftar s1', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Mau daftar s1' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('registration_flow');
+    expect(res.body.stage).toBe('choose_program');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    const msg = String(provider.sendMessage.mock.calls[0][1]);
+    expect(msg).toMatch(/Sistem Informasi|Teknologi Informasi|Bisnis Digital|Sistem Komputer/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('returns 400 when chatId missing', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ text: 'hello' });
+
+    expect(res.status).toBe(400);
+  });
+
+  test('handles basic message flow', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'hello' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+  });
+
+  test('dedupes late retries by text+timestamp when messageId missing', async () => {
+    // ts here is in seconds (common for WA payloads) and will be normalized in the route.
+    const ts1 = 1700000000;
+    const ts2 = 1700000001;
+
+    const r1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'halo', ts: ts1 });
+    expect(r1.status).toBe(200);
+    expect(r1.body.ok).toBe(true);
+
+    const r2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'pesan lain', ts: ts2 });
+    expect(r2.status).toBe(200);
+    expect(r2.body.ok).toBe(true);
+
+    const callsBeforeRetry = provider.sendMessage.mock.calls.length;
+
+    // Retry of the first message arriving later should be ignored.
+    const r3 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'halo', ts: ts1 });
+    expect(r3.status).toBe(200);
+    expect(r3.body.deduped).toBe(true);
+    expect(['key_cache', 'text_ts']).toContain(r3.body.reason);
+
+    // Ensure the retry did not trigger any additional outbound send.
+    expect(provider.sendMessage.mock.calls.length).toBe(callsBeforeRetry);
+  });
+
+  test('sends welcome only for simple greeting', async () => {
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null); // fallback_message
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Halo' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('welcome_only');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
+  });
+
+  test('treats "selamat sang" as greeting (typo for siang) and sends welcome only', async () => {
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null);
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'selamat sang kak' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('welcome_only');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
+  });
+
+  test.each([
+    'pagi kak',
+    'siang min',
+    'malem kak',
+    'selamat malem kak',
+    'met pagi',
+    'met siang kak'
+  ])('treats common greeting variant "%s" as greeting-only', async (msg) => {
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null);
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: msg });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('welcome_only');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
+  });
+
+  test('pure greeting restarts session and re-sends welcome even if previously welcomed', async () => {
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null);
+
+    const now = new Date();
+    prisma.chat.findUnique.mockResolvedValueOnce({ chatId: 'user1', lastSeenAt: now.toISOString(), status: 'BOT' });
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: {
+        welcomeSentAt: new Date(now.getTime() - 3600 * 1000).toISOString(),
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi',
+        handoverOffered: true,
+        unansweredCount: 2
+      }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Halo' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('welcome_restart');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
+
+    // Ensure flow keys are reset in persisted session data
+    const upsertCall = prisma.session.upsert.mock.calls.find(Boolean);
+    expect(upsertCall).toBeTruthy();
+    const payload = upsertCall[0];
+    expect(payload.update.data.registrationFlow).toBeUndefined();
+    expect(payload.update.data.lastProgramHint).toBeUndefined();
+    expect(payload.update.data.handoverOffered).toBe(false);
+    expect(payload.update.data.unansweredCount).toBe(0);
+  });
+
+  test('greeting + question is not hijacked by welcome-only', async () => {
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null);
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Halo mau tanya biaya pendaftaran' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.source).not.toBe('welcome_only');
+    expect(res.body.source).not.toBe('welcome_restart');
+    const sentWelcome = provider.sendMessage.mock.calls.some((c) => c[1] === 'WELCOME_MENU');
+    expect(sentWelcome).toBe(true);
+
+    const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
+    expect(sentTexts.length).toBeGreaterThanOrEqual(2);
+    expect(sentTexts.filter((t) => t === 'WELCOME_MENU').length).toBe(1);
+  });
+
+  test('follow-up "boleh, coba hitung" sums butir 1-4 deterministically (no RPL/SKS clarifier)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Conversation history: last bot provides 6 bullets but asks total awal masuk (butir 1-4).
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      { direction: 'bot', message: 'Program Studi Bisnis Digital di ITB STIKOM Bali. Komponen biayanya adalah:\n\n- Pendaftaran: Rp500.000\n- Dana Pendidikan Pokok (DPP): Rp14.000.000\n- Jas almamater & topi: Rp750.000\n- Kaos, tas, GMTI: Rp750.000\n- Biaya pendidikan per semester: Rp6.500.000\n- Biaya Pengalaman Industri: Lokal Rp1.500.000\n\nMau saya bantu hitungkan total biaya awal masuk (butir 1–4) untuk Bisnis Digital?', at: new Date(Date.now() - 10000).toISOString() },
+      { direction: 'user', message: 'boleh, coba hitung', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'boleh, coba hitung' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('followup_compute_total');
+
+    // Deterministic total: 500.000 + 14.000.000 + 750.000 + 750.000 = 16.000.000
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('Total biaya awal masuk: Rp 16.000.000');
+    expect(sentText.toLowerCase()).not.toContain('rpl');
+    expect(sentText.toLowerCase()).not.toContain('sks');
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('follow-up "ya boleh" after dual offer (total awal masuk vs potongan gelombang) asks 1/2 choice', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      {
+        direction: 'bot',
+        message:
+          'Komponen biayanya adalah:\n\n- Pendaftaran: Rp500.000\n- DPP: Rp14.000.000\n- Jas almamater & topi: Rp750.000\n- Kaos + tas + GMTI: Rp750.000\n\nAda juga skema potongan biaya pendaftaran per gelombang.\nMau saya jelaskan juga rincian biaya total awal masuk atau skema potongan per gelombangnya?',
+        at: new Date(Date.now() - 10000).toISOString()
+      },
+      { direction: 'user', message: 'ya boleh', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'ya boleh' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('followup_disambiguate_total_vs_discount');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/1\)\s*Hitung/i);
+    expect(sentText).toMatch(/2\)\s*Jelaskan/i);
+
+    // Ensure pending choice persisted
+    const upsertCall = prisma.session.upsert.mock.calls.find(Boolean);
+    expect(upsertCall).toBeTruthy();
+    expect(upsertCall[0].update.data.pendingFollowupChoice).toBeTruthy();
+  });
+
+  test('pending dual-offer choice "1" computes total (overrides numeric menu)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Session includes pending follow-up choice
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: {
+        pendingFollowupChoice: { type: 'total_vs_discount', ts: new Date().toISOString() },
+        numericMenuActive: true,
+        numericMenuShownAt: new Date().toISOString()
+      }
+    });
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      {
+        direction: 'bot',
+        message:
+          'Program Studi Bisnis Digital. Komponen biayanya:\n\n- Pendaftaran: Rp500.000\n- DPP: Rp14.000.000\n- Jas almamater & topi: Rp750.000\n- Kaos, tas, GMTI: Rp750.000\n- Per semester: Rp6.500.000\n\nMau saya jelaskan juga rincian biaya total awal masuk atau skema potongan per gelombangnya?',
+        at: new Date(Date.now() - 10000).toISOString()
+      },
+      { direction: 'user', message: '1', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: '1' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('followup_compute_total');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('Total biaya awal masuk: Rp 16.000.000');
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('numeric welcome menu: custom "5 Lokasi Kampus" routes to location answer (label-driven)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628999999999';
+
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Settings: provide a welcome menu where 5 is location.
+    prisma.setting.findUnique.mockImplementation(async ({ where }) => {
+      if (where && where.key === 'welcome_message') {
+        return {
+          key: 'welcome_message',
+          value:
+            'Halo! Silakan pilih menu:\n' +
+            '1 Informasi PMB\n' +
+            '2 Informasi Prodi\n' +
+            '3 Informasi Biaya\n' +
+            '4 Informasi Beasiswa\n' +
+            '5 Lokasi Kampus\n' +
+            '6 Konsultasi Admin'
+        };
+      }
+      return null;
+    });
+
+    // Provide chat history so the handler recognizes the last bot message as the welcome menu.
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      {
+        direction: 'bot',
+        message: '1 Informasi PMB\n2 Informasi Prodi\n3 Informasi Biaya\n4 Informasi Beasiswa\n5 Lokasi Kampus\n6 Konsultasi Admin',
+        at: new Date(Date.now() - 5000).toISOString()
+      }
+    ]);
+
+    // Session indicates numeric menu is active and was shown recently.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      id: 'sess-menu-lokasi',
+      chatId,
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        numericMenuShownAt: new Date().toISOString(),
+        messages: [{ direction: 'bot', message: '1 Informasi PMB\n2 Informasi Prodi\n3 Informasi Biaya\n4 Informasi Beasiswa\n5 Lokasi Kampus\n6 Konsultasi Admin' }]
+      }
+    });
+    prisma.session.upsert.mockResolvedValueOnce({});
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'JAWAB_LOKASI', source: 'rag', contexts: [] });
+
+    await request(app).post('/provider/webhook').send({ chatId, text: '5' }).expect(200);
+
+    // Ensure we did NOT treat 5 as facilities; it should ask a location-style RAG query.
+    expect(rag.query).toHaveBeenCalledTimes(1);
+    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
+    expect(q).toContain('lokasi');
+    expect(q).toContain('alamat');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('JAWAB_LOKASI');
+  });
+
+  test('numeric welcome menu: custom "6 Konsultasi Admin" offers handover (label-driven)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628888888888';
+
+    prisma.trainingData.count.mockResolvedValue(1);
+    prisma.setting.findUnique.mockImplementation(async ({ where }) => {
+      if (where && where.key === 'welcome_message') {
+        return {
+          key: 'welcome_message',
+          value:
+            'Halo! Silakan pilih menu:\n' +
+            '1 Informasi PMB\n' +
+            '2 Informasi Prodi\n' +
+            '3 Informasi Biaya\n' +
+            '4 Informasi Beasiswa\n' +
+            '5 Lokasi Kampus\n' +
+            '6 Konsultasi Admin'
+        };
+      }
+      return null;
+    });
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValueOnce([
+      {
+        direction: 'bot',
+        message: '1 Informasi PMB\n2 Informasi Prodi\n3 Informasi Biaya\n4 Informasi Beasiswa\n5 Lokasi Kampus\n6 Konsultasi Admin',
+        at: new Date(Date.now() - 5000).toISOString()
+      }
+    ]);
+
+    prisma.session.findUnique.mockResolvedValueOnce({
+      id: 'sess-menu-admin',
+      chatId,
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        numericMenuShownAt: new Date().toISOString(),
+        messages: [{ direction: 'bot', message: '1 Informasi PMB\n2 Informasi Prodi\n3 Informasi Biaya\n4 Informasi Beasiswa\n5 Lokasi Kampus\n6 Konsultasi Admin' }]
+      }
+    });
+
+    prisma.session.upsert.mockResolvedValueOnce({});
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    await request(app).post('/provider/webhook').send({ chatId, text: '6' }).expect(200);
+
+    // Handover offer should be a direct message (no RAG).
+    expect(rag.query).not.toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toMatch(/admin|cs|konsultasi|hubungkan/);
+  });
+
+  test('anchors short follow-up total request to Bisnis Digital (no prodi drift)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      {
+        direction: 'bot',
+        message:
+          'Untuk Reg 1 (Kelas Reguler) Prodi Bisnis Digital, skema pembayaran/cicilannya per komponen adalah:\n\n- Pendaftaran: Rp500.000\n- DPP: Rp14.000.000\n- Jas almamater & topi: Rp750.000\n- Kaos, tas, GMTI: Rp750.000\n- Biaya pendidikan per semester: Rp6.500.000\n\nMau saya bantu buatkan contoh alur pembayaran dari "saat daftar" sampai "Registrasi" dan "menjelang perkuliahan"?',
+        at: new Date(Date.now() - 10000).toISOString()
+      },
+      { direction: 'user', message: 'coba hitung totalnya', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}`, source: 'rag', contexts: [] }));
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'coba hitung totalnya' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    expect(rag.query).toHaveBeenCalled();
+    const calledWith = rag.query.mock.calls.map((c) => String(c[0] || '')).join('\n');
+    expect(calledWith).toContain('Program Studi: Bisnis Digital');
+  });
+
+  test('anchors follow-up to session lastProgramHint when lastBot has no program name', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: { lastProgramHint: 'Bisnis Digital' }
+    });
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      {
+        direction: 'bot',
+        message:
+          'Berikut skema pembayaran per komponen yang tertulis di dokumen:\n\n- Pendaftaran: Rp500.000\n- DPP: Rp14.000.000\n- Jas almamater & topi: Rp750.000\n- Kaos, tas, GMTI: Rp750.000\n\nMau saya bantu buatkan contoh alur pembayaran?',
+        at: new Date(Date.now() - 10000).toISOString()
+      },
+      { direction: 'user', message: 'biaya totalnya?', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}`, source: 'rag', contexts: [] }));
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'biaya totalnya?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+    const calledWith = rag.query.mock.calls.map((c) => String(c[0] || '')).join('\n');
+    expect(calledWith).toContain('Program Studi: Bisnis Digital');
+  });
+
+  test('persists lastProgramHint from RAG answer when unambiguous', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({
+      success: true,
+      answer: 'Untuk Reg 1 Prodi Bisnis Digital, komponen biayanya mencakup pendaftaran dan DPP.',
+      source: 'rag',
+      contexts: []
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-rag-hint', text: 'biaya prodi bisnis digital' })
+      .expect(200);
+
+    const upsertCalls = prisma.session.upsert.mock.calls;
+    const persisted = upsertCalls
+      .map((c) => (c && c[0] && c[0].update && c[0].update.data ? c[0].update.data : null))
+      .filter(Boolean)
+      .some((d) => d.lastProgramHint === 'Bisnis Digital');
+    expect(persisted).toBe(true);
+  });
+
+  test('handles numeric welcome-menu selection when active', async () => {
+    // Session indicates numeric menu is active and was shown recently.
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: { numericMenuActive: true, numericMenuShownAt: nowIso }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: '1' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('numeric_menu');
+    expect(res.body.selection).toBe(1);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    // With trainingData.count mocked to 0, it should reply with a PMB submenu.
+    expect(provider.sendMessage.mock.calls[0][0]).toBe('user1');
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Anda memilih/i);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Menu PMB/i);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Balas angka\s*1\s*-\s*4/i);
+  });
+
+  test('accepts numeric menu selection with punctuation', async () => {
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: { numericMenuActive: true, numericMenuShownAt: nowIso }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: '1.' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('numeric_menu');
+    expect(res.body.selection).toBe(1);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Anda memilih/i);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Menu PMB/i);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Balas angka\s*1\s*-\s*4/i);
+  });
+
+  test('does not force numeric menu for non-numeric questions', async () => {
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: { numericMenuActive: true, numericMenuShownAt: nowIso }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Saya mau tanya biaya pendaftaran' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).not.toBe('numeric_menu');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  test('PMB submenu numeric reply routes to info (RAG) instead of registration flow', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        numericMenuShownAt: new Date().toISOString(),
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Baik, Anda memilih: Informasi Penerimaan Mahasiswa Baru (PMB).\n\n' +
+              'Menu PMB:\n' +
+              '1) Alur / cara daftar\n' +
+              '2) Syarat & dokumen\n' +
+              '3) Jadwal PMB\n' +
+              '4) Kontak PMB\n\n' +
+              'Balas angka 1-4.',
+            at: new Date().toISOString()
+          }
+        ]
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'JADWAL_OK', source: 'rag', contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: '3' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.ragUsed).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
+    expect(q).toMatch(/jadwal/);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toContain('JADWAL_OK');
+  });
+
+  test('menu 3 (Biaya Pendidikan): prompts for prodi and persists pendingMenuCost', async () => {
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-biaya-menu',
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        numericMenuShownAt: nowIso,
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Silakan pilih informasi berikut:\n' +
+              '1) Informasi Penerimaan Mahasiswa Baru (PMB)\n' +
+              '2) Program Studi & Akreditasi\n' +
+              '3) Biaya Pendidikan & Skema Pembayaran\n' +
+              '4) Beasiswa\n' +
+              '5) Lokasi Kampus\n' +
+              '6) Konsultasi Admin\n\n' +
+              'Silakan ketik angka yang diinginkan.',
+            at: nowIso
+          }
+        ]
+      }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-biaya-menu', text: '3' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('numeric_menu');
+    expect(res.body.selection).toBe(3);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    const msg = String(provider.sendMessage.mock.calls[0][1] || '');
+    expect(msg).toMatch(/prodi|program\s*studi/i);
+    expect(msg).toMatch(/SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
+
+    const upserts = prisma.session.upsert.mock.calls
+      .map((c) => (c && c[0] && c[0].update && c[0].update.data ? c[0].update.data : null))
+      .filter(Boolean);
+    expect(upserts.some((d) => d && d.pendingMenuCost && d.pendingMenuCost.ts)).toBe(true);
+  });
+
+  test('menu 3 follow-up: program reply triggers anchored RAG answer and clears pendingMenuCost', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-biaya-followup',
+      state: 'root',
+      data: {
+        pendingMenuCost: { ts: nowIso },
+        numericMenuActive: true,
+        numericMenuShownAt: nowIso,
+        messages: []
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'BIAYA_OK', source: 'rag', contexts: [{ chunk: 'BIAYA' }] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-biaya-followup', text: 'TI gelombang 2B' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0][0] || '');
+    expect(q).toMatch(/Program Studi: Teknologi Informasi/);
+    expect(q).toMatch(/Gelombang:\s*II\s*B/i);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toContain('BIAYA_OK');
+
+    const upserts = prisma.session.upsert.mock.calls
+      .map((c) => (c && c[0] && c[0].update && c[0].update.data ? c[0].update.data : null))
+      .filter(Boolean);
+    expect(upserts.some((d) => d && Object.prototype.hasOwnProperty.call(d, 'pendingMenuCost'))).toBe(false);
+    expect(upserts.some((d) => d && d.lastProgramHint === 'Teknologi Informasi')).toBe(true);
+  });
+
+  test('schedule wave follow-up: accepts arabic input like "2 b" and rewrites to gelombang II B', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Simulate that previously the bot asked the user to choose a schedule wave.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-wave',
+      state: 'root',
+      data: {
+        pendingScheduleWave: { ts: new Date().toISOString() },
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Jadwal PMB tersedia dan dibagi per gelombang.\n\n' +
+              'Kakak ingin cek jadwal gelombang yang mana? (Balas misalnya: "2 B" / "Gelombang II B" / "Khusus").',
+            at: new Date().toISOString()
+          }
+        ]
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'JADWAL_GELOMBANG_OK',
+      source: 'rag-schedule-rule',
+      contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }]
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-wave', text: '2 b' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+
+    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
+    expect(q).toContain('jadwal');
+    expect(q).toContain('gelombang');
+    expect(q).toContain('ii b');
+
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/JADWAL\s*GELOMBANG\s*OK/i);
+  });
+
+  test('schedule rule follow-up prompt persists pendingScheduleWave so reply like "1c" is understood', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // First message: bot replies with schedule for a wave and asks if user wants another wave.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-wave2',
+      state: 'root',
+      data: { messages: [] }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer:
+        'Jadwal Gelombang II B adalah:\n\n' +
+        '- Masa pendaftaran: ...\n' +
+        '- Testing: ...\n' +
+        '- Pengumuman: ...\n' +
+        '- Masa registrasi ulang: ...\n\n' +
+        'Mau saya bantu cek juga jadwal gelombang lain (misalnya II A atau II C)?',
+      source: 'rag-schedule-rule',
+      contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }]
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-wave2', text: 'jadwal gelombang II B' })
+      .expect(200);
+
+    // Ensure pendingScheduleWave got persisted.
+    const upserts = prisma.session.upsert.mock.calls
+      .map((c) => (c && c[0] && c[0].update && c[0].update.data ? c[0].update.data : null))
+      .filter(Boolean);
+    expect(upserts.some((d) => d.pendingScheduleWave && d.pendingScheduleWave.ts)).toBe(true);
+
+    // Second message: user replies with compact arabic+letter.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-wave2',
+      state: 'root',
+      data: { pendingScheduleWave: { ts: new Date().toISOString() }, messages: [] }
+    });
+
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'OK', source: 'rag-schedule-rule', contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-wave2', text: '1c' })
+      .expect(200);
+
+    const q = String(rag.query.mock.calls[1][0] || '').toLowerCase();
+    expect(q).toContain('jadwal');
+    expect(q).toContain('gelombang');
+    expect(q).toContain('i c');
+  });
+
+  test('pendingScheduleWave does not hijack unrelated questions (e.g., alur pendaftaran)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-newtopic',
+      state: 'root',
+      data: {
+        pendingScheduleWave: { ts: new Date().toISOString() },
+        messages: [
+          {
+            direction: 'bot',
+            message: 'Mau saya bantu cek juga jadwal gelombang lain (misalnya II A atau II C)?',
+            at: new Date().toISOString()
+          }
+        ]
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'ALUR_OK', source: 'rag', contexts: [{ chunk: 'PMB' }] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-newtopic', text: 'saya mau tau alur pendaftaran' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/ALUR[_\s]*OK/i);
+
+    // Ensure it called RAG (i.e. it did not return pending_schedule_wave_clarify).
+    expect(rag.query).toHaveBeenCalled();
+
+    // Pending state should be cleared in session upsert.
+    const upserts = prisma.session.upsert.mock.calls
+      .map((c) => (c && c[0] && c[0].update && c[0].update.data ? c[0].update.data : null))
+      .filter(Boolean);
+    expect(upserts.some((d) => Object.prototype.hasOwnProperty.call(d, 'pendingScheduleWave'))).toBe(false);
+  });
+
+  test('pendingScheduleWave does not hijack main welcome menu selection (digit 1-7)', async () => {
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-menu-override',
+      state: 'root',
+      data: {
+        pendingScheduleWave: { ts: nowIso },
+        numericMenuActive: true,
+        numericMenuShownAt: nowIso,
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Silakan pilih informasi berikut:\n' +
+              '1) Informasi Penerimaan Mahasiswa Baru (PMB)\n' +
+              '2) Program Studi & Akreditasi\n' +
+              '3) Biaya Pendidikan\n' +
+              '4) Beasiswa\n' +
+              '5) Lokasi Kampus\n' +
+              '6) Konsultasi Admin\n\n' +
+              'Silakan ketik angka yang diinginkan.',
+            at: nowIso
+          }
+        ]
+      }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-menu-override', text: '1' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('numeric_menu');
+    expect(res.body.selection).toBe(1);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Menu\s+PMB/i);
+  });
+
+  test('handles numeric menu option 7 by offering handover', async () => {
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: { numericMenuActive: true, numericMenuShownAt: nowIso }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: '7' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('numeric_menu');
+    expect(res.body.selection).toBe(7);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/dihubungkan ke admin|human agent/i);
+  });
+});

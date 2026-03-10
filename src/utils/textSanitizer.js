@@ -1,0 +1,233 @@
+function sanitizeWhatsappText(input) {
+  const enabled = String(process.env.WHATSAPP_STRIP_MARKDOWN || 'true').toLowerCase() === 'true';
+  if (!enabled) return String(input || '');
+
+  let text = String(input || '');
+  if (!text.trim()) return text;
+
+  // Normalize non-breaking spaces
+  text = text.replace(/\u00A0/g, ' ');
+
+  // Convert common bullet variants that start with '* ' into '- '
+  text = text.replace(/^\s*\*\s+/gm, '- ');
+  text = text.replace(/^\s*[-•]\s*\*\s+/gm, '- ');
+
+  // Strip Markdown headings at start-of-line (e.g., "## Title" -> "Title").
+  // Keep conservative: only remove leading # when it is a heading marker.
+  text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  text = text.replace(/^\s{0,3}#{1,6}(?=\d|\()/gm, '');
+
+  // Strip Markdown blockquotes at start-of-line.
+  text = text.replace(/^\s*>\s?/gm, '');
+
+  // Convert Markdown links: [text](url) -> text: url
+  // Keep URLs visible/clickable for WhatsApp.
+  text = text.replace(/\[([^\]\n]{1,120})\]\((https?:\/\/[^)\s]+)\)/g, '$1: $2');
+
+  // Remove fenced code blocks while keeping the content.
+  // ```lang\ncontent\n``` -> content
+  text = text.replace(/```[\w-]*\n([\s\S]*?)```/g, (_, inner) => String(inner || '').trim());
+
+  // Remove inline code markers.
+  text = text.replace(/`([^`\n]+)`/g, '$1');
+
+  // Remove strikethrough markers (rarely useful in WA bot replies).
+  for (let i = 0; i < 2; i++) {
+    text = text.replace(/~~([^~\n]+)~~/g, '$1');
+  }
+
+  // Smart handling for asterisks:
+  // - Always remove *...* inside list lines to avoid noisy bullets.
+  // - If *...* appears too many times overall, strip it everywhere.
+  const maxEmphasisPairs = parseInt(process.env.WHATSAPP_MAX_ASTERISK_EMPHASIS || '6', 10);
+  const emphasisMatches = text.match(/\*[^*\n]{1,80}\*/g) || [];
+  const asteriskCount = (text.match(/\*/g) || []).length;
+  const excessive = emphasisMatches.length > maxEmphasisPairs || asteriskCount > 24;
+
+  const stripAsterisksInLine = (line) => {
+    let out = String(line || '');
+    for (let i = 0; i < 3; i++) {
+      out = out.replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1');
+      out = out.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+      out = out.replace(/\*([^*\n]+)\*/g, '$1');
+    }
+    // Remove any leftover literal '*' in that line
+    out = out.replace(/\*/g, '');
+    return out;
+  };
+
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+
+  // Trim per-line whitespace early for cleaner formatting.
+  for (let i = 0; i < lines.length; i++) {
+    let line = String(lines[i] || '').replace(/[\t ]+$/g, '').trimStart();
+
+    // If a whole line is wrapped in markdown asterisks (common for section headers in WA),
+    // strip them to avoid a "document-like" look.
+    // Example: "*S1 (Sarjana):*" -> "S1 (Sarjana):"
+    // Keep conservative: only when the entire non-empty line is wrapped.
+    const wrapped = line.match(/^\*{1,3}([^*\n]{1,160})\*{1,3}\s*$/);
+    if (wrapped) {
+      line = String(wrapped[1] || '').trim();
+    }
+
+    // Also strip leading asterisk-wrapped labels, e.g. "*Akreditasi:* akreditasi ..."
+    // This is very common in WA formatting.
+    line = line.replace(/^\*{1,3}([^*\n]{1,80})\*{1,3}(\s+|$)/, (_, inner, tail) => {
+      const label = String(inner || '').trim();
+      const rest = String(tail || '');
+      return `${label}${rest}`;
+    });
+
+    lines[i] = line;
+  }
+
+  // Normalize bullet symbols (•, ·, etc.) into '-' for WA.
+  for (let i = 0; i < lines.length; i++) {
+    lines[i] = lines[i]
+      .replace(/^\s*[•·▪▫◦‣⁃]\s+/g, '- ')
+      .replace(/^\s*–\s+/g, '- ')
+      .replace(/^\s*-{2,}\s+/g, '- ');
+    // Ensure a space after '-' bullets.
+    lines[i] = lines[i].replace(/^\s*-([^\s])/g, '- $1');
+    // Ensure no leading spaces before '-' bullets.
+    lines[i] = lines[i].replace(/^\s+-\s+/g, '- ');
+    // Normalize ordered list: "1)" or "1." should have a space after marker.
+    lines[i] = lines[i].replace(/^\s*(\d+)[.)]\s*/g, '$1) ');
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isListLine = /^\s*(?:[-•]|\d+[.)])\s+/.test(line);
+    if (isListLine) {
+      lines[i] = stripAsterisksInLine(line);
+    } else if (excessive) {
+      lines[i] = stripAsterisksInLine(line);
+    }
+  }
+
+  // Add a blank line before section-like headers and before list blocks for readability.
+  // Heuristic only; keep conservative.
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const prev = out.length > 0 ? out[out.length - 1] : '';
+    const isHeader = /^\s*(?:\d+\)\s+)?[A-Za-zÀ-ÿ0-9].{0,80}:\s*$/.test(line) || /^\s*\d+\)\s+/.test(line);
+    const isList = /^\s*(?:-|\d+\))\s+/.test(line);
+
+    // Look-ahead: if a header is followed by a list, add a blank line AFTER header.
+    // This makes WA messages easier to scan.
+    let nextNonEmpty = '';
+    for (let j = i + 1; j < lines.length; j++) {
+      const candidate = String(lines[j] || '').trim();
+      if (candidate) {
+        nextNonEmpty = candidate;
+        break;
+      }
+    }
+    const nextIsList = /^\s*(?:-|\d+\))\s+/.test(nextNonEmpty);
+    const nextIsParagraph = nextNonEmpty && !nextIsList;
+
+    if (line && ((isHeader && prev) || (isList && prev && !/^\s*$/.test(prev) && !/^\s*(?:-|\d+\))\s+/.test(prev)))) {
+      out.push('');
+    }
+
+    out.push(line);
+
+    if (line && isHeader && nextIsList) {
+      const justPushed = out.length > 0 ? out[out.length - 1] : '';
+      const alreadyBlankAfter = (out.length >= 2 && /^\s*$/.test(out[out.length - 1]) && justPushed === '');
+      if (!alreadyBlankAfter) out.push('');
+    }
+
+    // Add a blank line AFTER a list block if the next non-empty line is a paragraph/header.
+    // This separates lists from lines like "Akreditasi: ..." and follow-up questions.
+    if (line && isList && nextIsParagraph) {
+      const last = out.length > 0 ? out[out.length - 1] : '';
+      if (last && !/^\s*$/.test(last)) out.push('');
+    }
+  }
+
+  text = out.join('\n');
+
+  // Underscore markdown can collide with identifiers; only strip paired _word_ patterns.
+  for (let i = 0; i < 2; i++) {
+    text = text.replace(/___([^_\n]+)___/g, '$1');
+    text = text.replace(/__([^_\n]+)__/g, '$1');
+    text = text.replace(/_([^_\n]+)_/g, '$1');
+  }
+
+  // Remove any leftover markdown-only markers (keep '_' intact).
+  text = text.replace(/[~`]/g, '');
+
+  // Normalize spacing a bit
+  text = text.replace(/\r\n/g, '\n');
+  text = text.replace(/[ \t]{2,}/g, ' ');
+  text = text.replace(/\n{3,}/g, '\n\n');
+
+  // Guardrail: strip meta phrases about sources (prevents user-facing mentions like
+  // "berdasarkan dokumen" / "training data").
+  const stripMetaSourcesEnabled = String(process.env.WHATSAPP_STRIP_META_SOURCES || 'true').toLowerCase() === 'true';
+  if (stripMetaSourcesEnabled) {
+    const before = text;
+    const patterns = [
+      // Most common leaked phrases (Indonesian)
+      /\bberdasarkan\s+dokumen\s*[\/|]\s*training\s*data\s+yang\s+ada\b/gi,
+      /\bberdasarkan\s+(?:dokumen|data\s*latih|training\s*data)(?:\s+yang\s+ada)?\b/gi,
+      /\b(?:mengacu|merujuk)\s+(?:pada\s+)?(?:dokumen|data\s*latih|training\s*data)(?:\s+yang\s+ada)?\b/gi,
+      // Always strip these exact meta terms (they should never reach end-users)
+      /\btraining\s*data\b/gi,
+      /\bdata\s*latih\b/gi
+    ];
+
+    for (const re of patterns) {
+      text = text.replace(re, '');
+    }
+
+    // If we removed phrases, clean up punctuation/spacing artifacts.
+    if (text !== before) {
+      text = text
+        .replace(/\(\s*\)/g, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\s+([,.;:!?])/g, '$1')
+        .replace(/([,.;:!?])\s*(\n)/g, '$1$2')
+        .replace(/^\s*[,.;:!?]+\s*/gm, '')
+        .replace(/\n{3,}/g, '\n\n');
+    }
+  }
+
+  // Guardrail: strip/rewrite extraction-sounding phrases
+  // (contoh: "yang terbaca", "pada konteks") supaya jawaban tidak terlihat seperti RAG.
+  const stripExtractionToneEnabled = String(process.env.WHATSAPP_STRIP_EXTRACTION_TONE || 'true').toLowerCase() === 'true';
+  if (stripExtractionToneEnabled) {
+    text = text
+      .replace(/\bberikut\s+program\s*studi\s+yang\s+tercantum\b\s*:?/gi, 'Berikut program studi yang tersedia di ITB STIKOM Bali:')
+      .replace(/\bprogram\s*studi\s+yang\s+terbaca\s+tersedia\b/gi, 'program studi yang tersedia')
+      .replace(/\bberikut\s+program\s*studi\s+yang\s+terbaca\s+tersedia\b/gi, 'Berikut program studi yang tersedia')
+      .replace(/\bberikut\s+program\s*studi\s+yang\s+terbaca\b/gi, 'Berikut program studi')
+      .replace(/\byang\s+terbaca\b/gi, '')
+      .replace(/\b(pada|dalam)\s+konteks\b\s*:?/gi, '')
+        .replace(/\bAkreditasi:\s*akreditasi\s+tidak\s+tercantum\.?/gi, 'Akreditasi: tidak tercantum.')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\s+([,.;:!?])/g, '$1')
+      .replace(/^\s*[,.;:!?]+\s*/gm, '');
+  }
+
+  // Ensure follow-up prompts start on a new paragraph for readability.
+  // Common example: "Mau saya bantu cek juga ...".
+  text = text.replace(/\n(?!\n)(Mau\s+saya\s+bantu\b)/gi, '\n\n$1');
+
+  // Remove trailing spaces again and collapse multiple blank lines at edges.
+  text = text
+    .split('\n')
+    .map(l => String(l || '').replace(/[\t ]+$/g, ''))
+    .join('\n')
+    .replace(/^\n+/, '')
+    .replace(/\n+$/, '');
+
+  return text.trim();
+}
+
+module.exports = {
+  sanitizeWhatsappText
+};

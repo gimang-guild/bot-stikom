@@ -1,0 +1,1379 @@
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { OpenAI } = require('openai');
+const { AIReplyEngine } = require('./aiEngine');
+const logger = require('../logger');
+
+const DATA_DIR = path.join(__dirname, '..', 'data');
+const INDEX_PATH = path.join(DATA_DIR, 'rag_index.json');
+
+// Limits to protect memory usage
+const MAX_INDEX_BYTES = parseInt(process.env.RAG_MAX_INDEX_BYTES || String(10 * 1024 * 1024), 10); // 10MB default
+const MAX_INGEST_CHARS = parseInt(process.env.RAG_MAX_CHARS || '50000', 10); // max chars per training text
+const MAX_INGEST_CHUNKS = parseInt(process.env.RAG_MAX_CHUNKS || '200', 10); // max chunks per training
+
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(INDEX_PATH)) fs.writeFileSync(INDEX_PATH, JSON.stringify([]));
+}
+
+function loadIndex() {
+  ensureDataDir();
+  try {
+    // If index file is too large, reset it to avoid OOM
+    const stat = fs.statSync(INDEX_PATH);
+    if (stat.size > MAX_INDEX_BYTES) {
+      logger.warn({ size: stat.size }, '[RAG] Index file too large, resetting index');
+      fs.writeFileSync(INDEX_PATH, JSON.stringify([]));
+      return [];
+    }
+
+    const raw = fs.readFileSync(INDEX_PATH, 'utf-8');
+    return JSON.parse(raw || '[]');
+  } catch (err) {
+    logger.error({ err: err.message }, '[RAG] Failed to load index, using empty index');
+    return [];
+  }
+}
+
+function saveIndex(index) {
+  ensureDataDir();
+  try {
+    const json = JSON.stringify(index, null, 2);
+    if (Buffer.byteLength(json, 'utf-8') > MAX_INDEX_BYTES) {
+      logger.warn('[RAG] Index too large after ingest, truncating to last items to fit limit.');
+      // Keep the most recent items within the size limit
+      let trimmed = index.slice();
+      while (trimmed.length > 0) {
+        const candidate = JSON.stringify(trimmed, null, 2);
+        if (Buffer.byteLength(candidate, 'utf-8') <= MAX_INDEX_BYTES) {
+          fs.writeFileSync(INDEX_PATH, candidate);
+          return;
+        }
+        trimmed.shift();
+      }
+      // If everything fails, reset to empty
+      fs.writeFileSync(INDEX_PATH, JSON.stringify([]));
+      return;
+    }
+
+    fs.writeFileSync(INDEX_PATH, json);
+  } catch (err) {
+    logger.error({ err: err.message }, '[RAG] Failed to save index');
+  }
+}
+
+function cosineSimilarity(a, b) {
+  const dot = a.reduce((s, v, i) => s + v * (b[i] || 0), 0);
+  const na = Math.sqrt(a.reduce((s, v) => s + v * v, 0));
+  const nb = Math.sqrt(b.reduce((s, v) => s + v * v, 0));
+  if (na === 0 || nb === 0) return 0;
+  return dot / (na * nb);
+}
+
+function tokenizeForRelevanceGuard(text) {
+  const t = String(text || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (!t) return [];
+
+  const stop = new Set([
+    'yang', 'dan', 'atau', 'di', 'ke', 'dari', 'untuk', 'dengan', 'apa', 'itu', 'ini', 'itu',
+    'kak', 'min', 'dong', 'ya', 'yaa', 'yah', 'nih', 'nya', 'gimana', 'bagaimana',
+    'berapa', 'kapan', 'dimana', 'mana', 'tolong', 'mohon', 'saya', 'kami', 'aku',
+    'mau', 'ingin', 'pengen', 'pengin', 'bisa', 'boleh', 'tanya'
+  ]);
+
+  const parts = t.split(' ').filter(Boolean);
+  const out = [];
+  for (const p of parts) {
+    if (p.length < 3) continue;
+    if (stop.has(p)) continue;
+    out.push(p);
+  }
+  return Array.from(new Set(out)).slice(0, 12);
+}
+
+function keywordCoverage(tokens, text) {
+  if (!tokens || tokens.length === 0) return 1;
+  const hay = String(text || '').toLowerCase();
+  if (!hay.trim()) return 0;
+
+  let hit = 0;
+  for (const tok of tokens) {
+    if (!tok) continue;
+    // Loose includes is fine here; this is a guard, not ranking.
+    if (hay.includes(tok)) hit++;
+  }
+  return hit / tokens.length;
+}
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractCurrentUserQuestionText(rawQuestion) {
+  const q = String(rawQuestion || '').trim();
+  if (!q) return '';
+
+  // Provider may pass an anchored question like:
+  // "<previous user>\nFollow-up: <current user>" or
+  // "...\nPertanyaan user saat ini: <current user>"
+  // For intent parsing we only want the current user part.
+  const markers = ['Pertanyaan user saat ini:', 'Follow-up:'];
+  let best = q;
+  for (const marker of markers) {
+    const idx = q.lastIndexOf(marker);
+    if (idx >= 0) best = q.slice(idx + marker.length).trim();
+  }
+  return best;
+}
+
+function toRomanUpTo12(num) {
+  const n = Number(num);
+  if (!Number.isFinite(n) || n <= 0 || n > 12) return null;
+  const map = {
+    1: 'I',
+    2: 'II',
+    3: 'III',
+    4: 'IV',
+    5: 'V',
+    6: 'VI',
+    7: 'VII',
+    8: 'VIII',
+    9: 'IX',
+    10: 'X',
+    11: 'XI',
+    12: 'XII'
+  };
+  return map[n] || null;
+}
+
+function normalizeScheduleWaveKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+
+  if (/\bkhusus\b/i.test(s)) return 'KHUSUS';
+
+  const sisipan = /^sisipan\s*([0-9]{1,2})\b/i.exec(s);
+  if (sisipan && sisipan[1]) return `SISIPAN ${sisipan[1]}`;
+
+  // Compact like "2B" / "IIB" / "2 B" / "II B"
+  const compact = /^([0-9]{1,2}|[ivx]{1,6})\s*([a-c])?$/i.exec(s.replace(/\s+/g, ''));
+  if (!compact) return null;
+
+  const base = String(compact[1] || '').trim();
+  const letter = (compact[2] || '').toUpperCase();
+  let roman = null;
+  if (/^[0-9]+$/.test(base)) roman = toRomanUpTo12(parseInt(base, 10));
+  else roman = base.toUpperCase();
+
+  if (!roman) return null;
+  return letter ? `${roman} ${letter}` : roman;
+}
+
+function extractAvailableScheduleWaveKeysFromIndex() {
+  const fullIndex = loadIndex();
+  if (!Array.isArray(fullIndex) || fullIndex.length === 0) return [];
+
+  const combined = fullIndex.map(i => (i && i.chunk ? String(i.chunk) : '')).join('\n');
+  const lines = combined.replace(/\r\n/g, '\n').split('\n');
+
+  let inCalendar = false;
+  let budget = 0;
+
+  const out = [];
+  const seen = new Set();
+
+  for (const rawLine of lines) {
+    const line = String(rawLine || '').trim();
+    if (!line) continue;
+
+    if (/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(line)) {
+      inCalendar = true;
+      budget = 600;
+      continue;
+    }
+
+    if (!inCalendar) continue;
+    if (budget-- <= 0) break;
+
+    if (!line.includes('|')) continue;
+    const left = String(line.split('|')[0] || '').trim();
+    if (!left) continue;
+    if (/^GELOMBANG$/i.test(left)) continue;
+
+    const key = normalizeScheduleWaveKey(left);
+    if (!key) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+
+  return out;
+}
+
+function formatWaveKeyForDisplay(waveKey) {
+  const w = String(waveKey || '').trim().toUpperCase();
+  if (!w) return '';
+  if (w === 'KHUSUS') return 'Khusus';
+  if (/^SISIPAN\s+[0-9]{1,2}$/.test(w)) return `Sisipan ${w.replace(/^SISIPAN\s+/i, '')}`;
+  return w;
+}
+
+// Bersihkan beberapa frasa yang kurang nyaman dibaca user
+function cleanAnswerLanguage(answer) {
+  if (!answer || typeof answer !== 'string') return answer;
+
+  let cleaned = answer;
+
+  // Hilangkan gaya bahasa yang "terlihat seperti hasil ekstraksi dokumen/RAG"
+  // Contoh yang sering muncul:
+  // - "Berikut program studi yang terbaca tersedia ... pada konteks:"
+  // Target: jadi natural seperti chat biasa.
+  cleaned = cleaned.replace(/\bprogram\s*studi\s+yang\s+terbaca\s+tersedia\b/gi, 'program studi yang tersedia');
+  cleaned = cleaned.replace(/\bberikut\s+program\s*studi\s+yang\s+terbaca\s+tersedia\b/gi, 'Berikut program studi yang tersedia');
+  cleaned = cleaned.replace(/\bberikut\s+program\s*studi\s+yang\s+terbaca\b/gi, 'Berikut program studi');
+  cleaned = cleaned.replace(/\byang\s+terbaca\b/gi, '');
+
+  // Hilangkan frasa meta "pada konteks" / "dalam konteks"
+  cleaned = cleaned.replace(/\b(pada|dalam)\s+konteks\b\s*:?/gi, '');
+
+  // Hilangkan frasa "di tabel" yang membingungkan untuk user WhatsApp/web
+  cleaned = cleaned.replace(/\bdi tabel\b/gi, '');
+
+  // Hilangkan frasa "di konteks" agar kalimat lebih natural
+  cleaned = cleaned.replace(/\bdi konteks\b/gi, '');
+
+  // Hilangkan frasa "sesuai tabel" / "sesuai dokumen" / "sesuai yang tertulis di dokumen"
+  cleaned = cleaned.replace(/\bsesuai\s+tabel\b/gi, '');
+  cleaned = cleaned.replace(/\bsesuai\s+dokumen\b/gi, '');
+  cleaned = cleaned.replace(/\bsesuai\s+yang\s+tertulis\s+di\s+dokumen\b/gi, '');
+
+  // Pecah detail yang digabung dengan tanda strip menjadi beberapa baris bullet
+  // Contoh: "- Masa pendaftaran: ... - Testing: ... - Pengumuman: ..."
+  // menjadi beberapa baris terpisah agar rapi.
+  cleaned = cleaned.replace(/\s+-\s+Testing/gi, '\n- Testing');
+  cleaned = cleaned.replace(/\s+-\s+Pengumuman/gi, '\n- Pengumuman');
+  cleaned = cleaned.replace(/\s+-\s+Masa registrasi ulang/gi, '\n- Masa registrasi ulang');
+
+  // Versi dengan markdown tebal: "- **Testing:" dsb
+  cleaned = cleaned.replace(/\s+-\s+\*\*Testing/gi, '\n- **Testing');
+  cleaned = cleaned.replace(/\s+-\s+\*\*Pengumuman/gi, '\n- **Pengumuman');
+  cleaned = cleaned.replace(/\s+-\s+\*\*Masa registrasi ulang/gi, '\n- **Masa registrasi ulang');
+
+  // Versi dengan bullet "•" jika model menggunakannya langsung
+  cleaned = cleaned.replace(/\s+•\s+Testing/gi, '\n• Testing');
+  cleaned = cleaned.replace(/\s+•\s+Pengumuman/gi, '\n• Pengumuman');
+  cleaned = cleaned.replace(/\s+•\s+Masa registrasi ulang/gi, '\n• Masa registrasi ulang');
+
+  // Paksa paragraf baru untuk bagian rinciannya
+  cleaned = cleaned.replace(/\.\s+(Rincian [^:\n]+:)/g, '.\n\n$1');
+
+  // Paksa paragraf baru untuk pertanyaan lanjutan (misalnya "Apakah Anda..." atau "Mau saya bantu...")
+  cleaned = cleaned.replace(/([.!?])\s+((Apakah|Mau) [^\n?]+\?)/g, '$1\n\n$2');
+
+  // Hilangkan frasa seperti "( tertulis mulai)" yang membuat jawaban kurang enak dibaca
+  cleaned = cleaned.replace(/\(?\s*tertulis mulai[^)]*\)?/gi, '');
+
+  // Hilangkan catatan dalam kurung seperti "(sesuai yang tertulis di dokumen)"
+  cleaned = cleaned.replace(/\([^)]*sesuai[^)]*dokumen[^)]*\)/gi, '');
+
+  // Rapikan spasi berlebih yang mungkin muncul setelah penghapusan
+  // Hanya kompres spasi dan tab, biarkan newline tetap sebagai pemisah paragraf.
+  cleaned = cleaned.replace(/\s+:/g, ':');
+  cleaned = cleaned.replace(/[ \t]{2,}/g, ' ');
+  cleaned = cleaned.replace(/\n\s+/g, '\n');
+
+  return cleaned.trim();
+}
+
+// Jawab jadwal pendaftaran/test/pengumuman/registrasi ulang per gelombang
+function tryStructuredScheduleAnswer(question, top) {
+  if (!question) return null;
+  const q = question.toLowerCase();
+
+  // Hanya trigger untuk pertanyaan seputar jadwal gelombang
+  if (!q.includes('jadwal') && !q.includes('testing') && !q.includes('test') && !q.includes('pendaftaran')) {
+    return null;
+  }
+  if (!q.includes('gelombang') && !q.includes('sisipan') && !q.includes('khusus')) {
+    return null;
+  }
+
+  // Deteksi nama gelombang dari pertanyaan
+  let waveKey = null; // contoh: 'II B', 'SISIPAN 1', 'KHUSUS'
+
+  // Gelombang Sisipan
+  const sisipanMatch = /(gelombang\s*)?sisipan\s*([0-9]+)/i.exec(question);
+  if (sisipanMatch) {
+    waveKey = `SISIPAN ${sisipanMatch[2].trim()}`;
+  }
+
+  // Gelombang Khusus
+  if (!waveKey && /gelombang\s*khusus|khusus\s*\bgelombang?/i.test(question)) {
+    waveKey = 'KHUSUS';
+  }
+
+  // Gelombang dengan angka + optional huruf (2b, 3 A, dll.)
+  if (!waveKey) {
+    const numLetter = /gelombang\s*([0-9]+)\s*([abc])?/i.exec(question);
+    if (numLetter) {
+      const num = numLetter[1];
+      const letter = (numLetter[2] || '').toUpperCase();
+      const map = { '1': 'I', '2': 'II', '3': 'III', '4': 'IV', '5': 'V' };
+      const roman = map[num];
+      if (roman) {
+        waveKey = letter ? `${roman} ${letter}` : roman;
+      }
+    }
+  }
+
+  // Gelombang sudah dalam huruf Romawi di pertanyaan ("gelombang II B")
+  if (!waveKey) {
+    const romanLetter = /gelombang\s*([ivx]+)\s*([abc])?/i.exec(question);
+    if (romanLetter) {
+      const roman = romanLetter[1].toUpperCase();
+      const letter = (romanLetter[2] || '').toUpperCase();
+      waveKey = letter ? `${roman} ${letter}` : roman;
+    }
+  }
+
+  if (!waveKey) return null;
+
+  // Untuk jadwal, kita boleh melihat seluruh index (semua dokumen),
+  // supaya tabel kalender pendaftaran selalu bisa ditemukan meskipun
+  // tidak muncul di top-K konteks.
+  const fullIndex = loadIndex();
+  const combinedText = fullIndex.map(item => item.chunk).join('\n');
+  if (!combinedText) return null;
+
+  // Contoh baris: "II B | 29 MARET 2026 s/d 18 APRIL 2026 | 19 APRIL 2026 | 21 APRIL 2026 | 21 APRIL 2026 s/d 1 MEI 2026"
+  // Perhatikan: backslash harus di-escape dua kali di string JS.
+  // Kolom terakhir (registrasi ulang) kita paksa mengandung teks "s/d" supaya
+  // tidak tertangkap versi yang terpotong (misalnya hanya "21").
+  const pattern = `${escapeRegex(waveKey)}\\s*\\|\\s*([^|]+)\\|\\s*([^|]+)\\|\\s*([^|]+)\\|\\s*([^\\n]*?s/d[^\\n]*)`;
+  const rowRegex = new RegExp(pattern, 'i');
+  const m = rowRegex.exec(combinedText);
+  if (!m || !m[1] || !m[2] || !m[3] || !m[4]) return null;
+
+  const masaPendaftaran = String(m[1]).trim();
+  const testing = String(m[2]).trim();
+  const pengumuman = String(m[3]).trim();
+  const registrasi = String(m[4]).trim();
+
+  const prettyWave = waveKey === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${waveKey}`;
+
+  const lines = [
+    `- Masa pendaftaran: ${masaPendaftaran}`,
+    `- Testing: ${testing}`,
+    `- Pengumuman: ${pengumuman}`,
+    `- Masa registrasi ulang: ${registrasi}`
+  ];
+
+  const answer = `Jadwal ${prettyWave} adalah:\n\n${lines.join('\n')}\n\nMau saya bantu cek juga jadwal gelombang lain (misalnya II A atau II C)?`;
+
+  return {
+    answer,
+    source: 'rag-schedule-rule'
+  };
+}
+
+// Jika user menanyakan jadwal PMB tapi tidak menyebut gelombang tertentu,
+// jangan jawab "tidak ada". Beri arahan untuk memilih gelombang.
+function tryStructuredScheduleOverviewAnswer(question) {
+  if (!question) return null;
+  const q = String(question).toLowerCase();
+
+  const asksSchedule = /(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|masa\s+pendaftaran)/i.test(q);
+  if (!asksSchedule) return null;
+
+  // Jangan hijack pertanyaan ringkasan PMB yang meminta beberapa aspek sekaligus
+  // (alur + syarat/dokumen + jadwal + kontak). Untuk kasus ini biarkan RAG normal
+  // merangkum, dan hanya tanya gelombang jika user memang menanyakan jadwal saja.
+  const looksLikePmbOverview = /(\balur\b|syarat|dokumen|\bkontak\b|kanal\s+pendaftaran|penerimaan\s+mahasiswa\s+baru|\bpmb\b)/i.test(q);
+  if (looksLikePmbOverview && /(syarat|dokumen|\bkontak\b|kanal\s+pendaftaran|\balur\b)/i.test(q)) return null;
+
+  // Jika sudah spesifik gelombang, biarkan rule detail yang menangani.
+  if (questionSpecifiesWave(question)) return null;
+
+  // Pastikan kalender memang ada di index supaya tidak misleading.
+  const fullIndex = loadIndex();
+  const combined = fullIndex.map(i => i.chunk || '').join('\n');
+  if (!/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(combined)) return null;
+  if (!/GELOMBANG\s*\|\s*MASA\s+PENDAFTARAN\s*\|\s*TESTING\s*\|\s*PENGUMUMAN/i.test(combined)) return null;
+
+  return {
+    answer:
+      'Jadwal PMB tersedia dan dibagi per gelombang (contoh: Khusus, I A/I B/I C, II A/II B/II C, dst.).\n\n' +
+      'Kakak ingin cek jadwal gelombang yang mana? (Balas misalnya: "2 B" / "Gelombang II B" / "Khusus").',
+    source: 'rag-schedule-overview'
+  };
+}
+
+function chunkText(text, chunkSize = 1000, overlap = 200) {
+  const chunks = [];
+  if (!text || typeof text !== 'string') return chunks;
+
+  // Pastikan overlap lebih kecil dari chunkSize untuk menghindari loop tak berujung
+  if (overlap >= chunkSize) {
+    overlap = Math.floor(chunkSize / 2);
+  }
+
+  const step = chunkSize - overlap;
+  let start = 0;
+
+  while (start < text.length) {
+    const end = Math.min(text.length, start + chunkSize);
+    const chunk = text.slice(start, end).trim();
+    if (chunk) chunks.push(chunk);
+    start += step;
+  }
+
+  return chunks;
+}
+
+async function computeEmbedding(text) {
+  // If OpenAI key available, use embeddings API
+  if (process.env.OPENAI_API_KEY) {
+    try {
+      const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+      const resp = await client.embeddings.create({ model: process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small', input: text });
+      const embedding = resp.data?.[0]?.embedding || [];
+      return embedding;
+    } catch (err) {
+      logger.warn({ err: err.message }, '[RAG] OpenAI embedding failed, falling back to mock embedding');
+    }
+  }
+
+  // Mock embedding: hashed chunks into fixed-size vector
+  const hash = crypto.createHash('sha256').update(text).digest();
+  const vec = [];
+  for (let i = 0; i < 64; i++) {
+    vec.push(hash[i % hash.length] / 255);
+  }
+  return vec;
+}
+
+async function ingestTrainingData(trainingId, text, source = 'upload') {
+  try {
+    const index = loadIndex();
+
+    // Replace existing chunks for this trainingId to avoid duplicates/stale partial ingests
+    const filteredIndex = Array.isArray(index) ? index.filter(item => item && item.trainingId !== trainingId) : [];
+
+    // Limit text size to avoid huge ingests
+    let safeText = text || '';
+    if (safeText.length > MAX_INGEST_CHARS) {
+      logger.warn({ length: safeText.length, max: MAX_INGEST_CHARS }, '[RAG] Training content too long, truncating');
+      safeText = safeText.slice(0, MAX_INGEST_CHARS);
+    }
+
+    let chunks = chunkText(safeText, 800, 200);
+
+    // Limit number of chunks per training
+    if (chunks.length > MAX_INGEST_CHUNKS) {
+      logger.warn({ chunks: chunks.length, max: MAX_INGEST_CHUNKS, trainingId }, '[RAG] Too many chunks, limiting');
+      chunks = chunks.slice(0, MAX_INGEST_CHUNKS);
+    }
+
+    for (const chunk of chunks) {
+      const embedding = await computeEmbedding(chunk);
+      const id = crypto.randomUUID();
+      filteredIndex.push({ id, trainingId, chunk, embedding, source, createdAt: new Date().toISOString() });
+    }
+
+    saveIndex(filteredIndex);
+    logger.info({ trainingId, chunks: chunks.length }, '[RAG] Ingested chunks');
+    return { success: true, ingested: chunks.length };
+  } catch (err) {
+    logger.error({ err: err.message }, '[RAG] Ingest error');
+    return { success: false, error: err.message };
+  }
+}
+
+// Coba jawab secara terstruktur khusus untuk pertanyaan potongan biaya pendaftaran
+function tryStructuredEnrollmentDiscountAnswer(question, top) {
+  if (!question) return null;
+  const q = question.toLowerCase();
+
+  // Trigger hanya untuk pertanyaan yang jelas tentang potongan biaya
+  // Minimal harus ada kata "potongan" dan konteksnya jelas mengarah ke pendaftaran/gelombang.
+  if (!q.includes('potongan')) return null;
+  const mentionsPendaftaran = q.includes('pendaftaran') || /biaya\s+pendaftaran/i.test(q);
+  const mentionsGelombang = q.includes('gelombang');
+
+  // Jika user menanyakan beasiswa berbasis ranking/prestasi (tanpa menyebut pendaftaran/gelombang),
+  // jangan salah diarahkan ke potongan biaya pendaftaran.
+  const scholarshipSignals = /(beasiswa|prestasi|juara|rangking|ranking|peringkat)/i;
+  if (scholarshipSignals.test(q) && !mentionsPendaftaran && !mentionsGelombang) return null;
+
+  // Potongan pendaftaran umumnya dibahas per gelombang atau saat daftar.
+  if (!mentionsPendaftaran && !mentionsGelombang) return null;
+
+   // Deteksi apakah user hanya menanyakan satu gelombang tertentu
+   let requestedWave = null;
+   let wantAll = false;
+
+   // Jika user menyebut "semua" / "seluruh" biarkan tampil semua gelombang
+   if (q.includes('semua') || q.includes('seluruh') || q.includes('lengkap')) {
+     wantAll = true;
+   }
+
+   if (!wantAll) {
+     const waveQueryMatch = /gelombang\s*([a-z0-9ivx]+)/i.exec(question);
+     if (waveQueryMatch && waveQueryMatch[1]) {
+       let token = waveQueryMatch[1].trim().toUpperCase();
+
+       if (token === 'KHUSUS') {
+         requestedWave = 'Khusus';
+       } else if (/^[0-9]+$/.test(token)) {
+         // Konversi angka Arab ke Romawi (1 -> I, 2 -> II, dst.)
+         const arabicToRoman = {
+           '1': 'I',
+           '2': 'II',
+           '3': 'III',
+           '4': 'IV',
+           '5': 'V',
+           '6': 'VI',
+           '7': 'VII',
+           '8': 'VIII',
+           '9': 'IX',
+           '10': 'X'
+         };
+         requestedWave = arabicToRoman[token] || null;
+       } else {
+         // Anggap token sudah dalam bentuk Romawi (I, II, III, ...)
+         requestedWave = token;
+       }
+     }
+   }
+
+  // Gunakan semua chunk untuk trainingId yang sama, supaya semua
+  // gelombang (Khusus s/d IV/V) yang ada di dokumen ikut terbaca,
+  // tidak hanya yang kebetulan muncul di top-k.
+  const trainingIds = new Set(top.map(t => t.trainingId).filter(Boolean));
+  if (trainingIds.size === 0) return null;
+
+  const fullIndex = loadIndex();
+  const relevantChunks = fullIndex
+    .filter(item => trainingIds.has(item.trainingId))
+    .map(item => item.chunk);
+
+  const combinedText = relevantChunks.join('\n');
+  if (!combinedText) return null;
+
+  // Cari pola: Rp<angka> ... Gelombang <nama/romawi/angka> atau Gelombang Khusus
+  const regex = /Rp\.?,?\s*([0-9\.]+)/gi;
+  const results = [];
+
+  let match;
+  while ((match = regex.exec(combinedText)) !== null) {
+    const amountRaw = match[1].trim();
+    const slice = combinedText.slice(match.index, match.index + 140); // cuplikan setelah nominal
+
+    // Cari kata "Gelombang" di dekat nominal
+    const waveMatch = /Gelombang\s*([A-Za-z0-9IVX]+)/i.exec(slice) || /Gelombang\s*(Khusus)/i.exec(slice);
+    if (!waveMatch) continue;
+
+    let wave = waveMatch[1] || '';
+    wave = wave.replace(/[^A-Za-z0-9IVX]/g, '').trim();
+    if (!wave) continue;
+
+    // Normalisasi penulisan
+    if (/khusus/i.test(wave)) wave = 'Khusus';
+
+    const amountFormatted = `Rp${amountRaw}`;
+    results.push({ wave, amount: amountFormatted });
+  }
+
+  if (results.length === 0) return null;
+
+  // Gabungkan per gelombang (hindari duplikat), tapi hanya untuk gelombang
+  // utama (Khusus, I, II, III, IV, dst). Potongan lain yang tidak jelas
+  // gelombangnya (misal catatan umum) tidak ditampilkan sebagai bullet
+  // agar tidak membingungkan user.
+  const byWave = new Map();
+  let hasOtherDiscounts = false;
+
+  const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+
+  for (const item of results) {
+    if (!allowedWaves.includes(item.wave)) {
+      hasOtherDiscounts = true;
+      continue;
+    }
+    if (!byWave.has(item.wave)) {
+      byWave.set(item.wave, item.amount);
+    }
+  }
+
+  // Urutkan gelombang dengan urutan yang wajar
+  const order = allowedWaves;
+  const ordered = [];
+
+  for (const [wave, amount] of byWave.entries()) {
+    const idx = order.indexOf(wave);
+    if (idx === -1) continue;
+    ordered.push({ wave, amount, idx });
+  }
+
+  ordered.sort((a, b) => a.idx - b.idx);
+
+  const lines = [];
+  const targetWave = !wantAll ? requestedWave : null;
+
+  // Pertama coba hanya tampilkan gelombang yang diminta (misalnya "gelombang 1")
+  for (const item of ordered) {
+    if (targetWave && item.wave !== targetWave) continue;
+    const label = item.wave === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${item.wave}`;
+    lines.push(`- ${item.amount} jika mendaftar pada ${label}`);
+  }
+
+  // Jika user minta gelombang tertentu tapi tidak ditemukan di data,
+  // fallback ke semua gelombang supaya tetap ada jawaban yang berguna
+  if (lines.length === 0) {
+    for (const item of ordered) {
+      const label = item.wave === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${item.wave}`;
+      lines.push(`- ${item.amount} jika mendaftar pada ${label}`);
+    }
+  }
+
+  if (lines.length === 0) return null;
+
+  let extraNote = '';
+  if (hasOtherDiscounts) {
+    extraNote = '\n\nSelain potongan di atas, masih ada ketentuan potongan lain (misalnya beasiswa DPP atau program khusus Alumni SMK TI). Kalau mau, saya bisa jelaskan juga potongan tambahan tersebut.';
+  }
+
+  const answer = `Potongan biaya pendaftaran yang tersedia adalah:\n\n${lines.join('\n')}${extraNote}\n\nUntuk informasi lain di luar daftar di atas, silakan konfirmasi ke admin kampus untuk kepastian.`;
+
+  return {
+    answer,
+    source: 'rag-rule'
+  };
+}
+
+// Ekstrak daftar nama gelombang dari contexts yang relevan dengan pertanyaan
+function extractWavesFromContexts(top, question) {
+  // Di sini kita sengaja hanya memakai potongan konteks "top" yang
+  // benar-benar dipakai untuk menjawab pertanyaan, supaya catatan
+  // gelombang lebih kontekstual. Contoh: untuk pertanyaan
+  // pascasarjana yang hanya punya Gelombang I dan II, kita tidak ingin
+  // menampilkan Gelombang III/IV yang mungkin ada di bagian lain
+  // dokumen.
+
+  const qLower = (question || '').toLowerCase();
+
+  let chunks = (top || []).map(t => t.chunk || '');
+
+  // Jika pertanyaan jelas menyebut pascasarjana/magister/S2, batasi
+  // hanya ke chunk yang juga menyebut istilah tersebut agar catatan
+  // gelombang tidak mengambil dari dokumen S1 yang punya lebih banyak gelombang.
+  if (qLower.includes('pascasarjana') || qLower.includes('magister') || qLower.includes('s2')) {
+    const filtered = chunks.filter(c => /pascasarjana|magister|S2/i.test(c));
+    if (filtered.length > 0) {
+      chunks = filtered;
+    }
+  }
+
+  const relevantChunks = chunks;
+  const combinedText = relevantChunks.join('\n');
+  if (!combinedText) return [];
+
+  const regex = /Gelombang\s*([A-Za-z0-9IVX]+)/gi;
+  const found = [];
+  let match;
+
+  while ((match = regex.exec(combinedText)) !== null) {
+    let wave = match[1] || '';
+    wave = wave.replace(/[^A-Za-z0-9IVX]/g, '').trim();
+    if (!wave) continue;
+    if (/khusus/i.test(wave)) wave = 'Khusus';
+    found.push(wave.toUpperCase() === 'KHUSUS' ? 'Khusus' : wave);
+  }
+
+  if (found.length === 0) return [];
+
+  const unique = new Map();
+  for (const w of found) {
+    if (!unique.has(w)) unique.set(w, true);
+  }
+
+  // Hanya tampilkan gelombang utama (Khusus, I, II, III, IV, dst) di catatan
+  const order = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+  const ordered = [];
+
+  for (const w of unique.keys()) {
+    const idx = order.indexOf(w);
+    if (idx === -1) continue; // abaikan label lain seperti "Sisipan" di catatan umum
+    ordered.push({ w, idx });
+  }
+
+  ordered.sort((a, b) => a.idx - b.idx);
+
+  const result = ordered.map(o => o.w);
+  return result;
+}
+
+function questionSpecifiesWave(question) {
+  if (!question) return false;
+  const q = String(question);
+  // Covers: gelombang 1/I/II/III/IV/V..., gelombang khusus, gelombang II B, etc.
+  return /gelombang\s*(khusus|[0-9]+|[ivx]+)(\s*[a-c])?/i.test(q);
+}
+
+function scoreKeywordMatch(chunk, regexes) {
+  const text = String(chunk || '');
+  if (!text) return 0;
+  let score = 0;
+  for (const re of regexes) {
+    const m = text.match(re);
+    if (m) score += Math.min(5, m.length);
+  }
+  // Bonus for table-like schedule chunks
+  if (/\bmasa\s+pendaftaran\b/i.test(text) && /\btesting\b/i.test(text) && /\bpengumuman\b/i.test(text)) score += 5;
+  if (/\|\s*masa\s+pendaftaran\s*\|/i.test(text)) score += 3;
+  return score;
+}
+
+function pickKeywordChunksFromIndex(index, opts) {
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const keywords = Array.isArray(o.keywords) ? o.keywords : [];
+  const limit = Number.isFinite(Number(o.limit)) ? Number(o.limit) : 8;
+  const preferDegree = String(o.preferDegree || '').toLowerCase(); // 'd3'|'s1'|'s2'|''
+
+  if (!index || !Array.isArray(index) || index.length === 0) return [];
+  if (!keywords.length) return [];
+
+  const degreeRegex =
+    preferDegree === 'd3'
+      ? /(\bD3\b|diploma\s*3|diploma\b)/i
+      : preferDegree === 's2'
+        ? /(\bS2\b|pascasarjana|magister)/i
+        : preferDegree === 's1'
+          ? /(\bS1\b|sarjana)/i
+          : null;
+
+  const scored = [];
+  for (const item of index) {
+    const chunk = item && item.chunk ? item.chunk : '';
+    if (!chunk) continue;
+
+    // Hard filter: must match at least one keyword.
+    let matchesAny = false;
+    for (const re of keywords) {
+      if (re.test(chunk)) {
+        matchesAny = true;
+        break;
+      }
+    }
+    if (!matchesAny) continue;
+
+    let score = scoreKeywordMatch(chunk, keywords);
+    if (degreeRegex && degreeRegex.test(chunk)) score += 2;
+    scored.push({ item, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, Math.max(1, limit)).map(s => s.item);
+}
+
+// Bangun konteks yang lebih lengkap untuk pertanyaan tertentu
+// Misalnya untuk "jadwal pendaftaran" kita ingin seluruh tabel jadwal dari
+// dokumen Excel ikut terkirim ke model, bukan hanya 1-2 chunk teratas saja.
+function buildExtendedContextForQuestion(question, top) {
+  const qLower = (question || '').toLowerCase();
+
+  // Jadwal pertanyaan bisa muncul sebagai "jadwal PMB" atau "testing/pengumuman/registrasi ulang".
+  // Jangan trigger bila fokusnya jelas potongan/diskon.
+  const isScheduleQuestion =
+    /(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang)/i.test(qLower) &&
+    !qLower.includes('potongan') &&
+    !qLower.includes('diskon');
+
+  const isRequirementsQuestion = /(syarat|dokumen)/i.test(qLower);
+
+  // PMB overview often asks multiple sections (alur/syarat/jadwal/kontak).
+  const isPmbOverviewQuestion =
+    /(pmb|penerimaan\s+mahasiswa\s+baru)/i.test(qLower) &&
+    /(alur|cara\s+daftar|langkah|prosedur|syarat|dokumen|jadwal|kontak|hotline|email|website|wa\b|whatsapp)/i.test(qLower);
+
+  // Pertanyaan beasiswa/prestasi sering butuh konteks lebih panjang (lampiran/ketentuan)
+  // karena daftar kriteria dan benefit/ketentuan (mis. "bebas DPP") bisa tersebar di chunk berbeda.
+  const isScholarshipQuestion = /(beasiswa|prestasi|juara|rangking|ranking|peringkat)/i.test(qLower);
+
+  if (!isScheduleQuestion && !isScholarshipQuestion && !isRequirementsQuestion && !isPmbOverviewQuestion) {
+    return null;
+  }
+
+  // Untuk beasiswa/prestasi, jangan campur banyak dokumen agar tidak drift ke aturan potongan lain.
+  // Ambil 1 dokumen utama yang paling "scholarship-like" dari top contexts.
+  const scholarshipDocHint = /(peraturan\s+rektor|beasiswa|prestasi|rangking|ranking|juara|lampiran)/i;
+  let primaryScholarshipTrainingId = null;
+  if (isScholarshipQuestion) {
+    const best = (top || []).find(t => scholarshipDocHint.test(String(t.chunk || '')));
+    primaryScholarshipTrainingId = best && best.trainingId ? best.trainingId : null;
+  }
+
+  const trainingIds = new Set(
+    isScholarshipQuestion && primaryScholarshipTrainingId
+      ? [primaryScholarshipTrainingId]
+      : (top || []).map(t => t.trainingId).filter(Boolean)
+  );
+
+  // Ambil semua chunk di index utk trainingId yang sama, supaya seluruh tabel
+  // (Gelombang Khusus s/d Sisipan) ikut terlihat.
+  let fullIndex;
+  try {
+    fullIndex = loadIndex();
+  } catch (e) {
+    console.warn('[RAG] Failed to load full index for extended context:', e.message);
+    return null;
+  }
+
+  const preferDegree = /\bd3\b|diploma\s*3/i.test(question || '') ? 'd3' : (/\bs2\b|pascasarjana|magister/i.test(question || '') ? 's2' : (/\bs1\b|sarjana/i.test(question || '') ? 's1' : ''));
+
+  // For PMB overview / requirements / schedule, do not restrict to top trainingIds only.
+  // Top-K retrieval can miss the "syarat" or "jadwal" chunk even if it's in training.
+  const relevantItems =
+    (isPmbOverviewQuestion || isRequirementsQuestion || isScheduleQuestion)
+      ? fullIndex
+      : (trainingIds.size > 0 ? fullIndex.filter(item => trainingIds.has(item.trainingId)) : fullIndex);
+  if (!relevantItems || relevantItems.length === 0) return null;
+
+  // Susun ulang menjadi satu konteks panjang. Batasi panjang agar tetap aman.
+  const maxChars = isPmbOverviewQuestion
+    ? parseInt(process.env.RAG_PMB_MAX_CHARS || '14000', 10)
+    : isScheduleQuestion
+      ? parseInt(process.env.RAG_SCHEDULE_MAX_CHARS || '12000', 10)
+      : parseInt(process.env.RAG_SCHOLARSHIP_MAX_CHARS || '14000', 10);
+  let combined = '';
+
+  // Untuk beasiswa/prestasi, prioritaskan chunk yang mengandung kata kunci terkait
+  // agar lebih padat dan relevan.
+  const scholarshipKeywordRegex = /(beasiswa|prestasi|juara|dpp|potongan|bebas|lampiran|hak-hak|ketentuan|syarat)/i;
+
+  // For PMB overview, explicitly prioritize chunks that contain the sections user expects.
+  const scheduleRegexes = [
+    /(masa\s+pendaftaran|testing|pengumuman|registrasi\s+ulang|daftar\s+ulang)/gi,
+    /(jadwal\s+(pmb|pendaftaran))/gi,
+    /\|\s*masa\s+pendaftaran\s*\|/gi
+  ];
+  const requirementsRegexes = [/(syarat|dokumen)/gi, /(ktp|kk|ijazah|rapor|pas\s*f?oto|foto)/gi];
+  const flowRegexes = [/(alur|cara\s+daftar|langkah|prosedur|registrasi)/gi];
+  const contactRegexes = [/(kontak|hotline|email|website|wa\b|whatsapp|telepon|telp)/gi];
+
+  let itemsToUse = relevantItems;
+  if (isScholarshipQuestion) {
+    itemsToUse = [...relevantItems.filter(i => scholarshipKeywordRegex.test(i.chunk || '')), ...relevantItems];
+  } else if (isPmbOverviewQuestion || isRequirementsQuestion || isScheduleQuestion) {
+    const prioritized = [];
+
+    if (isScheduleQuestion || isPmbOverviewQuestion) {
+      prioritized.push(...pickKeywordChunksFromIndex(relevantItems, { keywords: scheduleRegexes, limit: 10, preferDegree }));
+    }
+    if (isRequirementsQuestion || isPmbOverviewQuestion) {
+      prioritized.push(...pickKeywordChunksFromIndex(relevantItems, { keywords: requirementsRegexes, limit: 10, preferDegree }));
+    }
+    if (isPmbOverviewQuestion) {
+      prioritized.push(...pickKeywordChunksFromIndex(relevantItems, { keywords: flowRegexes, limit: 6, preferDegree }));
+      prioritized.push(...pickKeywordChunksFromIndex(relevantItems, { keywords: contactRegexes, limit: 6, preferDegree }));
+    }
+
+    // Then include the original relevantItems to preserve continuity.
+    itemsToUse = [...prioritized, ...relevantItems];
+  }
+
+  const seenChunk = new Set();
+  for (const item of itemsToUse) {
+    const chunk = item.chunk || '';
+    if (!chunk) continue;
+    // De-dupe identical chunk text when we concatenate prioritized + full list.
+    if (seenChunk.has(chunk)) continue;
+    seenChunk.add(chunk);
+
+    const block = `Source (${item.trainingId}):\n${chunk}`;
+    if (combined.length + block.length + 8 > maxChars) {
+      break;
+    }
+    if (combined) combined += '\n\n---\n\n';
+    combined += block;
+  }
+
+  try {
+    const debug = String(process.env.RAG_DEBUG_CONTEXT || 'false').toLowerCase() === 'true';
+    if (debug && (isPmbOverviewQuestion || isRequirementsQuestion || isScheduleQuestion)) {
+      logger.info({ chars: combined.length, isPmbOverviewQuestion, isRequirementsQuestion, isScheduleQuestion }, '[RAG] Using extended context');
+    }
+  } catch (e) {
+    // ignore debug logging failures
+  }
+
+  return combined || null;
+}
+
+function tryStructuredScholarshipAnswer(question, contextText) {
+  if (!question || !contextText) return null;
+  const q = String(question).toLowerCase();
+  const asksSchoolCertainMeaning = /(sekolah\s+tertentu|sesuai\s+daftar\s+sekolah|masuk\s+daftar\s+sekolah)/i.test(q);
+  const asksSchoolList = /(daftar\s+sekolah|lampiran\s+sekolah|sekolah\s+apa\s+aja|sekolah\s+apa\s+saja|sekolah[\s\S]{0,40}\bdaftar\b|sekolah[\s\S]{0,40}\blampiran\b)/i.test(q);
+  if (!/(beasiswa|prestasi|juara|rangking|ranking|peringkat|potongan)/i.test(q) && !asksSchoolCertainMeaning && !asksSchoolList) return null;
+
+  const text = String(contextText);
+
+  // If user asks "sekolah apa saja yang ada di daftar/lampiran", don't return a short partial list
+  // that looks like the full list. The lampiran list is typically long.
+  if (asksSchoolList) {
+    const normalized = text.replace(/\s+/g, ' ');
+    const lower = normalized.toLowerCase();
+    const looksLikeSchoolListContext = /(sman\s*\d|smkn\s*\d|smk\s*ti\s*bali\s*global|smk\s*pandawa\s*bali\s*global)/i.test(lower);
+
+    const examples = [];
+    const addUnique = (name) => {
+      const n = String(name || '').replace(/\s+/g, ' ').trim();
+      if (!n) return;
+      if (examples.includes(n)) return;
+      examples.push(n);
+    };
+
+    if (looksLikeSchoolListContext) {
+      const rx = /\b(SMAN|SMKN)\s*\d+\s*[A-Za-z]+(?:\s+[A-Za-z]+){0,2}\b/g;
+      const matches = normalized.match(rx) || [];
+      for (const m of matches.slice(0, 10)) addUnique(m);
+
+      if (/smk\s*ti\s*bali\s*global\s*sebali/i.test(lower)) addUnique('SMK TI Bali Global Sebali');
+      if (/smk\s*pandawa\s*bali\s*global\s*abiansemal/i.test(lower)) addUnique('SMK Pandawa Bali Global Abiansemal');
+    }
+
+    const lines = [];
+    lines.push('Daftar sekolah untuk kategori "sekolah tertentu" itu cukup panjang (lebih dari beberapa sekolah).');
+    lines.push('Kalau yang terkirim hanya beberapa nama, itu biasanya potongan dari lampiran (bukan berarti cuma itu saja).');
+
+    if (examples.length) {
+      lines.push('');
+      lines.push('Contoh beberapa sekolah yang tercantum di lampiran:');
+      for (const s of examples.slice(0, 10)) lines.push(`- ${s}`);
+      lines.push('- ...dan lainnya');
+    }
+
+    lines.push('');
+    lines.push('Kalau kakak sebutkan nama sekolahnya, saya bantu cek apakah termasuk daftar "sekolah tertentu" atau masuk kategori SMA/K/MA lainnya.');
+
+    return {
+      answer: lines.join('\n'),
+      source: 'rag-scholarship-ranking-rule'
+    };
+  }
+
+  // Ranking kelas (beasiswa rangking) — should be answerable without OpenAI.
+  // Also handle follow-up like "apa maksud sekolah tertentu?" as long as context indicates ranking scholarship.
+  const asksRanking = /(rangking|ranking|peringkat)/i.test(q) && /(kelas|semester|rapor|raport|kelas\s*xii|xii)/i.test(q);
+  if (asksRanking || asksSchoolCertainMeaning) {
+    let normalized = text.replace(/\s+/g, ' ');
+    let lower = normalized.toLowerCase();
+
+    const pickPercent = (haystack, re) => {
+      const m = re.exec(haystack);
+      if (!m) return null;
+      const p = parseInt(String(m[1] || '').trim(), 10);
+      return Number.isFinite(p) ? p : null;
+    };
+
+    // Default section (often lists "Calon mahasiswa dari" + schools)
+    let pRank13Primary = pickPercent(normalized, /ran(?:g)?king\s*1\s*,?\s*2\s*(?:,?\s*dan\s*)?3[^%]{0,120}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+    let pRank4to10Primary = pickPercent(normalized, /ran(?:g)?king\s*4\s*(?:s\/?d|sd|s\.d\.)\s*10[^%]{0,120}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+
+    // "SMA/K/MA lainnya" section
+    let pRank13Other = null;
+    let pRank4to10Other = null;
+    const otherIdx = lower.indexOf('sma/k/ma lainnya');
+    if (otherIdx !== -1) {
+      const otherPart = normalized.slice(otherIdx);
+      pRank13Other = pickPercent(otherPart, /ran(?:g)?king\s*1\s*,?\s*2\s*(?:,?\s*dan\s*)?3[^%]{0,120}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+      pRank4to10Other = pickPercent(otherPart, /ran(?:g)?king\s*4\s*(?:s\/?d|sd|s\.d\.)\s*10[^%]{0,120}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+    }
+
+    // Fallback: if context is missing the ranking % table (common when top-k picked another doc),
+    // scan the full index for ranking+potongan DPP chunks.
+    if (
+      typeof pRank13Primary !== 'number' &&
+      typeof pRank4to10Primary !== 'number' &&
+      typeof pRank13Other !== 'number' &&
+      typeof pRank4to10Other !== 'number'
+    ) {
+      try {
+        const fullIndex = loadIndex();
+        const candidates = (fullIndex || [])
+          .filter(i => i && typeof i.chunk === 'string')
+          .filter(i => /ran(?:g)?king/i.test(i.chunk) && /potongan\s*DPP/i.test(i.chunk));
+
+        const extra = candidates.slice(0, 10).map(i => i.chunk).join(' ');
+        if (extra) {
+          normalized = `${normalized} ${String(extra).replace(/\s+/g, ' ')}`;
+          lower = normalized.toLowerCase();
+
+          pRank13Primary = pickPercent(normalized, /ran(?:g)?king\s*1\s*,?\s*2\s*(?:,?\s*dan\s*)?3[^%]{0,160}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+          pRank4to10Primary = pickPercent(normalized, /ran(?:g)?king\s*4\s*(?:s\/?d|sd|s\.d\.)\s*10[^%]{0,160}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+
+          const otherIdx2 = lower.indexOf('sma/k/ma lainnya');
+          if (otherIdx2 !== -1) {
+            const otherPart2 = normalized.slice(otherIdx2);
+            pRank13Other = pickPercent(otherPart2, /ran(?:g)?king\s*1\s*,?\s*2\s*(?:,?\s*dan\s*)?3[^%]{0,160}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+            pRank4to10Other = pickPercent(otherPart2, /ran(?:g)?king\s*4\s*(?:s\/?d|sd|s\.d\.)\s*10[^%]{0,160}potongan\s*DPP\s*(\d{1,3})\s*%/i);
+          }
+        }
+      } catch (e) {
+        // ignore fallback failures
+      }
+    }
+
+    // Selection notes (often: ranking 1 s/d 15 => no written test, interview only)
+    const noWrittenTest = /rangking\s*1\s*(?:s\/?d|sd|s\.d\.)\s*15[^.\n]{0,220}tidak\s+mengikuti\s+tes\s+tulis[^.\n]{0,220}wawancara/i.test(lower);
+    const needsProof = /(bukti\s*rapor|bukti\s*raport|rapor)[^\n]{0,160}legalisir/i.test(lower) || /surat\s*keterangan[^\n]{0,160}sekolah/i.test(lower);
+
+    const lines = [];
+    if (asksSchoolCertainMeaning && !asksRanking) {
+      lines.push('Maksud "sekolah tertentu" adalah sekolah yang termasuk dalam daftar/lampiran sekolah (sesuai ketentuan kampus).');
+      lines.push('Kalau kakak sebutkan nama sekolahnya, saya bisa bantu cek apakah termasuk daftar itu atau kategori SMA/K/MA lainnya.');
+    } else {
+      lines.push('Ada program beasiswa untuk calon mahasiswa baru yang memiliki ranking di kelas (kelas XII semester 1 atau 2).');
+    }
+
+    const hasAnyPct = [pRank13Primary, pRank4to10Primary, pRank13Other, pRank4to10Other].some(v => typeof v === 'number');
+    if (hasAnyPct) {
+      lines.push('');
+      lines.push('Potongan DPP (Dana Pendidikan Pokok):');
+
+      const primaryPair = {
+        r13: typeof pRank13Primary === 'number' ? pRank13Primary : null,
+        r410: typeof pRank4to10Primary === 'number' ? pRank4to10Primary : null
+      };
+      const otherPair = {
+        r13: typeof pRank13Other === 'number' ? pRank13Other : null,
+        r410: typeof pRank4to10Other === 'number' ? pRank4to10Other : null
+      };
+
+      const hasPrimary = primaryPair.r13 !== null || primaryPair.r410 !== null;
+      const hasOther = otherPair.r13 !== null || otherPair.r410 !== null;
+      const samePct = hasPrimary && hasOther && primaryPair.r13 === otherPair.r13 && primaryPair.r410 === otherPair.r410;
+
+      const formatParts = (pair) => {
+        const parts = [];
+        if (typeof pair.r13 === 'number') parts.push(`Ranking 1–3: potongan DPP ${pair.r13}%`);
+        if (typeof pair.r410 === 'number') parts.push(`Ranking 4–10: potongan DPP ${pair.r410}%`);
+        return parts;
+      };
+
+      if (samePct) {
+        const parts = formatParts(primaryPair);
+        if (parts.length) lines.push(`- ${parts.join('; ')}`);
+        lines.push('');
+        lines.push('Keterangan: "sekolah tertentu" = sekolah yang ada di daftar/lampiran. Untuk besaran potongan DPP, angkanya sama dengan kategori SMA/K/MA lainnya.');
+      } else {
+        if (hasPrimary) {
+          const parts = formatParts(primaryPair);
+          if (parts.length) lines.push(`- Sekolah tertentu (sesuai daftar sekolah): ${parts.join('; ')}`);
+        }
+
+        if (hasOther) {
+          const parts = formatParts(otherPair);
+          if (parts.length) lines.push(`- SMA/K/MA lainnya: ${parts.join('; ')}`);
+        }
+
+        lines.push('');
+        lines.push('Keterangan: "sekolah tertentu" = sekolah yang ada di daftar/lampiran (sesuai ketentuan kampus).');
+      }
+    }
+
+    if (noWrittenTest || needsProof) {
+      lines.push('');
+      lines.push('Catatan seleksi:');
+      if (noWrittenTest) {
+        lines.push('- Untuk ranking 1–15 besar kelas XII semester 1/2: tidak mengikuti tes tulis, hanya tes wawancara.');
+      }
+      if (needsProof) {
+        lines.push('- Biasanya perlu bukti rapor yang dilegalisir atau surat keterangan dari sekolah.');
+      }
+    }
+
+    lines.push('');
+    lines.push('Boleh info asal sekolah dan ranking berapa di kelas, kak? Nanti saya bantu cek masuk kategori yang mana.');
+
+    return {
+      answer: lines.join('\n'),
+      source: 'rag-scholarship-ranking-rule'
+    };
+  }
+
+  // Focus: user asked about national achievement discount
+  const asksNationalAchievement = q.includes('nasional') && (q.includes('prestasi') || q.includes('juara'));
+  if (!asksNationalAchievement) return null;
+
+  // Extract the most relevant lines if present
+  const lines = text
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+
+  const picked = [];
+  const pushIf = (re) => {
+    for (const line of lines) {
+      if (re.test(line) && !picked.includes(line)) {
+        picked.push(line);
+      }
+      if (picked.length >= 4) break;
+    }
+  };
+
+  pushIf(/Juara\s*1\s*,?\s*2\s*(,?\s*dan\s*)?3[^\n]*Nasional[^\n]*(bebas\s*DPP|potongan\s*DPP)/i);
+  pushIf(/Juara\s*lainnya[^\n]*Nasional[^\n]*potongan\s*DPP/i);
+  pushIf(/Prestasi[^\n]*Nasional[^\n]*(bebas\s*DPP|potongan\s*DPP)/i);
+
+  if (picked.length === 0) return null;
+
+  const formatted = picked.map(l => `- ${l}`);
+  return {
+    answer:
+      `Ada potongan/beasiswa untuk prestasi nasional:\n\n${formatted.join('\n')}\n\nBoleh info Anda kategori yang mana (Juara 1–3 atau Harapan/Favorit) dan bidangnya (akademik/non-akademik)?`,
+    source: 'rag-scholarship-rule'
+  };
+}
+
+async function query(question, topK = 3, options = null) {
+  try {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const index = loadIndex();
+
+    // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
+    if (!index || index.length === 0) {
+      return { success: true, answer: null, source: 'rag', contexts: [] };
+    }
+
+    const qEmb = await computeEmbedding(question);
+    const scored = index.map(item => ({ item, score: cosineSimilarity(qEmb, item.embedding) }));
+    scored.sort((a, b) => b.score - a.score);
+
+    const minScoreOverride = (typeof opts.minScore === 'number' && Number.isFinite(opts.minScore)) ? opts.minScore : null;
+    let minScore = minScoreOverride !== null ? minScoreOverride : parseFloat(process.env.RAG_MIN_SCORE || '0.3');
+
+    // Optional strict mode to reduce off-topic answers.
+    // - For short/ambiguous questions, require higher similarity.
+    // - After retrieval, require a minimal keyword coverage in the top contexts.
+    const strictRaw = (opts.strict ?? process.env.RAG_STRICT_MODE ?? 'false');
+    const strict = String(strictRaw).toLowerCase() === 'true';
+    if (strict) {
+      const tokens = tokenizeForRelevanceGuard(question);
+      const shortTokenCount = tokens.length <= 2;
+      const shortLen = String(question || '').trim().length <= 18;
+      if (shortTokenCount || shortLen) {
+        const minShort = parseFloat(process.env.RAG_MIN_SCORE_SHORT || '0.45');
+        if (Number.isFinite(minShort)) minScore = Math.max(minScore, minShort);
+      }
+    }
+
+    const filtered = scored.filter(s => s.score >= minScore);
+
+    // Jika tidak ada chunk yang melewati ambang skor kemiripan,
+    // anggap pertanyaannya di luar jangkauan data training.
+    // Dalam kasus ini, jangan paksa AI menjawab supaya di kanal WhatsApp
+    // bisa langsung jatuh ke fallback/human.
+    if (!filtered || filtered.length === 0) {
+      return { success: true, answer: null, source: 'rag-no-match', contexts: [] };
+    }
+
+    const topScored = filtered.slice(0, topK);
+    const top = topScored.map(s => ({ id: s.item.id, score: s.score, chunk: s.item.chunk, trainingId: s.item.trainingId }));
+
+    if (strict) {
+      const tokens = tokenizeForRelevanceGuard(question);
+      const joined = top.map(t => t.chunk || '').join('\n');
+      const coverage = keywordCoverage(tokens, joined);
+      const minCoverage = parseFloat(process.env.RAG_MIN_KEYWORD_COVERAGE || '0.34');
+
+      // Only apply coverage guard if we have enough meaningful tokens.
+      if (tokens.length >= 3 && Number.isFinite(minCoverage) && coverage < minCoverage) {
+        return { success: true, answer: null, source: 'rag-low-coverage', contexts: top };
+      }
+    }
+
+    // If user asks which waves exist, list the available waves (do not guess a wave).
+    // Otherwise, if user mentions a wave but doesn't specify the info intent, ask a clarification.
+    try {
+      const currentQ = extractCurrentUserQuestionText(question);
+      const qLower = String(currentQ || '').toLowerCase();
+
+      const asksWaveList =
+        /(\bada\s+)?\bgelombang\b\s*(berapa|apa)\b/i.test(qLower) ||
+        /\bgelombang\b\s+apa\s+aja\b/i.test(qLower) ||
+        /\bgelombang\b\s+berapa\s+aja\b/i.test(qLower) ||
+        /\bberapa\s+gelombang\b/i.test(qLower);
+
+      if (asksWaveList) {
+        const waves = extractAvailableScheduleWaveKeysFromIndex();
+        if (waves && waves.length > 0) {
+          const listed = waves.map(formatWaveKeyForDisplay).filter(Boolean).join(', ');
+          return {
+            success: true,
+            answer: `Gelombang PMB yang tersedia: ${listed}.\n\nKakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")`,
+            source: 'rag-wave-list',
+            contexts: top
+          };
+        }
+
+        return {
+          success: true,
+          answer: 'Gelombang PMB dibagi per gelombang. Kakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")',
+          source: 'rag-wave-list',
+          contexts: top
+        };
+      }
+
+      const mentionsWave = qLower.includes('gelombang');
+      const mentionsIntent =
+        /(jadwal|testing|test\b|pengumuman|registrasi|daftar\s+ulang|registrasi\s+ulang|pendaftaran|tanggal\s+pendaftaran|sampai\s+kapan|deadline|penutupan|batas\s+waktu|potongan|diskon|biaya|dpp)/i.test(qLower);
+
+      if (mentionsWave && !mentionsIntent) {
+        const waveMatch = /gelombang\s*(khusus|[0-9]+|[ivx]+)(\s*[a-c])?/i.exec(currentQ);
+        const waveLabel = waveMatch ? waveMatch[0].trim() : 'gelombang tersebut';
+        return {
+          success: true,
+          answer:
+            `Anda ingin informasi apa untuk ${waveLabel}?
+\n- Jadwal (pendaftaran/testing/pengumuman/registrasi ulang)
+\n- Potongan biaya pendaftaran
+\n- Biaya pendaftaran (tanpa potongan)`,
+          source: 'rag-clarify-wave',
+          contexts: top
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Clarify-wave rule failed');
+    }
+
+    // Coba rule khusus jadwal per gelombang (jadwal pendaftaran/testing/pengumuman/registrasi)
+    try {
+      const scheduleOverview = tryStructuredScheduleOverviewAnswer(question);
+      if (scheduleOverview) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(scheduleOverview.answer),
+          source: scheduleOverview.source,
+          contexts: top
+        };
+      }
+
+      const schedule = tryStructuredScheduleAnswer(question, top);
+      if (schedule) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(schedule.answer),
+          source: schedule.source,
+          contexts: top
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Schedule rule failed, fallback to normal RAG');
+    }
+
+    // Coba dulu rule-based extraction khusus potongan biaya pendaftaran
+    const structured = tryStructuredEnrollmentDiscountAnswer(question, top);
+    if (structured) {
+      return {
+        success: true,
+        answer: structured.answer,
+        source: structured.source,
+        contexts: top
+      };
+    }
+
+    // Build context dari chunk teratas untuk generative RAG.
+    // Untuk beberapa jenis pertanyaan (misalnya jadwal pendaftaran), kita
+    // perlu mengirim konteks yang lebih lengkap dari seluruh dokumen training.
+    let context = buildExtendedContextForQuestion(question, top);
+    if (!context) {
+      context = top.map(t => `Source (${t.trainingId}):\n${t.chunk}`).join('\n\n---\n\n');
+    }
+
+    // Rule-based extraction untuk beasiswa/prestasi tertentu agar jawaban tidak drift.
+    const scholarship = tryStructuredScholarshipAnswer(question, context);
+    if (scholarship) {
+      return {
+        success: true,
+        answer: cleanAnswerLanguage(scholarship.answer),
+        source: scholarship.source,
+        contexts: top
+      };
+    }
+
+    // If provided, include recent conversation context for better follow-up answers.
+    // Keep retrieval embedding based on `question` (first arg) to avoid diluting similarity.
+    const conversationContext = typeof opts.conversationContext === 'string' ? opts.conversationContext.trim() : '';
+    const answerQuestionRaw = typeof opts.answerQuestion === 'string' ? opts.answerQuestion : null;
+    const answerQuestion = (answerQuestionRaw && answerQuestionRaw.trim()) ? answerQuestionRaw.trim() : String(question || '').trim();
+
+    const questionForAnswer = conversationContext
+      ? `Konteks percakapan terbaru:\n${conversationContext}\n\nPertanyaan user saat ini:\n${answerQuestion}`
+      : answerQuestion;
+
+    // Gunakan AI engine (OpenAI) untuk menjawab berdasarkan konteks yang sudah ditemukan
+    if (!process.env.OPENAI_API_KEY) {
+      logger.error('[RAG] OPENAI_API_KEY tidak dikonfigurasi, tidak bisa memanggil OpenAI');
+      return {
+        success: true,
+        answer: 'Maaf, engine AI belum dikonfigurasi (OPENAI_API_KEY kosong), jadi saya belum bisa menjawab saat ini.',
+        source: 'rag-no-ai',
+        contexts: top
+      };
+    }
+
+    const aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, process.env.OPENAI_MODEL || 'gpt-5.2');
+    const aiResult = await aiEngine.getRagAnswer(questionForAnswer, context);
+
+    // Tambahkan catatan gelombang jika relevan agar user tahu ada gelombang apa saja
+    let finalAnswer = aiResult.reply || '';
+
+    // Bersihkan frasa "sesuai dokumen" agar jawaban terdengar lebih natural
+    finalAnswer = finalAnswer.replace(/\s*sesuai dokumen\.?/gi, '');
+    try {
+      const qLower = (question || '').toLowerCase();
+      // Only add wave summary when user explicitly brings up "gelombang".
+      // This keeps answers tightly aligned with the question.
+      if (qLower.includes('gelombang')) {
+        if (!questionSpecifiesWave(question)) {
+          const waves = extractWavesFromContexts(top, question);
+          if (waves.length > 0) {
+            const label = waves
+              .map(w => (w === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${w}`))
+              .join(', ');
+            // Catatan dibuat lebih netral agar tidak selalu bicara potongan.
+            // Tujuannya hanya memberi tahu bahwa pendaftaran dibagi per gelombang
+            // dan user bisa menyebutkan gelombangnya supaya informasi lebih tepat.
+            finalAnswer += `\n\nCatatan: Saat ini ada beberapa gelombang pendaftaran, yaitu ${label}. Jika Anda sudah tahu mendaftar di gelombang apa, sebutkan, nanti saya bantu sesuaikan informasinya untuk gelombang tersebut.`;
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Failed to append wave summary');
+    }
+
+    // Final cleanup bahasa agar jawaban lebih natural untuk user
+    finalAnswer = cleanAnswerLanguage(finalAnswer);
+
+    return {
+      success: true,
+      answer: finalAnswer,
+      source: aiResult.model || 'ai',
+      contexts: top
+    };
+  } catch (err) {
+    logger.error({ err: err.message }, '[RAG] Query error');
+    return { success: false, error: err.message };
+  }
+}
+
+module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage };
