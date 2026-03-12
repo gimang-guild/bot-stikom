@@ -60,6 +60,21 @@ module.exports = function (provider) {
       .join(' ');
   }
 
+  function cleanProgramName(rawName) {
+    let s = String(rawName || '').replace(/\s{2,}/g, ' ').trim();
+    if (!s) return '';
+
+    // Remove noisy/uncertain notes that should not be shown to users.
+    // Example: "(prodi spesifik tidak terlihat jelas)"
+    s = s.replace(/\(\s*prodi\s+spesifik\s+tidak\s+terlihat\s+j?elas\s*\)/gi, '');
+    s = s.replace(/\bprodi\s+spesifik\s+tidak\s+terlihat\s+j?elas\b/gi, '');
+    s = s.replace(/\s{2,}/g, ' ').trim();
+
+    // If a name still contains uncertainty phrases, drop it.
+    if (/tidak\s+terlihat|tidak\s+j?elas/i.test(s)) return '';
+    return s;
+  }
+
   function extractProgramListFromBundledIndex() {
     try {
       const p = path.join(__dirname, '..', 'data', 'rag_index.json');
@@ -84,7 +99,9 @@ module.exports = function (provider) {
           .replace(/\s{2,}/g, ' ')
           .trim();
         if (!cleaned) continue;
-        found.add(titleCaseWords(cleaned));
+        const safe = cleanProgramName(titleCaseWords(cleaned));
+        if (!safe) continue;
+        found.add(safe);
         if (found.size >= 20) break;
       }
 
@@ -112,6 +129,7 @@ module.exports = function (provider) {
 
       const all = Array.from(found)
         .map(x => String(x || '').trim())
+        .map(x => cleanProgramName(x))
         .filter(Boolean)
         .filter(x => x.length <= 80);
 
@@ -127,6 +145,7 @@ module.exports = function (provider) {
       for (const a of all) {
         if (final.some(f => f.toLowerCase() === a.toLowerCase())) continue;
         if (/^Rincian\b/i.test(a) || /^Biaya\b/i.test(a)) continue;
+        if (/tidak\s+terlihat|tidak\s+j?elas/i.test(a)) continue;
         final.push(a);
         if (final.length >= 12) break;
       }

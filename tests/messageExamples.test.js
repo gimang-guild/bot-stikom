@@ -196,6 +196,7 @@ describe('Message examples (real WA phrasing)', () => {
     // Ensure bundled index-derived programs appear (avoid omitting MI and Pascasarjana).
     expect(joined).toMatch(/Manajemen\s+Informatika/i);
     expect(joined).toMatch(/Pascasarjana/i);
+    expect(joined).not.toMatch(/tidak\s+terlihat|tidak\s+j?elas/i);
   });
 
   test('specific wave without intent triggers clarify-wave prompt', async () => {
