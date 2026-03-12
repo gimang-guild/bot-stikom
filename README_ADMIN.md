@@ -8,6 +8,17 @@ Panduan singkat untuk admin agar dapat menggunakan fitur-fitur sistem.
 - Response: `{ ok: true, token, refreshToken, expiresIn }`
 - Gunakan header `Authorization: Bearer <token>` untuk semua endpoint `/admin/*`.
 
+Catatan password admin (production):
+- Username diambil dari `ADMIN_USERNAME`.
+- Password diambil dari `ADMIN_PASSWORD`.
+- Untuk production, direkomendasikan menggunakan bcrypt hash (diawali `$2...`).
+
+Reset/set password admin (di VPS):
+1. `cd ~/bot-stikom`
+2. `ADMIN_PASSWORD_PLAIN="PasswordBaruKamu" node src/scripts/generateSecrets.js`
+3. Copy output baris `ADMIN_PASSWORD="$2..."` lalu paste ke `.env` (ganti nilai `ADMIN_PASSWORD`).
+4. Restart proses: `pm2 restart bot-stikom --update-env`
+
 2) Konfigurasi WhatsApp Business
 - File environment: atur variabel di file `.env`:
   - `WHATSAPP_PROVIDER=business`

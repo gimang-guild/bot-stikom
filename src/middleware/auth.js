@@ -8,6 +8,8 @@ const defaultUsername = 'admin';
 const defaultPassword = 'admin123';
 const defaultJwtSecret = 'your-secret-key-change-in-production';
 
+let warnedPlaintextAdminPasswordInProd = false;
+
 if (process.env.NODE_ENV === 'production') {
   if (process.env.ADMIN_USERNAME === defaultUsername || 
       process.env.ADMIN_PASSWORD === defaultPassword ||
@@ -124,6 +126,11 @@ function createAuthRoute() {
       const adminUsername = process.env.ADMIN_USERNAME;
       const adminPassword = process.env.ADMIN_PASSWORD;
 
+      if (!adminUsername || !adminPassword) {
+        logger.error('[Auth] ADMIN_USERNAME/ADMIN_PASSWORD not configured');
+        return res.status(500).send({ error: 'Server configuration error' });
+      }
+
       // Validasi username
       if (username !== adminUsername) {
         // Intentional: jangan beri tahu apakah username benar atau tidak (timing attack prevention)
@@ -133,23 +140,20 @@ function createAuthRoute() {
 
       // Validasi password - di dev/test gunakan plain text, di production harus di-hash
       let passwordValid = false;
-      
-      if (process.env.NODE_ENV === 'production' && !adminPassword.startsWith('$2')) {
-        // Production harus hash password
-        logger.error('[Auth] CRITICAL: Password harus di-hash di production');
-        return res.status(500).send({ error: 'Server configuration error' });
-      }
-      
-      if (adminPassword.startsWith('$2')) {
+
+      const adminPasswordIsBcryptHash = typeof adminPassword === 'string' && adminPassword.startsWith('$2');
+
+      if (adminPasswordIsBcryptHash) {
         // Ini adalah hash bcrypt
         passwordValid = await verifyPassword(password, adminPassword);
       } else {
-        // Development: plain text comparison (untuk kemudahan testing)
-        if (process.env.NODE_ENV !== 'production') {
-          passwordValid = password === adminPassword;
-        } else {
-          return res.status(500).send({ error: 'Server configuration error' });
+        // Plain text comparison
+        // NOTE: In production, bcrypt hash is strongly recommended.
+        if (process.env.NODE_ENV === 'production' && !warnedPlaintextAdminPasswordInProd) {
+          warnedPlaintextAdminPasswordInProd = true;
+          logger.warn('[Auth] ADMIN_PASSWORD is not bcrypt-hashed in production. Strongly recommended to use a bcrypt hash.');
         }
+        passwordValid = password === adminPassword;
       }
 
       if (!passwordValid) {
