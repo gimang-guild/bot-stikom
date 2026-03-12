@@ -3,10 +3,12 @@ const { sanitizeWhatsappText } = require('../src/utils/textSanitizer');
 describe('sanitizeWhatsappText - meta source guardrail', () => {
   const prevStrip = process.env.WHATSAPP_STRIP_META_SOURCES;
   const prevMarkdown = process.env.WHATSAPP_STRIP_MARKDOWN;
+  const prevMaxBold = process.env.WHATSAPP_MAX_BOLD_PAIRS;
 
   beforeAll(() => {
     process.env.WHATSAPP_STRIP_MARKDOWN = 'true';
     process.env.WHATSAPP_STRIP_META_SOURCES = 'true';
+    process.env.WHATSAPP_MAX_BOLD_PAIRS = '2';
   });
 
   afterAll(() => {
@@ -15,6 +17,9 @@ describe('sanitizeWhatsappText - meta source guardrail', () => {
 
     if (typeof prevMarkdown === 'undefined') delete process.env.WHATSAPP_STRIP_MARKDOWN;
     else process.env.WHATSAPP_STRIP_MARKDOWN = prevMarkdown;
+
+    if (typeof prevMaxBold === 'undefined') delete process.env.WHATSAPP_MAX_BOLD_PAIRS;
+    else process.env.WHATSAPP_MAX_BOLD_PAIRS = prevMaxBold;
   });
 
   test('strips "berdasarkan dokumen/training data" wording', () => {
@@ -69,5 +74,19 @@ describe('sanitizeWhatsappText - meta source guardrail', () => {
 
     expect(out).toMatch(/Dokumen/i);
     expect(out).not.toMatch(/training\s*data/i);
+  });
+
+  test('minimizes inline asterisks: strips email emphasis and collapses **bold** to WhatsApp *bold* (limited)', () => {
+    process.env.WHATSAPP_MAX_BOLD_PAIRS = '1';
+
+    const input = 'Kontak ITB STIKOM Bali: email *Info@stikom-bali.ac.id* dan opsi **Denpasar/Jimbaran/Abiansemal**.';
+    const out = sanitizeWhatsappText(input);
+
+    expect(out).toContain('Info@stikom-bali.ac.id');
+    expect(out).not.toMatch(/\*Info@stikom-bali\.ac\.id\*/);
+    expect(out).not.toMatch(/\*\*/);
+    // At most one bold segment should remain
+    const starCount = (out.match(/\*/g) || []).length;
+    expect(starCount).toBeLessThanOrEqual(2);
   });
 });

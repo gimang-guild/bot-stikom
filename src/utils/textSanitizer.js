@@ -106,6 +106,68 @@ function sanitizeWhatsappText(input) {
     }
   }
 
+  // Inline emphasis cleanup (WhatsApp-friendly, minimal):
+  // - Strip emphasis around emails/URLs (looks noisy and breaks readability)
+  // - Collapse **bold** or ***bold*** into *bold* (WhatsApp uses single asterisks)
+  // - Limit the number of remaining *bold* segments in a message
+  const maxBoldPairs = parseInt(process.env.WHATSAPP_MAX_BOLD_PAIRS || '2', 10);
+  let keptBoldPairs = 0;
+
+  const looksLikeEmailOrUrl = (s) => {
+    const v = String(s || '').trim();
+    if (!v) return false;
+    if (/https?:\/\//i.test(v)) return true;
+    if (/\bwww\./i.test(v)) return true;
+    // Basic email-ish detection
+    if (/\S+@\S+\.[A-Za-z]{2,}/.test(v)) return true;
+    return false;
+  };
+
+  const normalizeInlineAsteriskEmphasis = (line) => {
+    let out = String(line || '');
+
+    // Replace strong markers first (*** / **)
+    out = out.replace(/\*\*\*([^*\n]{1,160})\*\*\*/g, (_, inner) => {
+      const content = String(inner || '').trim();
+      if (!content) return '';
+      if (looksLikeEmailOrUrl(content)) return content;
+      if (keptBoldPairs >= maxBoldPairs) return content;
+      keptBoldPairs++;
+      return `*${content}*`;
+    });
+
+    out = out.replace(/\*\*([^*\n]{1,160})\*\*/g, (_, inner) => {
+      const content = String(inner || '').trim();
+      if (!content) return '';
+      if (looksLikeEmailOrUrl(content)) return content;
+      if (keptBoldPairs >= maxBoldPairs) return content;
+      keptBoldPairs++;
+      return `*${content}*`;
+    });
+
+    // Then handle single-pair emphasis
+    out = out.replace(/\*([^*\n]{1,160})\*/g, (_, inner) => {
+      const content = String(inner || '').trim();
+      if (!content) return '';
+      if (looksLikeEmailOrUrl(content)) return content;
+      if (keptBoldPairs >= maxBoldPairs) return content;
+      keptBoldPairs++;
+      return `*${content}*`;
+    });
+
+    // Remove any leftover stray asterisks (unpaired) to avoid visual noise.
+    out = out.replace(/\*/g, '');
+    return out;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    // Keep list lines already cleaned above.
+    const isListLine = /^\s*(?:[-•]|\d+[.)])\s+/.test(lines[i]);
+    if (isListLine) continue;
+    if (excessive) continue;
+    lines[i] = normalizeInlineAsteriskEmphasis(lines[i]);
+  }
+
   // Add a blank line before section-like headers and before list blocks for readability.
   // Heuristic only; keep conservative.
   const out = [];
