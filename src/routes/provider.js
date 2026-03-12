@@ -30,6 +30,14 @@ const HAS_BUNDLED_RAG_INDEX = (() => {
 module.exports = function (provider) {
   // provider is injected (adapter)
 
+  function envFlag(name, defaultValue = false) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === null) return defaultValue;
+    const v = String(raw).trim().toLowerCase();
+    if (!v) return defaultValue;
+    return v === 'true' || v === '1' || v === 'yes' || v === 'y' || v === 'on';
+  }
+
   // Idempotency guard: prevent double-processing the same inbound WA message.
   // (Useful if upstream retries webhooks or if any listener is accidentally attached twice.)
   const seenInboundMessageIds = new Map(); // messageId -> firstSeenAt(ms)
@@ -1193,7 +1201,7 @@ module.exports = function (provider) {
     if (!programLabel) return null;
 
     // Try RAG first (best chance to compute from official components/totals).
-    if (process.env.ENABLE_RAG === 'true') {
+    if (envFlag('ENABLE_RAG', false)) {
       const trainingCount = await prisma.trainingData.count().catch(() => 0);
       if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
         const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -3234,7 +3242,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
         // Follow-up handling: short confirmations like "iya kak" should be resolved
         // using recent context instead of querying RAG with the short text.
-        const enableContextFollowups = String(process.env.ENABLE_CONTEXT_FOLLOWUPS || 'true').toLowerCase() === 'true';
+        const enableContextFollowups = envFlag('ENABLE_CONTEXT_FOLLOWUPS', true);
         const trimmed = String(text || '').trim();
 
         if (enableContextFollowups && isShortNegation(trimmed)) {
