@@ -1629,6 +1629,51 @@ module.exports = function (provider) {
 
     // Human-mode check (do not auto-reply)
     if (existingChat && existingChat.status === 'HUMAN') {
+      const normalized = String(text || '').trim().toLowerCase();
+      const wantsBotBack = /^(bot|kembali\s*ke\s*bot|kembali\s*bot|balik\s*ke\s*bot|balik\s*bot|stop\s*admin|batal\s*admin|selesai|end)$/i.test(normalized);
+
+      if (wantsBotBack) {
+        await prisma.chat.update({ where: { chatId }, data: { status: 'BOT', lastSeenAt: now } });
+
+        // Best-effort: clear any pending handover offer flags
+        try {
+          const currentState = session ? session.state : 'root';
+          const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0, humanModeNoticeSent: false };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to reset handover flags when returning to BOT mode');
+        }
+
+        await appendChatMessage(chatId, 'system', 'User ended handover and returned to BOT mode.');
+        await sendBotMessage(chatId, 'Siap, saya aktif kembali sebagai bot. Silakan lanjutkan pertanyaannya.');
+        return res.send({ ok: true, info: 'Returned to bot mode' });
+      }
+
+      // Friendly notice (send at most once) so users don't think the bot is down.
+      if (!sessionData || sessionData.humanModeNoticeSent !== true) {
+        try {
+          const currentState = session ? session.state : 'root';
+          const newData = { ...sessionData, humanModeNoticeSent: true };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist humanModeNoticeSent flag');
+        }
+
+        await sendBotMessage(
+          chatId,
+          'Saat ini Anda sedang terhubung ke admin/human agent, sehingga bot tidak membalas otomatis.\n' +
+          'Jika ingin kembali ke bot, balas dengan: BOT'
+        );
+      }
+
       return res.send({ ok: true, info: 'In human mode' });
     }
 

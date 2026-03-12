@@ -1576,4 +1576,56 @@ describe('Provider webhook', () => {
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
     expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/dihubungkan ke admin|human agent/i);
   });
+
+  test('in HUMAN mode, sends a one-time notice explaining bot will not auto-reply', async () => {
+    prisma.session.findUnique
+      .mockResolvedValueOnce({ chatId: 'user-human-notice', state: 'root', data: {} })
+      .mockResolvedValueOnce({ chatId: 'user-human-notice', state: 'root', data: { humanModeNoticeSent: true } });
+
+    prisma.chat.findUnique
+      .mockResolvedValueOnce({ chatId: 'user-human-notice', status: 'HUMAN' })
+      .mockResolvedValueOnce({ chatId: 'user-human-notice', status: 'HUMAN' });
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-human-notice', text: 'Halo kak' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/bot tidak membalas|kembali ke bot|balas dengan:\s*BOT/i);
+
+    provider.sendMessage.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-human-notice', text: 'Halo lagi' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(0);
+  });
+  
+  test('allows user to return from HUMAN handover to BOT mode via keyword', async () => {
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-human',
+      state: 'root',
+      data: {}
+    });
+    
+    prisma.chat.findUnique.mockResolvedValueOnce({ chatId: 'user-human', status: 'HUMAN' });
+    
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-human', text: 'BOT' });
+    
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(String(res.body.info || '')).toMatch(/Returned to bot mode/i);
+    
+    expect(prisma.chat.update).toHaveBeenCalled();
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/aktif kembali sebagai bot/i);
+  });
+  
 });

@@ -135,21 +135,44 @@ async function checkRateLimitRedis(key, maxRequests = 10, windowMs = 60000) {
     const now = Date.now();
     const resetAt = now + windowMs;
 
+    const unwrapExecValue = (v) => {
+      // node-redis can return either plain values (v4) or tuples [err, value] (legacy-ish patterns)
+      if (Array.isArray(v) && v.length === 2) return v[1];
+      return v;
+    };
+
     // Use Redis INCR with expiration
     // Atomic operation: increment dan set expiration
     const pipeline = redisClient.multi();
     
     pipeline.incr(redisKey);
-    pipeline.pexpire(redisKey, windowMs);
+    if (typeof pipeline.pExpire === 'function') {
+      pipeline.pExpire(redisKey, windowMs);
+    } else if (typeof pipeline.pexpire === 'function') {
+      // Backward-compat for some clients
+      pipeline.pexpire(redisKey, windowMs);
+    } else {
+      pipeline.expire(redisKey, Math.ceil(windowMs / 1000));
+    }
     
     const results = await pipeline.exec();
-    const count = results[0]; // Nilai setelah increment
+
+    const countRaw = results && results[0] !== undefined ? unwrapExecValue(results[0]) : 0;
+    const count = Number(countRaw) || 0; // Nilai setelah increment
 
     const remaining = Math.max(0, maxRequests - count);
 
     if (count > maxRequests) {
       // Get actual TTL untuk retry-after header
-      const ttl = await redisClient.pttl(redisKey);
+      let ttl;
+      if (typeof redisClient.pTTL === 'function') {
+        ttl = await redisClient.pTTL(redisKey);
+      } else if (typeof redisClient.pttl === 'function') {
+        ttl = await redisClient.pttl(redisKey);
+      } else {
+        const ttlSec = await redisClient.ttl(redisKey);
+        ttl = Number(ttlSec) * 1000;
+      }
       const retryAfter = Math.ceil(ttl / 1000);
 
       return {
