@@ -1771,9 +1771,29 @@
           switchTab('analytics');
           showAlert('✅ Login berhasil!', 'success');
         } else {
-          const err = await res.json();
-          console.error('[Login] Error:', err);
-          showAlert('❌ Username atau password salah', 'error');
+          let errPayload;
+          let errMessage = '';
+          try {
+            errPayload = await res.json();
+            errMessage = (errPayload && (errPayload.error || errPayload.message))
+              ? String(errPayload.error || errPayload.message)
+              : '';
+          } catch (e) {
+            try {
+              errMessage = (await res.text())?.trim() || '';
+            } catch (_) {
+              errMessage = '';
+            }
+          }
+
+          console.error('[Login] Error:', { status: res.status, errPayload, errMessage });
+
+          if (res.status === 401) {
+            showAlert('❌ Username atau password salah', 'error');
+          } else {
+            const detail = errMessage ? `: ${errMessage}` : '';
+            showAlert(`❌ Login gagal (${res.status})${detail}`, 'error');
+          }
         }
       } catch (err) {
         console.error('[Login] Exception:', err);
