@@ -17,7 +17,7 @@ Panduan singkat untuk admin agar dapat menggunakan fitur-fitur sistem.
   - `WHATSAPP_WEBHOOK_VERIFY_TOKEN` — token verifikasi webhook
 - Cara setup webhook:
   1. Deploy server atau gunakan `ngrok` untuk expose `http://localhost:4000`.
-  2. Di Facebook Developers > WhatsApp Cloud API, tambahkan webhook URL: `https://<your-domain>/provider/webhook`.
+  2. Di Facebook Developers > WhatsApp Cloud API, tambahkan webhook URL: `https://<your-domain>/webhook`.
   3. Isi Verify Token sesuai `WHATSAPP_WEBHOOK_VERIFY_TOKEN`.
   4. Subscribe ke events: `messages`, `message_status`.
 - Endpoint admin untuk bantu:

@@ -61,7 +61,7 @@ ALLOWED_FILE_TYPES=txt,pdf,csv,docx
 - Configurable rate limits untuk general dan admin endpoints
 - Proper retry-after headers
 
-**File yang dibuat:** `src/middleware/rateLimitRedisBis`
+**File yang dibuat:** `src/middleware/rateLimitRedis.js`
 
 **Fitur:**
 - `initializeRedis()` - Automatic Redis connection dengan reconnection strategy

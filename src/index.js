@@ -43,7 +43,9 @@ app.use(helmet({
       defaultSrc: ["'self'"],
       scriptSrc: ["'self'", "'unsafe-inline'"],
       scriptSrcAttr: ["'self'", "'unsafe-inline'"], // Allow inline event handlers (onclick, etc)
-      styleSrc: ["'self'", "'unsafe-inline'"],
+      // Admin panel uses Google Fonts + FontAwesome CDN.
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdnjs.cloudflare.com'],
+      fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com', 'https://cdnjs.cloudflare.com'],
       imgSrc: ["'self'", 'data:', 'https:']
     }
   },
@@ -79,7 +81,18 @@ app.use(express.json({
 }));
 
 // 3.5. Serve static files (admin panel HTML)
-app.use(express.static(path.join(__dirname, '..')));
+// NOTE: Avoid serving the entire project root as static files in production.
+// We only expose the admin panel HTML explicitly.
+const projectRoot = path.join(__dirname, '..');
+const adminPanelPath = path.join(projectRoot, 'admin-panel.html');
+
+app.get('/', (req, res) => {
+  res.sendFile(adminPanelPath);
+});
+
+app.get('/admin-panel.html', (req, res) => {
+  res.sendFile(adminPanelPath);
+});
 
 // 3. Global rate limit (apply ke semua request)
 // Config dari env atau default
