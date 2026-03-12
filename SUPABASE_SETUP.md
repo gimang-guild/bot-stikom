@@ -234,8 +234,26 @@ GROUP BY status;
 - ✅ Pastikan Supabase project sudah selesai dibuat (status: Active)
 
 ### Error: `P3009: migrate could not be applied cleanly`
-- ✅ Database sudah ada schema? Gunakan `npx prisma db push --force-reset` (⚠️ HATI-HATI: hapus semua data)
-- ✅ Atau gunakan `npx prisma migrate resolve --applied "migration_name"`
+
+### Error: `P3005: The database schema is not empty`
+Ini biasanya terjadi di Supabase karena schema target (umumnya `public`) sudah berisi tabel/objek (baik dari project lama atau inisialisasi sebelumnya), sementara Prisma belum punya tabel history migrasi di database itu.
+
+Solusi paling aman: gunakan schema khusus yang kosong untuk aplikasi (contoh: `bot`).
+
+1) Buat schema di Supabase SQL Editor:
+```sql
+create schema if not exists bot;
+```
+
+2) Tambahkan parameter `schema` di `DATABASE_URL`:
+```bash
+DATABASE_URL="postgresql://.../postgres?schema=bot"
+```
+Kalau `DATABASE_URL` kamu sudah punya query parameter (mis. `?pgbouncer=true`), tambahkan dengan `&schema=bot`.
+
+3) Jalankan ulang:
+- `npm run prisma:generate`
+- `npm run migrate:deploy`
 
 ### Error: `SSL connection required`
 Tambahkan `?sslmode=require` di connection string:
