@@ -436,7 +436,8 @@ module.exports = function (provider) {
 
     for (const p of probes) {
       try {
-        const r = await ragQueryFn(p.probe, 10, { answerQuestion: p.probe, minScore: 0 });
+        // Probes are for detection; bypass strict mode and similarity thresholds.
+        const r = await ragQueryFn(p.probe, 10, { answerQuestion: p.probe, minScore: 0, strict: false });
         const contexts = (r && Array.isArray(r.contexts)) ? r.contexts : [];
         const hit = contexts.find((c) => p.re.test(String(c && c.chunk ? c.chunk : '')));
         if (hit) {
@@ -464,7 +465,7 @@ module.exports = function (provider) {
       },
       {
         key: 'S2',
-        label: 'Pascasarjana (S2) (prodi spesifik tidak terlihat jelas)',
+        label: 'Pascasarjana (S2)',
         probe: 'PASCASARJANA',
         re: /pascasarjana|\bs2\b|magister|master/i
       }
@@ -473,7 +474,8 @@ module.exports = function (provider) {
     const found = [];
     for (const p of probes) {
       try {
-        const r = await ragQueryFn(p.probe, 10, { answerQuestion: p.probe, minScore: 0 });
+        // Probes are for detection; bypass strict mode and similarity thresholds.
+        const r = await ragQueryFn(p.probe, 10, { answerQuestion: p.probe, minScore: 0, strict: false });
         const contexts = (r && Array.isArray(r.contexts)) ? r.contexts : [];
         const hit = contexts.find((c) => p.re.test(String(c && c.chunk ? c.chunk : '')));
         if (hit) found.push(p);
@@ -2897,7 +2899,45 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const mentionsSk = /(sistem\s*komputer|\bsk\b)/i.test(base);
 
             // If the model says SK is not listed (or simply omits it), double-check directly from training chunks.
-            if (process.env.ENABLE_RAG === 'true') {
+            if (envFlag('ENABLE_RAG', false)) {
+              // Prefer deterministic list from bundled index when available (stable, complete).
+              if (HAS_BUNDLED_RAG_INDEX) {
+                const programs = extractProgramListFromBundledIndex();
+                if (programs && programs.length) {
+                  const s1Order = ['Sistem Informasi', 'Teknologi Informasi', 'Bisnis Digital', 'Sistem Komputer'];
+                  const s1 = [];
+                  const nonS1 = [];
+                  for (const p of programs) {
+                    const name = String(p || '').trim();
+                    if (!name) continue;
+                    if (s1Order.some(k => name.toLowerCase().includes(k.toLowerCase()))) s1.push(name);
+                    else nonS1.push(name);
+                  }
+
+                  // Ensure stable S1 ordering
+                  const s1Sorted = [];
+                  for (const k of s1Order) {
+                    const hit = s1.find(x => x.toLowerCase().includes(k.toLowerCase()));
+                    if (hit) s1Sorted.push(hit);
+                  }
+                  const s1Lines = s1Sorted.map(p => `- ${p}`);
+                  const nonS1Lines = nonS1.map(p => `- ${p}`);
+
+                  let msg =
+                    'Program studi yang tersedia:\n\n' +
+                    'S1 (Sarjana)\n' +
+                    (s1Lines.length ? s1Lines.join('\n') : '- (tidak terdeteksi)');
+
+                  if (nonS1Lines.length) {
+                    msg += '\n\nD3/Diploma atau S2/Pascasarjana\n' + nonS1Lines.join('\n');
+                  }
+
+                  msg +=
+                    '\n\nKalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+                  answer = msg;
+                }
+              }
+
               const detectedS1 = await detectProgramsFromTrainingViaProbes(ragQuery);
               const detectedNonS1 = await detectNonS1ProgramsFromTrainingViaProbes(ragQuery);
 
