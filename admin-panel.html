@@ -1588,7 +1588,19 @@
   </div>
 
   <script>
-    const API_BASE = 'http://localhost:4000';
+    const API_BASE = (() => {
+      // When served via Nginx/reverse-proxy on a domain, call the same origin.
+      // Fallback to localhost for local file:// usage.
+      try {
+        const protocol = window.location?.protocol;
+        if (protocol === 'http:' || protocol === 'https:') {
+          return window.location.origin;
+        }
+      } catch (_) {
+        // ignore
+      }
+      return 'http://localhost:4000';
+    })();
     let token = localStorage.getItem('admin_token');
     let alertModalTimeout = null;
     
