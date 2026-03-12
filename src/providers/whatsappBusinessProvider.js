@@ -41,7 +41,17 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       const isWati = (process.env.WHATSAPP_API_ENDPOINT || '').includes('wati');
 
-      console.log(`[WhatsAppBusiness] Mengirim ke ${chatId}: ${message.substring(0, 120)}...`);
+      // Normalize chatId to digits-only and ensure it has country code
+      // (most providers use E.164 without '+', e.g. 62812xxxxxxx)
+      let to = String(chatId || '').trim();
+      let toDigits = to.replace(/\D/g, '');
+      if (toDigits) {
+        if (toDigits.startsWith('0')) toDigits = '62' + toDigits.slice(1);
+        else if (toDigits.startsWith('8')) toDigits = '62' + toDigits;
+      }
+      const normalizedChatId = toDigits || to;
+
+      console.log(`[WhatsAppBusiness] Mengirim ke ${normalizedChatId}: ${String(message || '').substring(0, 120)}...`);
 
       if (isWati) {
         const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
@@ -50,15 +60,21 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         // mengharapkan teks dikirim sebagai query param `messageText`,
         // bukan di body JSON.
         const encoded = encodeURIComponent(message || '');
-        const url = `${watiHost}/api/v1/sendSessionMessage/${chatId}?messageText=${encoded}`;
+        const url = `${watiHost}/api/v1/sendSessionMessage/${normalizedChatId}?messageText=${encoded}`;
         const payload = null;
 
         try {
           const resp = await this.makeRequest('POST', url, payload, 0, { Authorization: `Bearer ${this.apiKey}` });
           console.log('[WhatsAppBusiness] WATI raw response:', JSON.stringify(resp));
+
+          if (resp && (resp.result === false || resp.success === false)) {
+            const info = resp.info || resp.message || 'Unknown error';
+            throw new Error(`WATI send rejected: ${info}`);
+          }
+
           const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
           console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WATI ${url}. ID: ${messageId}`);
-          this.emit('sent', { chatId, message, ts: Date.now(), messageId, status: 'sent' });
+          this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
           return { success: true, messageId };
         } catch (err) {
           console.error('[WhatsAppBusiness] WATI send failed:', err.message || err);
@@ -71,7 +87,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       const payload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
-        to: chatId,
+        to: normalizedChatId,
         type: 'text',
         text: {
           preview_url: options.previewUrl !== false,
@@ -85,7 +101,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       console.log(`[WhatsAppBusiness] ✓ Pesan terkirim. ID: ${messageId}`);
 
       this.emit('sent', {
-        chatId,
+        chatId: normalizedChatId,
         message,
         ts: Date.now(),
         messageId,
@@ -95,7 +111,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       return { success: true, messageId };
     } catch (err) {
       console.error('[WhatsAppBusiness] ✗ Error mengirim:', err.message || err);
-      this.emit('error', { chatId, error: err.message || err });
+      this.emit('error', { chatId: String(chatId || ''), error: err.message || err });
       throw err;
     }
     }

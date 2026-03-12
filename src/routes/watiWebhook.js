@@ -97,7 +97,15 @@ function extractPhoneAndText(body) {
   const messageId = firstNonEmptyString(body?.whatsappMessageId, body?.id, body?.messageId, body?.data?.id, body?.data?.messageId);
   const ts = body?.created || body?.timestamp || body?.ts || body?.data?.created || body?.data?.timestamp || body?.data?.ts || null;
 
-  return { phone, text, messageId, ts };
+  // Normalize phone to digits-only and prefer E.164-like format without '+'
+  // WATI sendSessionMessage commonly expects something like 62812xxxxxxx.
+  let phoneNorm = phone ? String(phone).replace(/\D/g, '') : null;
+  if (phoneNorm) {
+    if (phoneNorm.startsWith('0')) phoneNorm = '62' + phoneNorm.slice(1);
+    else if (phoneNorm.startsWith('8')) phoneNorm = '62' + phoneNorm;
+  }
+
+  return { phone: phoneNorm, text, messageId, ts };
 }
 
 // Simple WATI webhook
