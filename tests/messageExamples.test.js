@@ -145,8 +145,6 @@ describe('Message examples (real WA phrasing)', () => {
     'jadwal pendaftaran sampai kapan?',
     'syarat pendaftaran apa aja?',
     'dokumen yang dibutuhin apa aja?',
-    'ada jurusan apa aja?',
-    'prodi nya apa aja min?',
     'kontak pmb dong',
     'nomor wa pmb brp?'
   ])('common question "%s" -> welcome + RAG answer', async (msg) => {
@@ -170,6 +168,34 @@ describe('Message examples (real WA phrasing)', () => {
     expect(sentTexts[0]).toBe('WELCOME_MENU');
     expect(sentTexts.join('\n')).toContain(`RAG_ANSWER: ${msg}`);
     expect(rag.query).toHaveBeenCalled();
+  });
+
+  test.each([
+    'ada jurusan apa aja?',
+    'prodi nya apa aja min?',
+    'apa saja prodi yang ada di stikom?'
+  ])('program list question "%s" -> welcome + deterministic program list', async (msg) => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: `RAG_ANSWER: ${msg}`, source: 'rag', contexts: [] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: msg });
+
+    expect(res.status).toBe(200);
+
+    const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
+    expect(sentTexts.length).toBeGreaterThanOrEqual(2);
+    expect(sentTexts[0]).toBe('WELCOME_MENU');
+
+    const joined = sentTexts.join('\n');
+    expect(joined).toMatch(/Program studi/i);
+    // Ensure bundled index-derived programs appear (avoid omitting MI and Pascasarjana).
+    expect(joined).toMatch(/Manajemen\s+Informatika/i);
+    expect(joined).toMatch(/Pascasarjana/i);
   });
 
   test('specific wave without intent triggers clarify-wave prompt', async () => {

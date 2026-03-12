@@ -38,6 +38,107 @@ module.exports = function (provider) {
     return v === 'true' || v === '1' || v === 'yes' || v === 'y' || v === 'on';
   }
 
+  function isProgramListQuestion(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+    const asksList = /(apa\s+aja|apa\s+saja|yang\s+ada|tersedia|ada\s+apa)/.test(t);
+    if (!asksList) return false;
+    if (/\b(prodi|jurusan)\b/.test(t)) return true;
+    if (/\bprogram\s+studi\b/.test(t)) return true;
+    return false;
+  }
+
+  let cachedProgramList = null;
+  let cachedProgramListMtimeMs = 0;
+
+  function titleCaseWords(s) {
+    return String(s || '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(w => (w.length <= 2 ? w.toUpperCase() : (w.charAt(0).toUpperCase() + w.slice(1))))
+      .join(' ');
+  }
+
+  function extractProgramListFromBundledIndex() {
+    try {
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+      if (cachedProgramList && cachedProgramListMtimeMs === mtimeMs) return cachedProgramList;
+
+      const raw = fs.readFileSync(p, 'utf-8');
+      if (!raw || raw.length < 1000) return null;
+
+      const found = new Set();
+
+      // Look for official-style uppercase lines: "PROGRAM STUDI ..."
+      const re = /PROGRAM\s+STUDI\s+([A-Z0-9][A-Z0-9\s\-\/&]+?)(?:\s*\(|\n|\r|\s{2,}|\s+T\.A\b|\s+TA\b)/g;
+      let m;
+      while ((m = re.exec(raw)) !== null) {
+        const nameRaw = String(m[1] || '').replace(/\s{2,}/g, ' ').trim();
+        if (!nameRaw) continue;
+        const cleaned = nameRaw
+          .replace(/\bKELAS\s+REGULER\b/gi, '')
+          .replace(/\bMAHASISWA\s+BARU\b/gi, '')
+          .replace(/\s{2,}/g, ' ')
+          .trim();
+        if (!cleaned) continue;
+        found.add(titleCaseWords(cleaned));
+        if (found.size >= 20) break;
+      }
+
+      // Add known labels if present anywhere.
+      const known = [
+        { label: 'Sistem Informasi', re: /\bSistem\s+Informasi\b/i },
+        { label: 'Teknologi Informasi', re: /\bTeknologi\s+Informasi\b/i },
+        { label: 'Bisnis Digital', re: /\bBisnis\s+Digital\b/i },
+        { label: 'Sistem Komputer', re: /\bSistem\s+Komputer\b/i },
+        { label: 'Manajemen Informatika (Diploma)', re: /\bManajemen\s+Informatika\b/i },
+        { label: 'Pascasarjana (S2)', re: /\bPascasarjana\b|\bMagister\b|\bS\s*2\b/i }
+      ];
+      for (const k of known) {
+        if (k.re.test(raw)) found.add(k.label);
+      }
+
+      const preferredOrder = [
+        'Sistem Informasi',
+        'Teknologi Informasi',
+        'Bisnis Digital',
+        'Sistem Komputer',
+        'Manajemen Informatika (Diploma)',
+        'Pascasarjana (S2)'
+      ];
+
+      const all = Array.from(found)
+        .map(x => String(x || '').trim())
+        .filter(Boolean)
+        .filter(x => x.length <= 80);
+
+      const final = [];
+      for (const pName of preferredOrder) {
+        const hit = all.some(a => a.toLowerCase() === pName.toLowerCase()) ||
+          (pName.includes('Manajemen Informatika') && all.some(a => /manajemen\s+informatika/i.test(a))) ||
+          (pName.includes('Pascasarjana') && all.some(a => /pascasarjana|magister|\bs\s*2\b/i.test(a)));
+        if (hit && !final.includes(pName)) final.push(pName);
+      }
+
+      // Add any other discovered program names (kept short) after the preferred list.
+      for (const a of all) {
+        if (final.some(f => f.toLowerCase() === a.toLowerCase())) continue;
+        if (/^Rincian\b/i.test(a) || /^Biaya\b/i.test(a)) continue;
+        final.push(a);
+        if (final.length >= 12) break;
+      }
+
+      cachedProgramList = final.length ? final : null;
+      cachedProgramListMtimeMs = mtimeMs;
+      return cachedProgramList;
+    } catch (e) {
+      return null;
+    }
+  }
+
   // Idempotency guard: prevent double-processing the same inbound WA message.
   // (Useful if upstream retries webhooks or if any listener is accidentally attached twice.)
   const seenInboundMessageIds = new Map(); // messageId -> firstSeenAt(ms)
@@ -3237,9 +3338,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // RAG-powered reply: gunakan data training sebagai sumber utama
     let shouldCountAsBotFail = false;
-    if (process.env.ENABLE_RAG === 'true') {
+    if (envFlag('ENABLE_RAG', false)) {
       const trainingCount = await prisma.trainingData.count().catch(() => 0);
       if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+        // Deterministic program list: avoids AI omissions for queries like "prodi/jurusan apa saja".
+        if (isProgramListQuestion(text) && HAS_BUNDLED_RAG_INDEX) {
+          const programs = extractProgramListFromBundledIndex();
+          if (programs && programs.length) {
+            const lines = [
+              'Program studi yang tercantum di data ITB STIKOM Bali yang saya miliki saat ini:',
+              '',
+              ...programs.map(p => `- ${p}`),
+              '',
+              'Kakak mau info lebih detail untuk prodi yang mana?'
+            ].join('\n');
+            await sendBotMessage(chatId, lines);
+            return res.send({ ok: true, source: 'program_list' });
+          }
+        }
+
         // Follow-up handling: short confirmations like "iya kak" should be resolved
         // using recent context instead of querying RAG with the short text.
         const enableContextFollowups = envFlag('ENABLE_CONTEXT_FOLLOWUPS', true);
