@@ -1470,6 +1470,175 @@ function tryStructuredScholarshipAnswer(question, contextText) {
       `Ada potongan/beasiswa untuk prestasi nasional:\n\n${formatted.join('\n')}\n\nBoleh info Anda kategori yang mana (Juara 1–3 atau Harapan/Favorit) dan bidangnya (akademik/non-akademik)?`,
     source: 'rag-scholarship-rule'
   };
+
+}
+
+function tryStructuredFeeBreakdownAnswer(question, top) {
+  if (!question) return null;
+  const currentQ = extractCurrentUserQuestionText(question);
+  const qLower = String(currentQ || '').toLowerCase();
+  if (!qLower.trim()) return null;
+
+  // Only handle fee/cost breakdown requests (not discounts/schedule).
+  const asksCost = /(biaya|rincian|detail|komponen|lainnya|dpp|per\s*semester|semester|pendaftaran|registrasi|pembayaran)/i.test(qLower);
+  if (!asksCost) return null;
+  if (/(potongan|diskon)/i.test(qLower)) return null;
+  if (/(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|tanggal)/i.test(qLower)) return null;
+
+  const wantsOtherOnly = /\b(lainnya|selain\s+itu|yang\s+lain)\b/i.test(qLower);
+
+  // Prefer explicit program anchors so this rule is deterministic even when embeddings are mocked.
+  const qAllLower = String(question || '').toLowerCase();
+  const programKey =
+    /\bdnui\b|dalian\s+neusoft|university\s+of\s+information/i.test(qAllLower)
+      ? 'dnui'
+      : (/\bhelp\b|help\s+university|malaysia/i.test(qAllLower)
+        ? 'help'
+        : (/\butb\b|universitas\s+teknologi\s+bandung/i.test(qAllLower)
+          ? 'utb'
+          : null));
+
+  const fullIndex = loadIndex();
+  let candidates = [];
+
+  if (programKey) {
+    const keyRe =
+      programKey === 'dnui'
+        ? /(\bDNUI\b|DALIAN\s+NEUSOFT)/i
+        : (programKey === 'help'
+          ? /(\bHELP\b\s*UNIVERSITY|MALAYSIA)/i
+          : /(\bUTB\b|UNIVERSITAS\s+TEKNOLOGI\s+BANDUNG)/i);
+
+    candidates = fullIndex
+      .map(i => (i && i.chunk ? String(i.chunk) : ''))
+      .filter(t => keyRe.test(t) && /RINCIAN\s+BIAYA\s+PENDIDIKAN/i.test(t));
+  }
+
+  // Fallback: use same-trainingId chunks from retrieval top-K.
+  if (!candidates.length && Array.isArray(top) && top.length) {
+    const trainingIds = new Set(top.map(t => t.trainingId).filter(Boolean));
+    if (trainingIds.size > 0) {
+      candidates = fullIndex
+        .filter(item => item && trainingIds.has(item.trainingId))
+        .map(item => (item && item.chunk ? String(item.chunk) : ''));
+    }
+  }
+
+  if (!candidates.length) return null;
+
+  const combined = candidates.join('\n');
+  if (!combined.trim()) return null;
+
+  // Parse fee items from OCR-ish tables.
+  const lines = combined
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(l => String(l || '').trim())
+    .filter(Boolean);
+
+  const isNumberStart = (s) => /^\d+\.?$/.test(String(s || '').replace(/\s+/g, ''));
+  const looksLikeAmount = (s) => {
+    const tok = String(s || '').trim();
+    if (!tok) return false;
+    if (/^\d{1,3}(?:\.\d{3})+(?:,\-)?$/.test(tok)) return true; // 3.000.000
+    if (/^\d{6,}$/.test(tok)) return true;
+    return false;
+  };
+  const normalizeAmount = (s) => String(s || '').trim().replace(/,\-$/g, '');
+
+  // Only parse within the main fee table area (before discount details), but keep payment notes.
+  const stopWords = /^(Penjelasan\s+Tambahan\s*:|Potongan\s+Biaya\s+Pendaftaran\s*:)/i;
+  const tableTokens = [];
+  for (const l of lines) {
+    if (stopWords.test(l)) break;
+    // Skip obvious headers.
+    if (/^(No\.|No|Jenis|Biaya|Rp|Waktu|Pembayaran)$/i.test(l)) continue;
+    if (/^T\.?A\b/i.test(l)) continue;
+    tableTokens.push(l);
+  }
+
+  const items = [];
+  for (let i = 0; i < tableTokens.length; i += 1) {
+    const tok = tableTokens[i];
+    if (!isNumberStart(tok)) continue;
+
+    // Gather until next number marker.
+    const seg = [];
+    for (let j = i + 1; j < tableTokens.length; j += 1) {
+      const t = tableTokens[j];
+      if (isNumberStart(t)) break;
+      seg.push(t);
+    }
+
+    const amountIdx = seg.findIndex(looksLikeAmount);
+    if (amountIdx === -1) continue;
+
+    const labelParts = seg.slice(0, amountIdx);
+    const amountTok = normalizeAmount(seg[amountIdx]);
+    const timingParts = seg.slice(amountIdx + 1);
+
+    const label = labelParts
+      .join(' ')
+      .replace(/[“”'‘’]/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    // Sometimes OCR includes a dash token before amount: "—".
+    const cleanedLabel = label.replace(/\s*[—-]\s*$/g, '').trim();
+    if (!cleanedLabel) continue;
+
+    const timing = timingParts
+      .join(' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    items.push({ label: cleanedLabel, amount: amountTok, timing });
+  }
+
+  if (!items.length) return null;
+
+  // If user asked for "biaya lainnya", focus on non-registration components.
+  const filteredItems = wantsOtherOnly
+    ? items.filter(x => !/\bpendaftaran\b/i.test(x.label))
+    : items;
+
+  if (!filteredItems.length) return null;
+
+  const prettyHeader =
+    programKey === 'dnui'
+      ? 'Dual Degree (International Class) DNUI (China)'
+      : (programKey === 'help'
+        ? 'Dual Degree (International Class) HELP University (Malaysia)'
+        : (programKey === 'utb'
+          ? 'Dual Degree (National Class) UTB'
+          : 'rincian biaya'));
+
+  const bullets = filteredItems.map(it => {
+    const amt = it.amount ? `Rp ${it.amount}` : '';
+    const time = it.timing ? ` — ${it.timing}` : '';
+    return `- ${it.label}: ${amt}${time}`.trim();
+  });
+
+  // Add one concise payment note if present in the source.
+  const noteText = combined.replace(/\s+/g, ' ');
+  let note = '';
+  const butirM = /Butir\s*1\s*sampai\s*dengan\s*(\d+)\s*dibayar\s*1\s*kali\s*saja\s*pada\s*awal\s*masuk/i.exec(noteText);
+  if (butirM && butirM[1]) {
+    note = `Catatan: Butir 1 sampai dengan ${butirM[1]} dibayar 1 kali saja pada awal masuk.`;
+  }
+
+  const opener = wantsOtherOnly
+    ? `Berikut rangkuman biaya lainnya (di luar biaya pendaftaran) untuk ${prettyHeader}:`
+    : `Berikut rangkuman rincian biaya untuk ${prettyHeader}:`;
+
+  const out = [opener, '', ...bullets];
+  if (note) out.push('', note);
+  out.push('', 'Mau saya rangkum juga skema potongan per gelombangnya?');
+
+  return {
+    answer: out.join('\n').trim(),
+    source: 'rag-fee-breakdown'
+  };
 }
 
 async function query(question, topK = 3, options = null) {
@@ -1626,6 +1795,17 @@ async function query(question, topK = 3, options = null) {
         success: true,
         answer: structured.answer,
         source: structured.source,
+        contexts: top
+      };
+    }
+
+    // Coba rule-based extraction untuk rangkuman rincian biaya (terutama dual degree)
+    const feeBreakdown = tryStructuredFeeBreakdownAnswer(question, top);
+    if (feeBreakdown) {
+      return {
+        success: true,
+        answer: cleanAnswerLanguage(feeBreakdown.answer),
+        source: feeBreakdown.source,
         contexts: top
       };
     }

@@ -176,4 +176,23 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).toMatch(/ranking\s+di\s+kelas/i);
     expect(String(res.answer || '')).toMatch(/potongan\s+dpp/i);
   });
+
+  test('DNUI follow-up "rangkum biaya lainnya" returns main fee components (no semester-5 drift)', async () => {
+    const q = 'berapa biaya pendaftaran dual degree DNUI\nFollow-up: tolong rangkum biaya lainnya';
+    const res = await query(q);
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-fee-breakdown');
+
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/Dana\s+Pendidikan\s+Pokok/i);
+    expect(answer).toMatch(/Rp\s*20\.000\.000/i);
+    expect(answer).toMatch(/Bahasa\s+Mandarin/i);
+    expect(answer).toMatch(/Rp\s*5\.000\.000/i);
+    expect(answer).toMatch(/(Biaya\s+)?Pendidikan\s+Per\s+Semester/i);
+    expect(answer).toMatch(/Rp\s*16\.000\.000/i);
+
+    // The follow-up asked for other fee components; don't jump to thesis/semester-5 penalties.
+    expect(answer).not.toMatch(/semester\s*5/i);
+    expect(answer).not.toMatch(/tesis/i);
+  });
 });

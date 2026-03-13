@@ -50,7 +50,8 @@ function createLogger({ env, level, transport }) {
 let logger = process[globalKey];
 if (!logger) {
   const env = process.env.NODE_ENV || 'development';
-  const level = process.env.LOG_LEVEL || (env === 'production' ? 'info' : 'debug');
+  // Keep unit test output readable: default to silent in Jest unless overridden.
+  const level = process.env.LOG_LEVEL || (env === 'test' ? 'silent' : (env === 'production' ? 'info' : 'debug'));
 
   // In tests, keep logger minimal and synchronous (no transport threads).
   const transport = (env === 'production' || env === 'test')
