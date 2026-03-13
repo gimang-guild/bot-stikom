@@ -573,12 +573,72 @@ function tryStructuredScheduleAnswer(question, top) {
   const pattern = `${escapeRegex(waveKey)}\\s*\\|\\s*([^|]+)\\|\\s*([^|]+)\\|\\s*([^|]+)\\|\\s*([^\\n]*?s/d[^\\n]*)`;
   const rowRegex = new RegExp(pattern, 'i');
   const m = rowRegex.exec(combinedText);
+  // Normalisasi sederhana agar konsisten di WhatsApp (hindari spasi acak sekitar s/d).
+  const normalizeRange = (s) => String(s || '')
+    .replace(/\s*s\s*\/\s*d\s*/gi, ' s/d ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+
+  // Jika user menyebut gelombang tanpa sub-huruf (mis. "gelombang 4" -> "IV"),
+  // tapi kalender hanya berisi "IV A", "IV B", "IV C", tampilkan versi grouped.
+  const isRomanOnly = /^[IVX]{1,5}$/i.test(String(waveKey || '').trim());
+  if ((!m || !m[1] || !m[2] || !m[3] || !m[4]) && isRomanOnly) {
+    const base = String(waveKey || '').trim().toUpperCase();
+    const subPattern = `${escapeRegex(base)}\\s*([A-D])\\s*\\|\\s*([^|]+)\\|\\s*([^|]+)\\|\\s*([^|]+)\\|\\s*([^\\n]*?s/d[^\\n]*)`;
+    const subRegex = new RegExp(subPattern, 'ig');
+    const found = [];
+    let mm;
+    while ((mm = subRegex.exec(combinedText))) {
+      const letter = String(mm[1] || '').toUpperCase();
+      found.push({
+        key: `${base} ${letter}`,
+        masaPendaftaran: normalizeRange(mm[2]),
+        testing: normalizeRange(mm[3]),
+        pengumuman: normalizeRange(mm[4]),
+        registrasi: normalizeRange(mm[5])
+      });
+      if (subRegex.lastIndex === mm.index) subRegex.lastIndex++;
+    }
+
+    found.sort((a, b) => (a.key > b.key ? 1 : -1));
+
+    if (found.length >= 1) {
+      const out = [];
+      out.push(`Untuk Gelombang ${base}, jadwalnya terbagi jadi:`);
+      out.push('');
+
+      for (const item of found) {
+        // Label singkat ("IV A") agar sanitizer bisa mengubah jadi header ("IV A:")
+        out.push(`- ${item.key}`);
+        out.push(`- Masa pendaftaran: ${item.masaPendaftaran}`);
+        out.push(`- Testing: ${item.testing}`);
+        out.push(`- Pengumuman: ${item.pengumuman}`);
+        out.push(`- Masa registrasi ulang: ${item.registrasi}`);
+        out.push('');
+      }
+
+      const choicesArr = found.map(f => f.key);
+      const choices =
+        choicesArr.length <= 1
+          ? (choicesArr[0] || '')
+          : `${choicesArr.slice(0, -1).join(', ')}, atau ${choicesArr[choicesArr.length - 1]}`;
+      out.push(`Kakak mau ambil ${choices}?`);
+
+      return {
+        answer: out.join('\n').trim(),
+        source: 'rag-schedule-rule-grouped'
+      };
+    }
+
+    return null;
+  }
+
   if (!m || !m[1] || !m[2] || !m[3] || !m[4]) return null;
 
-  const masaPendaftaran = String(m[1]).trim();
-  const testing = String(m[2]).trim();
-  const pengumuman = String(m[3]).trim();
-  const registrasi = String(m[4]).trim();
+  const masaPendaftaran = normalizeRange(m[1]);
+  const testing = normalizeRange(m[2]);
+  const pengumuman = normalizeRange(m[3]);
+  const registrasi = normalizeRange(m[4]);
 
   const prettyWave = waveKey === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${waveKey}`;
 

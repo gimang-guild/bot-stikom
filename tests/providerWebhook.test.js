@@ -297,6 +297,43 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('schedule shorthand: "jadwal lengkapnya 2 a" is normalized to "jadwal gelombang II A"', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'OK_JADWAL', source: 'rag-schedule-rule', contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-shorthand', text: 'jadwal lengkapnya 2 a' })
+      .expect(200);
+
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0] ? rag.query.mock.calls[0][0] : '');
+    expect(q).toMatch(/jadwal\s+gelombang\s+II\s+A/i);
+  });
+
+  test('schedule shorthand no-answer: bot replies with assist formatting (not silent)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: null, source: 'rag-no-match', contexts: [] });
+
+    provider.sendMessage.mockClear();
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-shorthand2', text: 'jadwal lengkapnya 2 a' })
+      .expect(200);
+
+    const sent = provider.sendMessage.mock.calls.map(c => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/format/i);
+    expect(sent).toMatch(/jadwal\s+gelombang/i);
+    expect(sent).toMatch(/II\s+A/i);
+  });
+
   test('post-program follow-up: "hitung total" triggers anchored RAG calculation', async () => {
     process.env.ENABLE_RAG = 'true';
 

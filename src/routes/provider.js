@@ -4000,6 +4000,33 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           ragQuestion = `Program Studi: ${programHintFromText}\n${ragQuestion}`;
         }
 
+        // UX: schedule shorthand like "jadwal lengkapnya 2 a" often omits the word "gelombang".
+        // Normalize to a concrete schedule question so RAG rules can answer.
+        try {
+          const rawText = String(text || '').trim();
+          const waveKey = parseScheduleWaveKey(rawText);
+          const wantsSchedule = /(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|pendaftaran|tanggal)/i.test(rawText);
+          const hasWaveWord = /\b(gelombang|khusus|sisipan)\b/i.test(rawText);
+          const looksLikeFeeOrDiscount = /(biaya|dpp|potongan|diskon)/i.test(rawText);
+
+          if (wantsSchedule && waveKey && !hasWaveWord && !looksLikeFeeOrDiscount) {
+            const scheduleQ = (String(waveKey).toUpperCase() === 'KHUSUS')
+              ? 'jadwal gelombang khusus'
+              : (/^SISIPAN\s+[0-9]{1,2}$/i.test(String(waveKey))
+                ? `jadwal gelombang ${String(waveKey).toLowerCase()}`
+                : `jadwal gelombang ${waveKey}`);
+
+            if (/^Program Studi:/i.test(ragQuestion)) {
+              const firstLine = String(ragQuestion).split('\n')[0];
+              ragQuestion = `${firstLine}\n${scheduleQ}`;
+            } else {
+              ragQuestion = scheduleQ;
+            }
+          }
+        } catch (e) {
+          // ignore normalization failure
+        }
+
         const ragResult = await ragQuery(ragQuestion, topK, ragOptions);
         if (ragResult.success && ragResult.answer) {
           await sendBotMessage(chatId, ragResult.answer);
@@ -4067,6 +4094,31 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
 
           return res.send({ ok: true, ragUsed: true });
+        }
+
+        // If RAG can't answer, avoid staying silent or sending a generic fallback for common shorthand.
+        try {
+          const rawText = String(text || '').trim();
+          const waveKey = parseScheduleWaveKey(rawText);
+          const wantsSchedule = /(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|pendaftaran|tanggal)/i.test(rawText);
+          if (wantsSchedule && waveKey) {
+            const pretty = String(waveKey).toUpperCase() === 'KHUSUS'
+              ? 'Khusus'
+              : (/^SISIPAN\s+[0-9]{1,2}$/i.test(String(waveKey))
+                ? `Sisipan ${String(waveKey).replace(/^SISIPAN\s+/i, '')}`
+                : String(waveKey));
+
+            await sendBotMessage(
+              chatId,
+              'Maaf kak, saya belum nangkap maksudnya.\n' +
+              'Coba tulis pakai format ini ya:\n' +
+              `- "jadwal gelombang ${pretty}"\n` +
+              `- atau "jadwal pendaftaran gelombang ${pretty}"`
+            );
+            return res.send({ ok: true, ragUsed: true, source: 'assist_rephrase_schedule' });
+          }
+        } catch (e) {
+          // ignore assist failure
         }
 
         // Hanya dihitung sebagai kegagalan bot kalau RAG aktif & ada training,

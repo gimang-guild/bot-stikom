@@ -101,7 +101,7 @@ function sanitizeWhatsappText(input) {
   // Convert the short label bullet into a header to improve readability:
   // "III A:" followed by bullets.
   const isRomanWaveLabelBullet = (line) => {
-    const m = String(line || '').match(/^\s*-\s*([IVX]{1,5})\s*([A-Z])\s*$/);
+    const m = String(line || '').match(/^\s*-\s*(?:Gelombang\s+)?([IVX]{1,5})\s*([A-Z])\s*$/i);
     if (!m) return null;
     const roman = String(m[1] || '').toUpperCase();
     const letter = String(m[2] || '').toUpperCase();
