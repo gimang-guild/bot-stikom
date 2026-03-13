@@ -600,14 +600,31 @@ function tryStructuredScheduleAnswer(question, top) {
       if (subRegex.lastIndex === mm.index) subRegex.lastIndex++;
     }
 
-    found.sort((a, b) => (a.key > b.key ? 1 : -1));
+    // Dedupe: kalender bisa muncul di banyak chunk/trainingId, sehingga match-nya berulang.
+    // Ambil versi paling lengkap per key (contoh: hindari baris yang terpotong seperti "14 AGUST").
+    const scoreRow = (row) => {
+      const s = [row.masaPendaftaran, row.testing, row.pengumuman, row.registrasi]
+        .map(v => String(v || ''))
+        .join(' | ');
+      return s.length;
+    };
 
-    if (found.length >= 1) {
+    const bestByKey = new Map();
+    for (const row of found) {
+      const key = String(row.key || '').trim();
+      if (!key) continue;
+      const prev = bestByKey.get(key);
+      if (!prev || scoreRow(row) > scoreRow(prev)) bestByKey.set(key, row);
+    }
+
+    const unique = Array.from(bestByKey.values()).sort((a, b) => (a.key > b.key ? 1 : -1));
+
+    if (unique.length >= 1) {
       const out = [];
       out.push(`Untuk Gelombang ${base}, jadwalnya terbagi jadi:`);
       out.push('');
 
-      for (const item of found) {
+      for (const item of unique) {
         // Label singkat ("IV A") agar sanitizer bisa mengubah jadi header ("IV A:")
         out.push(`- ${item.key}`);
         out.push(`- Masa pendaftaran: ${item.masaPendaftaran}`);
@@ -617,7 +634,7 @@ function tryStructuredScheduleAnswer(question, top) {
         out.push('');
       }
 
-      const choicesArr = found.map(f => f.key);
+      const choicesArr = unique.map(f => f.key);
       const choices =
         choicesArr.length <= 1
           ? (choicesArr[0] || '')

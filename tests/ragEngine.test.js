@@ -103,6 +103,24 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).toMatch(/Anda ingin informasi apa/i);
   });
 
+  test('schedule for roman-only wave is grouped and deduped (no repeated IV A/B/C blocks)', async () => {
+    const res = await query('jadwal gelombang 4');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-schedule-rule-grouped');
+
+    const answer = String(res.answer || '');
+    const count = (re) => (answer.match(re) || []).length;
+
+    expect(count(/\n-\s*IV\s+A\b/g)).toBe(1);
+    expect(count(/\n-\s*IV\s+B\b/g)).toBe(1);
+    expect(count(/\n-\s*IV\s+C\b/g)).toBe(1);
+
+    // Ensure the choices line isn't duplicated like "IV A, IV A".
+    expect(answer).not.toMatch(/IV\s+A\s*,\s*IV\s+A/i);
+    expect(answer).not.toMatch(/IV\s+B\s*,\s*IV\s+B/i);
+    expect(answer).not.toMatch(/IV\s+C\s*,\s*IV\s+C/i);
+  });
+
   test('PMB overview multi-aspect question should not be hijacked by schedule overview prompt', async () => {
     const q = 'Jelaskan informasi Penerimaan Mahasiswa Baru (PMB) ITB STIKOM Bali berdasarkan dokumen: alur pendaftaran, syarat/dokumen, jadwal (jika ada), dan kontak/kanal pendaftaran (jika ada).';
     const res = await query(q);
