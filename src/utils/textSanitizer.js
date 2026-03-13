@@ -96,6 +96,44 @@ function sanitizeWhatsappText(input) {
     lines[i] = lines[i].replace(/^\s*(\d+)[.)]\s*/g, '$1) ');
   }
 
+  // Special-case formatting: schedule blocks often come as a flat bullet list like:
+  // "- III A" then "- Masa pendaftaran: ..." etc.
+  // Convert the short label bullet into a header to improve readability:
+  // "III A:" followed by bullets.
+  const isRomanWaveLabelBullet = (line) => {
+    const m = String(line || '').match(/^\s*-\s*([IVX]{1,5})\s*([A-Z])\s*$/);
+    if (!m) return null;
+    const roman = String(m[1] || '').toUpperCase();
+    const letter = String(m[2] || '').toUpperCase();
+    // Keep conservative: only common letters.
+    if (!/^[A-D]$/.test(letter)) return null;
+    return { roman, letter };
+  };
+
+  const looksLikeDetailBullet = (line) => /^\s*-\s+.{1,120}:\s*\S+/.test(String(line || ''));
+
+  for (let i = 0; i < lines.length; i++) {
+    const label = isRomanWaveLabelBullet(lines[i]);
+    if (!label) continue;
+
+    // Look ahead: if the next few non-empty lines are detail bullets with ":",
+    // treat this as a section header.
+    let detailHits = 0;
+    let scanned = 0;
+    for (let j = i + 1; j < lines.length && scanned < 8; j++) {
+      const candidate = String(lines[j] || '').trim();
+      if (!candidate) continue;
+      scanned++;
+      if (looksLikeDetailBullet(candidate)) detailHits++;
+      // Stop early if we hit another label bullet.
+      if (isRomanWaveLabelBullet(candidate)) break;
+    }
+
+    if (detailHits >= 2) {
+      lines[i] = `${label.roman} ${label.letter}:`;
+    }
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const isListLine = /^\s*(?:[-•]|\d+[.)])\s+/.test(line);
