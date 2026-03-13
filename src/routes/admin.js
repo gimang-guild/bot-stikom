@@ -14,6 +14,7 @@ const { AnalyticsEngine } = require('../engine/analyticsEngine');
 const { ingestTrainingData } = require('../engine/ragEngine');
 const path = require('path');
 const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
+const crypto = require('crypto');
 
 // Helper: validasi field wajib
 function validateRequired(data, fields) {
@@ -27,6 +28,65 @@ function validateRequired(data, fields) {
 
 module.exports = function (provider) {
   const router = express.Router();
+
+  router.get('/stats', async (req, res, next) => {
+    try {
+      const dbUrlRaw = process.env.DATABASE_URL ? String(process.env.DATABASE_URL) : '';
+      const dbUrlHash = dbUrlRaw
+        ? crypto.createHash('sha256').update(dbUrlRaw).digest('hex').slice(0, 12)
+        : null;
+
+      let dbInfo = null;
+      if (dbUrlRaw) {
+        try {
+          const u = new URL(dbUrlRaw);
+          dbInfo = {
+            protocol: (u.protocol || '').replace(':', ''),
+            host: u.hostname || null,
+            port: u.port ? Number(u.port) : null,
+            database: u.pathname ? u.pathname.replace(/^\//, '') : null
+          };
+        } catch {
+          dbInfo = { protocol: null, host: null, port: null, database: null };
+        }
+      }
+
+      const [trainingData, sessions, chats, broadcasts] = await Promise.all([
+        prisma.trainingData.count().catch(() => null),
+        prisma.session.count().catch(() => null),
+        prisma.chat.count().catch(() => null),
+        prisma.broadcast.count().catch(() => null)
+      ]);
+
+      const latestSession = await prisma.session.findFirst({
+        orderBy: { updatedAt: 'desc' },
+        select: { chatId: true, updatedAt: true, state: true, data: true }
+      }).catch(() => null);
+
+      const messagesCount = latestSession && latestSession.data && Array.isArray(latestSession.data.messages)
+        ? latestSession.data.messages.length
+        : 0;
+
+      res.send({
+        ok: true,
+        env: process.env.NODE_ENV || 'development',
+        databaseUrlPresent: !!dbUrlRaw,
+        databaseUrlHash: dbUrlHash,
+        database: dbInfo,
+        counts: {
+          trainingData,
+          sessions,
+          chats,
+          broadcasts
+        },
+        latestSession: latestSession
+          ? { chatId: latestSession.chatId, updatedAt: latestSession.updatedAt, state: latestSession.state, messagesCount }
+          : null
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // Keywords CRUD
   router.get('/keywords', async (req, res, next) => {

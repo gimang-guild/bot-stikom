@@ -3539,6 +3539,14 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               ? `User sebelumnya: ${ctx.lastUser || ''}\nBot sebelumnya: ${ctx.lastBot || ''}`.trim()
               : (ctx.transcript || '');
             ragOptions = { conversationContext: focusedCtx, answerQuestion: answerQ };
+
+            // Cost-breakdown follow-ups are especially sensitive to OCR noise and strict similarity thresholds.
+            // If we detected a concrete pending intent (e.g., the bot asked to explain rincian biaya),
+            // relax retrieval guards to avoid falling back to generic answers.
+            if (pending && /(rincian\s+biaya|biaya\s+pendidikan|DPP|per\s+semester|registrasi|atribut|perlengkapan)/i.test(answerQ)) {
+              ragOptions.minScore = 0;
+              ragOptions.strict = false;
+            }
           } else if (isUltraShort && looksLikeWaveOnlyFollowup(trimmed)) {
             const ctx = await getConversationContext(chatId);
             const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);

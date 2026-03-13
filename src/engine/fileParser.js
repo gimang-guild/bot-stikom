@@ -11,7 +11,7 @@ class FileParser {
     try {
       // Check file size first (prevent large files from causing memory issues)
       const stats = fs.statSync(filePath);
-      const maxSize = parseInt(process.env.MAX_FILE_SIZE || String(10 * 1024 * 1024), 10); // 10MB default
+      const maxSize = parseInt(process.env.MAX_FILE_SIZE || String(15 * 1024 * 1024), 10); // 15MB default
       
       if (stats.size > maxSize) {
         throw new Error(`File terlalu besar (${(stats.size / 1024 / 1024).toFixed(2)}MB). Maksimal ${(maxSize / 1024 / 1024).toFixed(2)}MB`);
@@ -322,7 +322,7 @@ class FileParser {
     try {
       // Check file size untuk prevent memory issues
       const stats = fs.statSync(filePath);
-      const maxDocxSize = parseInt(process.env.MAX_FILE_SIZE || String(10 * 1024 * 1024), 10); // default 10MB
+      const maxDocxSize = parseInt(process.env.MAX_FILE_SIZE || String(15 * 1024 * 1024), 10); // default 15MB
       
       if (stats.size > maxDocxSize) {
         throw new Error(`DOCX file terlalu besar (${(stats.size / 1024 / 1024).toFixed(2)}MB). Maksimal ${(maxDocxSize / 1024 / 1024).toFixed(2)}MB. Silakan compress atau split file.`);
@@ -348,7 +348,7 @@ class FileParser {
           const xmlContent = zip.readAsText(docEntry);
           
           // Limit content size untuk prevent memory overflow
-          if (xmlContent.length > 10 * 1024 * 1024) { // 10MB XML limit
+          if (xmlContent.length > 15 * 1024 * 1024) { // 15MB XML limit
             throw new Error('Dokumen terlalu kompleks. Silakan gunakan file yang lebih sederhana.');
           }
           

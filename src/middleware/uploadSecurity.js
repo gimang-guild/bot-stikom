@@ -8,9 +8,9 @@ const logger = require('../logger');
 // Allowed file types untuk training data
 const ALLOWED_FILE_TYPES = (process.env.ALLOWED_FILE_TYPES || 'txt,pdf,csv,docx,xls,xlsx,jpg,jpeg,png,gif,webp').split(',').map(t => t.trim());
 
-// Max file size (default 10MB)
+// Max file size (default 15MB)
 // Bisa dioverride via env MAX_FILE_SIZE (bytes)
-const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE || String(10 * 1024 * 1024), 10); // 10MB
+const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE || String(15 * 1024 * 1024), 10); // 15MB
 
 // Mime types mapping untuk validation
 const MIME_TYPES = {
