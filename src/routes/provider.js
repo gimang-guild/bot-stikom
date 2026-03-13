@@ -2253,7 +2253,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     try {
       const pending = sessionData && sessionData.pendingScholarshipChoice ? sessionData.pendingScholarshipChoice : null;
       const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
-      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 10 : false; // 10 minutes
+      // Keep this generous: users often reply much later after reading.
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 120 : false; // 2 hours
 
       if (pending && pendingFresh) {
         const raw = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -2284,6 +2285,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Pending scholarship choice handler failed');
+    }
+
+    // Scholarship selection shorthand (even without pending state):
+    // If the user replies with a very short selection like "ranking kelas" after a long delay,
+    // expand it so RAG retrieval + structured rules have enough signal.
+    try {
+      const raw = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const isShort = raw && raw.length <= 40 && raw.split(' ').filter(Boolean).length <= 3;
+      if (isShort) {
+        if (/^(ranking|rangking|peringkat)(\s+kelas)?$/.test(raw)) {
+          text = 'beasiswa ranking kelas';
+        } else if (/^prestasi(\s+nasional)?$/.test(raw) || raw === 'nasional') {
+          text = 'beasiswa prestasi nasional';
+        } else if (/^(potongan|diskon)(\s+pendaftaran)?$/.test(raw) || raw === 'pendaftaran') {
+          text = 'potongan biaya pendaftaran';
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Scholarship shorthand expansion failed');
     }
 
     // Pending total-cost computation:
@@ -3161,7 +3181,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           // If option 4 returns the scholarship overview, persist pendingScholarshipChoice
           // so short follow-ups like "ranking" are interpreted correctly.
-          if (effectiveSelection === 4 && answerSource === 'rag-scholarship-overview') {
+          const looksLikeScholarshipOverview = /ada\s+beberapa\s+jenis\s+beasiswa/i.test(String(answer || ''));
+          if (effectiveSelection === 4 && (answerSource === 'rag-scholarship-overview' || looksLikeScholarshipOverview)) {
             try {
               const currentState = session ? session.state : 'root';
               const prevData = sessionData || {};

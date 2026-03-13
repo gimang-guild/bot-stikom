@@ -1625,6 +1625,42 @@ describe('Provider webhook', () => {
     expect(persisted && persisted.data && persisted.data.pendingScholarshipChoice && persisted.data.pendingScholarshipChoice.ts).toBeTruthy();
   });
 
+  test('scholarship follow-up still works after delayed reply (within 2 hours)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const ninetyMinutesAgo = new Date(Date.now() - 90 * 60 * 1000).toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-beasiswa-delay',
+      state: 'root',
+      data: {
+        pendingScholarshipChoice: { ts: ninetyMinutesAgo },
+        messages: []
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'DETAIL_RANKING_OK',
+      source: 'rag-scholarship-ranking-rule',
+      contexts: [{ chunk: 'RANKING' }]
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-beasiswa-delay', text: 'ranking kelas' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
+    expect(q).toMatch(/beasiswa\s+ranking\s+kelas/);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(provider.sendMessage.mock.calls[0][1] || '')).toMatch(/DETAIL_?RANKING_?OK/);
+  });
+
   test('schedule wave follow-up: accepts arabic input like "2 b" and rewrites to gelombang II B', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
