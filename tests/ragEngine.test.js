@@ -44,6 +44,36 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
   });
 
+  test('current wave question returns currently open waves (realtime by date)', async () => {
+    // 2026-04-01 in WITA (UTC+8) => 2026-04-01T04:00:00Z
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-04-01T04:00:00.000Z'));
+
+    const res = await query('sekarang gelombang berapa yang lagi buka?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-current-open-waves');
+    expect(String(res.answer || '')).toMatch(/sedang\s+buka/i);
+    expect(String(res.answer || '')).toMatch(/Gelombang\s+II\s+B/i);
+    expect(String(res.answer || '')).toMatch(/29\s+Maret\s+2026\s*[–-]\s*18\s+April\s+2026/i);
+
+    jest.useRealTimers();
+  });
+
+  test('current wave question before first window returns upcoming wave', async () => {
+    // 2025-10-10 in WITA => 2025-10-10T04:00:00Z
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2025-10-10T04:00:00.000Z'));
+
+    const res = await query('gelombang apa yang sekarang terbuka?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-current-open-waves');
+    expect(String(res.answer || '')).toMatch(/belum\s+ada\s+gelombang\s+yang\s+sedang\s+buka/i);
+    expect(String(res.answer || '')).toMatch(/Gelombang\s+Khusus/i);
+    expect(String(res.answer || '')).toMatch(/28\s+Oktober\s+2025\s*[–-]\s*27\s+Desember\s+2025/i);
+
+    jest.useRealTimers();
+  });
+
   test('wave list phrasing variants still return wave list', async () => {
     const qs = [
       'gelombang apa aja?',

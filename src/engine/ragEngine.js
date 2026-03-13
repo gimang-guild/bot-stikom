@@ -225,6 +225,220 @@ function formatWaveKeyForDisplay(waveKey) {
   return w;
 }
 
+const WITA_TZ = process.env.BOT_TIMEZONE || 'Asia/Makassar';
+
+function getTodayYmdInTimeZone(timeZone) {
+  try {
+    const dtf = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    });
+    // en-CA yields YYYY-MM-DD
+    return dtf.format(new Date());
+  } catch (e) {
+    // Fallback: local date (may differ from WITA if server TZ differs)
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+}
+
+function formatTodayId(timeZone) {
+  try {
+    return new Intl.DateTimeFormat('id-ID', { timeZone, day: '2-digit', month: 'long', year: 'numeric' }).format(new Date());
+  } catch (e) {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function parseIndonesianDateToYmd(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+
+  // Example: "28 OKTOBER 2025" or "1 FEBRUARI 2026"
+  const m = /\b(\d{1,2})\s+([A-Za-zÀ-ÿ]+)\s+(\d{4})\b/.exec(s);
+  if (!m) return null;
+
+  const day = parseInt(m[1], 10);
+  const monthName = String(m[2] || '').toLowerCase();
+  const year = parseInt(m[3], 10);
+  if (!Number.isFinite(day) || !Number.isFinite(year)) return null;
+
+  const months = {
+    januari: 1,
+    feb: 2, februari: 2,
+    mar: 3, maret: 3,
+    apr: 4, april: 4,
+    mei: 5,
+    jun: 6, juni: 6,
+    jul: 7, juli: 7,
+    agu: 8, agustus: 8,
+    sep: 9, september: 9,
+    okt: 10, oktober: 10,
+    nov: 11, november: 11,
+    des: 12, desember: 12
+  };
+
+  const month = months[monthName];
+  if (!month) return null;
+
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return `${year}-${mm}-${dd}`;
+}
+
+function parseIndonesianDateRange(raw) {
+  const s = String(raw || '').replace(/\s{2,}/g, ' ').trim();
+  if (!s) return null;
+  const parts = s.split(/\s*(?:s\s*\/\s*d|s\s*d|s\.\s*d|sd|hingga|sampai|\-)\s*/i).filter(Boolean);
+  if (parts.length < 2) return null;
+  const startYmd = parseIndonesianDateToYmd(parts[0]);
+  const endYmd = parseIndonesianDateToYmd(parts[1]);
+  if (!startYmd || !endYmd) return null;
+  return { startYmd, endYmd };
+}
+
+function compactDateRangeText(masaRaw) {
+  // Keep human-readable but shorter. Example:
+  // "29 MARET 2026 s/d 18 APRIL 2026" -> "29 Maret 2026–18 April 2026"
+  const s = String(masaRaw || '').replace(/\s{2,}/g, ' ').trim();
+  if (!s) return '';
+  const parts = s.split(/\s*(?:s\s*\/\s*d|s\s*d|s\.\s*d|sd|hingga|sampai)\s*/i).filter(Boolean);
+  if (parts.length < 2) return s;
+  const a = String(parts[0] || '').trim();
+  const b = String(parts[1] || '').trim();
+  // Title-case month words roughly by lowercasing then uppercasing first letter of each word.
+  const prettify = (v) => String(v || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(w => (w.length <= 2 ? w.toUpperCase() : (w.charAt(0).toUpperCase() + w.slice(1))))
+    .join(' ');
+  return `${prettify(a)}–${prettify(b)}`;
+}
+
+let cachedScheduleWindows = null;
+let cachedScheduleWindowsHash = null;
+
+function extractScheduleRegistrationWindowsFromIndex() {
+  const fullIndex = loadIndex();
+  if (!Array.isArray(fullIndex) || fullIndex.length === 0) return [];
+
+  try {
+    // Cache by content hash to avoid rescans.
+    const raw = fullIndex.map(i => (i && i.chunk ? String(i.chunk) : '')).join('\n');
+    const hash = crypto.createHash('sha1').update(raw.slice(0, 200000)).digest('hex');
+    if (cachedScheduleWindows && cachedScheduleWindowsHash === hash) return cachedScheduleWindows;
+
+    const lines = raw.replace(/\r\n/g, '\n').split('\n');
+    let inCalendar = false;
+    let budget = 0;
+
+    const out = [];
+    const seen = new Set();
+
+    for (const rawLine of lines) {
+      const line = String(rawLine || '').trim();
+      if (!line) continue;
+
+      if (/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(line)) {
+        inCalendar = true;
+        budget = 900;
+        continue;
+      }
+      if (!inCalendar) continue;
+      if (budget-- <= 0) break;
+
+      if (!line.includes('|')) continue;
+      const cols = line.split('|').map(c => String(c || '').trim());
+      if (cols.length < 2) continue;
+
+      const waveRaw = cols[0];
+      const masaRaw = cols[1];
+      if (!waveRaw || !masaRaw) continue;
+      if (/^GELOMBANG$/i.test(waveRaw)) continue;
+
+      const key = normalizeScheduleWaveKey(waveRaw);
+      if (!key) continue;
+
+      const range = parseIndonesianDateRange(masaRaw);
+      if (!range) continue;
+
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      out.push({
+        key,
+        display: key === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${formatWaveKeyForDisplay(key)}`,
+        masa: masaRaw.replace(/\s{2,}/g, ' ').trim(),
+        startYmd: range.startYmd,
+        endYmd: range.endYmd
+      });
+    }
+
+    // Stable order by start date then key.
+    out.sort((a, b) => (a.startYmd < b.startYmd ? -1 : a.startYmd > b.startYmd ? 1 : String(a.key).localeCompare(String(b.key))));
+
+    cachedScheduleWindows = out;
+    cachedScheduleWindowsHash = hash;
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+function tryStructuredCurrentOpenWavesAnswer(question) {
+  const q = String(question || '').trim();
+  if (!q) return null;
+  const qLower = q.toLowerCase();
+
+  // Trigger only when user explicitly asks about "now/current" waves.
+  const mentionsWave = /\bgelombang\b/i.test(qLower) || /\bgbg\b/i.test(qLower);
+  if (!mentionsWave) return null;
+
+  const asksNow = /(sekarang|saat\s+ini|hari\s+ini|lagi\s+buka|yang\s+sedang\s+buka|terbuka|dibuka|open)/i.test(qLower) ||
+    /sekarang\s+gelombang\s+berapa/i.test(qLower);
+  if (!asksNow) return null;
+
+  const windows = extractScheduleRegistrationWindowsFromIndex();
+  if (!windows || windows.length === 0) return null;
+
+  const todayYmd = getTodayYmdInTimeZone(WITA_TZ);
+  const todayPretty = formatTodayId(WITA_TZ);
+
+  const open = windows.filter(w => w.startYmd <= todayYmd && todayYmd <= w.endYmd);
+  const upcoming = windows.filter(w => w.startYmd > todayYmd);
+
+  open.sort((a, b) => (a.endYmd < b.endYmd ? -1 : a.endYmd > b.endYmd ? 1 : 0));
+  upcoming.sort((a, b) => (a.startYmd < b.startYmd ? -1 : a.startYmd > b.startYmd ? 1 : 0));
+
+  if (open.length > 0) {
+    const items = open.slice(0, 4).map(w => `${w.display} (${compactDateRangeText(w.masa)})`);
+    const more = open.length > 4 ? ` (+${open.length - 4} lainnya)` : '';
+    const line1 = `Per ${todayPretty} (WITA), gelombang yang sedang buka pendaftaran:`;
+    const line2 = `- ${items.join(' | ')}${more}`;
+    const line3 = 'Balas gelombangnya (mis. "II B" / "III A" / "Khusus"), nanti saya kirim jadwal detailnya.';
+    return { answer: [line1, line2, '', line3].join('\n'), source: 'rag-current-open-waves' };
+  }
+
+  if (upcoming.length > 0) {
+    const nextStart = upcoming[0].startYmd;
+    const next = upcoming.filter(w => w.startYmd === nextStart).slice(0, 6);
+
+    const items = next.map(w => `${w.display} (${compactDateRangeText(w.masa)})`);
+    const line1 = `Per ${todayPretty} (WITA), belum ada gelombang yang sedang buka pendaftaran.`;
+    const line2 = `Terdekat dibuka: ${items.join(' | ')}`;
+    const line3 = 'Balas gelombangnya, nanti saya kirim jadwal detailnya.';
+    return { answer: [line1, line2, '', line3].join('\n'), source: 'rag-current-open-waves' };
+  }
+
+  return null;
+}
+
 // Bersihkan beberapa frasa yang kurang nyaman dibaca user
 function cleanAnswerLanguage(answer) {
   if (!answer || typeof answer !== 'string') return answer;
@@ -1206,6 +1420,17 @@ async function query(question, topK = 3, options = null) {
     try {
       const currentQ = extractCurrentUserQuestionText(question);
       const qLower = String(currentQ || '').toLowerCase();
+
+      // If user asks which wave is open right now, answer based on today's date (WITA).
+      const currentOpen = tryStructuredCurrentOpenWavesAnswer(currentQ);
+      if (currentOpen && currentOpen.answer) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(currentOpen.answer),
+          source: currentOpen.source || 'rag-current-open-waves',
+          contexts: top
+        };
+      }
 
       const asksWaveList =
         /(\bada\s+)?\bgelombang\b\s*(berapa|apa)\b/i.test(qLower) ||
