@@ -244,24 +244,39 @@ describe('Provider webhook', () => {
       }
     };
 
-    prisma.session.findUnique.mockResolvedValue(session);
-    prisma.session.upsert.mockResolvedValue(session);
+    // Seed the stateful mocked session store.
+    sessionStore.set(session.chatId, session);
     prisma.trainingData.count.mockResolvedValue(1);
 
     // Make RAG deterministic
     const rag = require('../src/engine/ragEngine');
     rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
 
-    // biaya should anchor to chosen program
+    // biaya (generic) should ask for clarification (no RAG call)
     await request(app)
       .post('/provider/webhook')
       .send({ chatId: session.chatId, text: 'biaya' })
       .expect(200);
-    expect(rag.query).toHaveBeenCalled();
-    const biayaCall = rag.query.mock.calls.find((c) => String(c[0] || '').includes('Program Studi: Teknologi Informasi'));
-    expect(biayaCall).toBeTruthy();
+    expect(rag.query).not.toHaveBeenCalled();
+    const biayaPrompt = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(biayaPrompt).toMatch(/Mau ditanyakan biaya apa ya\?/i);
+    expect(biayaPrompt).toMatch(/Biaya cuti/i);
 
     rag.query.mockClear();
+    provider.sendMessage.mockClear();
+
+    // follow-up to the clarification: cuti should return the specific policy (no RAG)
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: session.chatId, text: 'cuti' })
+      .expect(200);
+    expect(rag.query).not.toHaveBeenCalled();
+    const cutiText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(cutiText).toMatch(/Rp\s*1\.000\.000/i);
+    expect(cutiText).toMatch(/per\s+semester/i);
+
+    rag.query.mockClear();
+    provider.sendMessage.mockClear();
 
     // kontak should try to answer (may use RAG or fallback); we verify it triggers a contact-style query when RAG enabled
     await request(app)
@@ -338,7 +353,7 @@ describe('Provider webhook', () => {
 
     await request(app)
       .post('/provider/webhook')
-      .send({ chatId: session.chatId, text: 'biaya' })
+      .send({ chatId: session.chatId, text: 'biaya pendaftaran' })
       .expect(200);
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
@@ -373,7 +388,7 @@ describe('Provider webhook', () => {
 
     await request(app)
       .post('/provider/webhook')
-      .send({ chatId: session.chatId, text: 'biaya' })
+      .send({ chatId: session.chatId, text: 'biaya pendaftaran' })
       .expect(200);
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');

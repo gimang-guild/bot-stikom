@@ -71,6 +71,23 @@ module.exports = function (provider) {
     return t.replace(/^(prodi|program\s+studi|jurusan)\s*[:\-]?\s*/i, '').trim();
   }
 
+  function parseFeeDetailChoice(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return null;
+
+    if (/\bcuti\b/.test(t)) return 'cuti';
+    if (/(\bpengembalian\b|refund|dana\s+kembali|uang\s+kembali|pembatalan|batal\s+daftar)/.test(t)) return 'refund';
+    if (/(sertifikasi|yudisium|wisuda)/.test(t)) return 'graduation_fees';
+
+    if (/(biaya\s+pendaftaran|uang\s+pendaftaran|daftar\b|registrasi\b)/.test(t)) return 'pendaftaran';
+    if (/\bdpp\b/.test(t)) return 'dpp';
+    if (/(per\s*semester|biaya\s+semester|uang\s+kuliah|ukt\b)/.test(t)) return 'semester';
+    if (/(cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/.test(t)) return 'cicilan';
+
+    if (/(ketentuan\s+biaya|aturan\s+biaya|syarat\s+biaya|berlaku\s+selama\s+masa\s+studi|masa\s+studi\s+normal)/.test(t)) return 'general_terms';
+    return null;
+  }
+
   function isProgramListQuestion(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return false;
@@ -106,6 +123,90 @@ module.exports = function (provider) {
     // If a name still contains uncertainty phrases, drop it.
     if (/tidak\s+terlihat|tidak\s+j?elas/i.test(s)) return '';
     return s;
+  }
+
+  function normalizeProgramKey(rawName) {
+    return String(rawName || '')
+      .toLowerCase()
+      .replace(/\([^\)]*\)/g, ' ') // drop parenthetical qualifiers for dedupe key
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function canonicalizeProgramLabel(rawName) {
+    const s = String(rawName || '').replace(/\s{2,}/g, ' ').trim();
+    if (!s) return '';
+    const t = s.toLowerCase();
+
+    // Targeted canonicalization to prevent double-printing the same prodi.
+    if (/manajemen\s+informatika/.test(t)) return 'Manajemen Informatika (Diploma)';
+    if (/pascasarjana|magister|\bs\s*2\b|\bs2\b/.test(t)) return 'Pascasarjana (S2)';
+
+    // Keep common S1 program labels stable.
+    if (/sistem\s+informasi/.test(t)) return 'Sistem Informasi';
+    if (/teknologi\s+informasi/.test(t)) return 'Teknologi Informasi';
+    if (/bisnis\s+digital/.test(t)) return 'Bisnis Digital';
+    if (/sistem\s+komputer/.test(t)) return 'Sistem Komputer';
+
+    return s;
+  }
+
+  function dedupeProgramLabels(labels) {
+    const out = [];
+    const seen = new Set();
+    for (const x of (labels || [])) {
+      const canon = cleanProgramName(canonicalizeProgramLabel(x));
+      if (!canon) continue;
+      const key = normalizeProgramKey(canon);
+      if (!key) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(canon);
+    }
+    return out;
+  }
+
+  function buildProgramListMessage(programsRaw, footerLine) {
+    const programs = dedupeProgramLabels(programsRaw);
+    if (!programs.length) return '';
+
+    const s1Order = ['Sistem Informasi', 'Teknologi Informasi', 'Bisnis Digital', 'Sistem Komputer'];
+    const s1 = [];
+    const nonS1 = [];
+
+    for (const p of programs) {
+      const name = String(p || '').trim();
+      if (!name) continue;
+      if (s1Order.some(k => name.toLowerCase().includes(k.toLowerCase()))) s1.push(name);
+      else nonS1.push(name);
+    }
+
+    const s1Sorted = [];
+    for (const k of s1Order) {
+      const hit = s1.find(x => x.toLowerCase().includes(k.toLowerCase()));
+      if (hit) s1Sorted.push(hit);
+    }
+
+    const s1Lines = s1Sorted.length ? s1Sorted.map(p => `- ${p}`) : ['- (tidak terdeteksi)'];
+    const nonS1Lines = nonS1.map(p => `- ${p}`);
+
+    const lines = [
+      'Program studi yang tersedia di ITB STIKOM Bali:',
+      '',
+      'S1 (Sarjana):',
+      ...s1Lines
+    ];
+
+    if (nonS1Lines.length) {
+      lines.push('', 'D3/Diploma & S2 (Pascasarjana):', ...nonS1Lines);
+    }
+
+    if (footerLine) {
+      lines.push('', String(footerLine));
+    }
+
+    return lines.join('\n').trim();
   }
 
   function extractProgramListFromBundledIndex() {
@@ -183,7 +284,8 @@ module.exports = function (provider) {
         if (final.length >= 12) break;
       }
 
-      cachedProgramList = final.length ? final : null;
+      const deduped = dedupeProgramLabels(final);
+      cachedProgramList = deduped.length ? deduped : null;
       cachedProgramListMtimeMs = mtimeMs;
       return cachedProgramList;
     } catch (e) {
@@ -428,7 +530,7 @@ module.exports = function (provider) {
     return (
       base +
       '\n\n' +
-      'Catatan (untuk pendaftaran S1 di sistem PMB kami), pilihan prodi yang tersedia adalah:\n' +
+      'Untuk pendaftaran S1 di sistem PMB kami, pilihan prodi yang tersedia adalah:\n' +
       '- Sistem Informasi\n' +
       '- Teknologi Informasi\n' +
       '- Bisnis Digital\n' +
@@ -492,7 +594,7 @@ module.exports = function (provider) {
     const probes = [
       {
         key: 'D3_MI',
-        label: 'Manajemen Informatika (D3/Diploma)',
+        label: 'Manajemen Informatika (Diploma)',
         probe: 'PROGRAM STUDI MANAJEMEN INFORMATIKA',
         re: /(PROGRAM\s*STUDI\s*)?MANAJEMEN\s*INFORMATIKA|MANAJEMENINFORMATIKA|INFORMATIC\s*DIPLOMA/i
       },
@@ -2981,37 +3083,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               if (HAS_BUNDLED_RAG_INDEX) {
                 const programs = extractProgramListFromBundledIndex();
                 if (programs && programs.length) {
-                  const s1Order = ['Sistem Informasi', 'Teknologi Informasi', 'Bisnis Digital', 'Sistem Komputer'];
-                  const s1 = [];
-                  const nonS1 = [];
-                  for (const p of programs) {
-                    const name = String(p || '').trim();
-                    if (!name) continue;
-                    if (s1Order.some(k => name.toLowerCase().includes(k.toLowerCase()))) s1.push(name);
-                    else nonS1.push(name);
-                  }
-
-                  // Ensure stable S1 ordering
-                  const s1Sorted = [];
-                  for (const k of s1Order) {
-                    const hit = s1.find(x => x.toLowerCase().includes(k.toLowerCase()));
-                    if (hit) s1Sorted.push(hit);
-                  }
-                  const s1Lines = s1Sorted.map(p => `- ${p}`);
-                  const nonS1Lines = nonS1.map(p => `- ${p}`);
-
-                  let msg =
-                    'Program studi yang tersedia:\n\n' +
-                    'S1 (Sarjana)\n' +
-                    (s1Lines.length ? s1Lines.join('\n') : '- (tidak terdeteksi)');
-
-                  if (nonS1Lines.length) {
-                    msg += '\n\nD3/Diploma atau S2/Pascasarjana\n' + nonS1Lines.join('\n');
-                  }
-
-                  msg +=
-                    '\n\nKalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
-                  answer = msg;
+                  const footer =
+                    'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+                  const msg = buildProgramListMessage(programs, footer);
+                  if (msg) answer = msg;
                 }
               }
 
@@ -3094,9 +3169,109 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.stage === 'done') {
         const flow = sessionData.registrationFlow;
         const program = flow && flow.program ? String(flow.program) : (sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+        const pendingFee = sessionData && sessionData.pendingFeeDetail ? sessionData.pendingFeeDetail : null;
+        const pendingFeeTs = pendingFee && pendingFee.ts ? new Date(pendingFee.ts) : null;
+        const pendingFeeFresh = pendingFeeTs && !Number.isNaN(pendingFeeTs.getTime()) ? ((now - pendingFeeTs) / (1000 * 60)) <= 30 : false; // 30 minutes
         const wantsTotal = isTotalCostRequest(trimmed);
         const choice = parseRegistrationInfoChoice(trimmed);
         const keywordOnly = /^(alur|biaya|kontak)$/i.test(trimmed);
+
+        // If we previously asked the user to clarify which "biaya" they mean, answer only the chosen topic.
+        if (flow && flow.degree === 'S1' && program && pendingFeeFresh) {
+          const feeChoice = parseFeeDetailChoice(trimmed);
+          const looksLikeDifferentTopic = /\b(jadwal|syarat|dokumen|kontak|alur|beasiswa|akreditasi|fasilitas|karier|karir|lulusan)\b/i.test(trimmed);
+
+          if (feeChoice && !looksLikeDifferentTopic) {
+            // Clear pending flag.
+            try {
+              const currentState = session ? session.state : 'root';
+              const newData = { ...sessionData };
+              delete newData.pendingFeeDetail;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFeeDetail');
+            }
+
+            if (feeChoice === 'cuti') {
+              await sendBotMessage(chatId, 'Untuk mahasiswa cuti: dikenakan biaya Rp 1.000.000 per semester.');
+              return res.send({ ok: true, source: 'registration_followup_fee_detail', choice: 'cuti', degree: 'S1', program });
+            }
+
+            if (feeChoice === 'graduation_fees') {
+              await sendBotMessage(chatId, 'Biaya sertifikasi, yudisium, dan wisuda: akan ditentukan kemudian (nominalnya belum ditetapkan di dokumen).');
+              return res.send({ ok: true, source: 'registration_followup_fee_detail', choice: 'graduation_fees', degree: 'S1', program });
+            }
+
+            if (feeChoice === 'refund') {
+              await sendBotMessage(
+                chatId,
+                'Ketentuan pengembalian dana/biaya yang sudah dibayar:\n' +
+                  '- Biaya yang sudah dibayar tidak dapat dikembalikan.\n' +
+                  '- Pengecualian: jika diterima di PTN di bawah Kementerian Pendidikan dan Kebudayaan melalui jalur SNMPTN atau SBMPTN (tidak termasuk jalur Mandiri, Politeknik, D3, dan Eksekutif).\n' +
+                  '- Pengurusan pengambilan biaya dilayani maksimal 21 hari (di salah satu ketentuan tertulis 21 hari kerja).'
+              );
+              return res.send({ ok: true, source: 'registration_followup_fee_detail', choice: 'refund', degree: 'S1', program });
+            }
+
+            if (feeChoice === 'general_terms') {
+              await sendBotMessage(
+                chatId,
+                'Ketentuan umum biaya:\n' +
+                  '- Biaya berlaku selama masa studi normal (4 tahun) dan tidak berubah kecuali ada kejadian luar biasa di bidang moneter.\n' +
+                  '- Jika melebihi masa studi normal, berlaku biaya tahun berikutnya.'
+              );
+              return res.send({ ok: true, source: 'registration_followup_fee_detail', choice: 'general_terms', degree: 'S1', program });
+            }
+
+            // For pendaftaran/DPP/semester/cicilan, answer via anchored RAG.
+            if (isRagEnabled()) {
+              const trainingCount = await prisma.trainingData.count().catch(() => 0);
+              if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+                const topicLabel = feeChoice === 'pendaftaran'
+                  ? 'biaya pendaftaran'
+                  : feeChoice === 'dpp'
+                    ? 'DPP'
+                    : feeChoice === 'semester'
+                      ? 'biaya per semester'
+                      : 'skema cicilan/pembayaran';
+                const q = `Program Studi: ${program}\nJelaskan ${topicLabel} yang tertulis di dokumen (sebutkan nominal dan ketentuan terkait jika ada).`;
+                const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+                if (ragResult && ragResult.success && ragResult.answer) {
+                  await sendBotMessage(chatId, ragResult.answer);
+                  return res.send({ ok: true, source: 'registration_followup_fee_detail_rag', choice: feeChoice, degree: 'S1', program });
+                }
+              }
+            }
+
+            await sendBotMessage(
+              chatId,
+              `Saya bisa bantu cek untuk Prodi ${program}, tapi saya perlu konteks dokumennya dulu.\n` +
+                'Coba balas: pendaftaran / DPP / per semester / cicilan.'
+            );
+            return res.send({ ok: true, source: 'registration_followup_fee_detail_fallback', choice: feeChoice, degree: 'S1', program });
+          }
+
+          // If user asked a different topic, clear pending and fall through.
+          if (looksLikeDifferentTopic) {
+            try {
+              const currentState = session ? session.state : 'root';
+              const newData = { ...sessionData };
+              delete newData.pendingFeeDetail;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFeeDetail (different topic)');
+            }
+          }
+        }
 
         if (flow && flow.degree === 'S1' && program && wantsTotal) {
           const answer = await answerTotalCostForS1Program(chatId, program, trimmed);
@@ -3188,6 +3363,38 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
 
           if (choice === 'biaya') {
+            // If user just says "biaya" (too broad), ask a clarifying question instead of returning a generic RAG answer.
+            // This prevents irrelevant policy bullets (cuti/refund/wisuda) from showing up unless asked.
+            const isGenericBiaya = /^biaya[\s\?\!\.]*$/i.test(trimmed);
+            if (isGenericBiaya) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...sessionData, pendingFeeDetail: { ts: new Date().toISOString(), program } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeDetail');
+              }
+
+              await sendBotMessage(
+                chatId,
+                `Siap, untuk Prodi ${program}.\n` +
+                  'Mau ditanyakan biaya apa ya?\n' +
+                  '- Biaya pendaftaran\n' +
+                  '- DPP\n' +
+                  '- Biaya per semester\n' +
+                  '- Skema cicilan/pembayaran\n' +
+                  '- Biaya cuti\n' +
+                  '- Pengembalian dana\n' +
+                  '- Biaya sertifikasi/yudisium/wisuda\n\n' +
+                  'Balas misalnya: "biaya pendaftaran" atau "biaya cuti".'
+              );
+              return res.send({ ok: true, source: 'registration_followup_fee_clarify', degree: 'S1', program });
+            }
+
             let answer = null;
             if (isRagEnabled()) {
               const trainingCount = await prisma.trainingData.count().catch(() => 0);
@@ -3200,12 +3407,15 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
 
             if (!answer) {
-              answer = `Baik, untuk S1 Program Studi ${program}.\n` +
-                'Agar saya jawab tepat, mau ditanyakan bagian biaya yang mana?\n' +
+              answer = `Siap, untuk Prodi ${program}.\n` +
+                'Mau ditanyakan biaya yang mana?\n' +
                 '- Biaya pendaftaran\n' +
                 '- DPP\n' +
                 '- Biaya per semester\n' +
-                '- Skema cicilan/pembayaran';
+                '- Skema cicilan/pembayaran\n' +
+                '- Biaya cuti\n' +
+                '- Pengembalian dana\n' +
+                '- Biaya sertifikasi/yudisium/wisuda';
             }
 
             await sendBotMessage(chatId, answer);
@@ -3548,14 +3758,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (isProgramListQuestion(text) && HAS_BUNDLED_RAG_INDEX) {
           const programs = extractProgramListFromBundledIndex();
           if (programs && programs.length) {
-            const lines = [
-              'Berikut daftar program studi yang tersedia di ITB STIKOM Bali:',
-              '',
-              ...programs.map(p => `- ${p}`),
-              '',
-              'Kakak mau info lebih detail untuk prodi yang mana?'
-            ].join('\n');
-            await sendBotMessage(chatId, lines);
+            const msg = buildProgramListMessage(programs, 'Kakak mau info lebih detail untuk prodi yang mana?');
+            await sendBotMessage(chatId, msg || 'Kakak mau info lebih detail untuk prodi yang mana?');
 
             // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
             try {
