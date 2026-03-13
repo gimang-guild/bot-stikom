@@ -2245,6 +2245,45 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Pending followup choice handler failed');
     }
 
+    // Pending scholarship kind selection:
+    // After the bot shows a scholarship overview and asks the user to reply "ranking" / "prestasi nasional" / "potongan pendaftaran",
+    // interpret short one-word replies as a follow-up selection instead of a new unrelated question.
+    try {
+      const pending = sessionData && sessionData.pendingScholarshipChoice ? sessionData.pendingScholarshipChoice : null;
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 10 : false; // 10 minutes
+
+      if (pending && pendingFresh) {
+        const raw = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+        let expanded = null;
+        if (/^(beasiswa\s+)?(ranking|rangking|peringkat)(\s+kelas)?$/.test(raw)) {
+          expanded = 'beasiswa ranking kelas';
+        } else if (/^(beasiswa\s+)?prestasi(\s+nasional)?$/.test(raw) || raw === 'nasional' || raw === 'prestasi nasional') {
+          expanded = 'beasiswa prestasi nasional';
+        } else if (/^(potongan|diskon)(\s+pendaftaran)?$/.test(raw) || raw === 'potongan pendaftaran' || raw === 'pendaftaran') {
+          expanded = 'potongan biaya pendaftaran';
+        }
+
+        if (expanded) {
+          // Clear pending flag and rewrite inbound text for the normal flow below.
+          const currentState = session ? session.state : 'root';
+          const clearedData = { ...(sessionData || {}) };
+          delete clearedData.pendingScholarshipChoice;
+
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: clearedData },
+            update: { state: currentState, data: clearedData }
+          });
+
+          text = expanded;
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending scholarship choice handler failed');
+    }
+
     // Pending total-cost computation:
     // If user previously asked to calculate total, and the bot asked for gelombang,
     // then a reply like "Gelombang 1" should trigger the computation instead of starting a new menu.
@@ -4072,6 +4111,22 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
           } catch (e) {
             logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave');
+          }
+
+          // If the answer is a scholarship overview prompt, persist a pending state so replies like "ranking" are understood.
+          try {
+            if (ragResult && ragResult.source === 'rag-scholarship-overview') {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingScholarshipChoice: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScholarshipChoice');
           }
 
           // Persist last known program hint to reduce drift on short follow-ups.

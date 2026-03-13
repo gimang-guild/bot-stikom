@@ -1741,6 +1741,68 @@ describe('Provider webhook', () => {
     expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Menu\s+PMB/i);
   });
 
+  test('scholarship overview persists pendingScholarshipChoice; follow-up "ranking" is expanded and answered', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // First: user asks general scholarship question -> overview
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-scholarship',
+      state: 'root',
+      data: { messages: [] }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query
+      .mockResolvedValueOnce({
+        success: true,
+        answer: 'OVERVIEW_OK',
+        source: 'rag-scholarship-overview',
+        contexts: [{ chunk: 'BEASISWA' }]
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        answer: 'RANKING_OK',
+        source: 'rag-scholarship-ranking-rule',
+        contexts: [{ chunk: 'RANKING' }]
+      });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-scholarship', text: 'saya mau tau beasiswa apa saja yang ada' })
+      .expect(200);
+
+    expect(provider.sendMessage).toHaveBeenCalled();
+    expect(String(provider.sendMessage.mock.calls.map((c) => c[1]).join('\n'))).toContain('OVERVIEW_OK');
+
+    // Ensure pendingScholarshipChoice got persisted.
+    const upserts1 = prisma.session.upsert.mock.calls
+      .map((c) => (c && c[0] && c[0].update && c[0].update.data ? c[0].update.data : null))
+      .filter(Boolean);
+    expect(upserts1.some((d) => d.pendingScholarshipChoice && d.pendingScholarshipChoice.ts)).toBe(true);
+
+    // Second: user replies with one word selection "ranking".
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-scholarship',
+      state: 'root',
+      data: { pendingScholarshipChoice: { ts: new Date().toISOString() }, messages: [] }
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-scholarship', text: 'ranking' })
+      .expect(200);
+
+    // It should expand into a concrete scholarship question.
+    expect(rag.query).toHaveBeenCalledTimes(2);
+    const q2 = String(rag.query.mock.calls[1][0] || '').toLowerCase();
+    expect(q2).toMatch(/beasiswa/);
+    expect(q2).toMatch(/ranking/);
+
+    const allSent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(allSent).toContain('RANKING_OK');
+  });
+
   test('handles numeric menu option 7 by offering handover', async () => {
     const nowIso = new Date().toISOString();
     prisma.session.findUnique.mockResolvedValueOnce({

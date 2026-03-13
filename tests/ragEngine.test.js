@@ -168,4 +168,12 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).toMatch(/prestasi\s+nasional/);
     expect(answer).toMatch(/potongan\s+biaya\s+pendaftaran/);
   });
+
+  test('short reply "ranking" returns ranking scholarship explanation (not generic fallback)', async () => {
+    const res = await query('ranking');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-scholarship-ranking-rule');
+    expect(String(res.answer || '')).toMatch(/ranking\s+di\s+kelas/i);
+    expect(String(res.answer || '')).toMatch(/potongan\s+dpp/i);
+  });
 });

@@ -1211,6 +1211,7 @@ function buildExtendedContextForQuestion(question, top) {
 function tryStructuredScholarshipAnswer(question, contextText) {
   if (!question || !contextText) return null;
   const q = String(question).toLowerCase();
+  const qTrim = q.replace(/\s+/g, ' ').trim();
   const asksSchoolCertainMeaning = /(sekolah\s+tertentu|sesuai\s+daftar\s+sekolah|masuk\s+daftar\s+sekolah)/i.test(q);
   const asksSchoolList = /(daftar\s+sekolah|lampiran\s+sekolah|sekolah\s+apa\s+aja|sekolah\s+apa\s+saja|sekolah[\s\S]{0,40}\bdaftar\b|sekolah[\s\S]{0,40}\blampiran\b)/i.test(q);
   if (!/(beasiswa|prestasi|juara|rangking|ranking|peringkat|potongan)/i.test(q) && !asksSchoolCertainMeaning && !asksSchoolList) return null;
@@ -1296,7 +1297,10 @@ function tryStructuredScholarshipAnswer(question, contextText) {
 
   // Ranking kelas (beasiswa rangking) — should be answerable without OpenAI.
   // Also handle follow-up like "apa maksud sekolah tertentu?" as long as context indicates ranking scholarship.
-  const asksRanking = /(rangking|ranking|peringkat)/i.test(q) && /(kelas|semester|rapor|raport|kelas\s*xii|xii)/i.test(q);
+  const isTypeOnlyRanking = /^(beasiswa\s+)?(rangking|ranking|peringkat)(\s+kelas)?$/.test(qTrim);
+  const asksRanking =
+    isTypeOnlyRanking ||
+    (/(rangking|ranking|peringkat)/i.test(q) && /(kelas|semester|rapor|raport|kelas\s*xii|xii)/i.test(q));
   if (asksRanking || asksSchoolCertainMeaning) {
     let normalized = text.replace(/\s+/g, ' ');
     let lower = normalized.toLowerCase();
