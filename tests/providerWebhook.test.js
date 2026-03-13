@@ -1558,6 +1558,73 @@ describe('Provider webhook', () => {
     expect(upserts.some((d) => d && d.lastProgramHint === 'Teknologi Informasi')).toBe(true);
   });
 
+  test('menu 4 (Beasiswa): returns scholarship overview and persists pendingScholarshipChoice', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-beasiswa-menu',
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        numericMenuShownAt: nowIso,
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Silakan pilih informasi berikut:\n' +
+              '1) Informasi Penerimaan Mahasiswa Baru (PMB)\n' +
+              '2) Program Studi & Akreditasi\n' +
+              '3) Biaya Pendidikan & Skema Pembayaran\n' +
+              '4) Beasiswa yang Tersedia\n' +
+              '5) Fasilitas & Lingkungan Kampus\n' +
+              '6) Prospek Karier Lulusan\n\n' +
+              'Silakan ketik angka yang diinginkan.',
+            at: nowIso
+          }
+        ]
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer:
+        'Ada beberapa jenis beasiswa yang tersedia. Silakan pilih salah satu:\n' +
+        '- Ranking kelas\n' +
+        '- Prestasi nasional\n' +
+        '- Potongan biaya pendaftaran\n\n' +
+        'Balas saja: ranking / prestasi nasional / potongan pendaftaran',
+      source: 'rag-scholarship-overview',
+      contexts: [{ chunk: 'BEASISWA' }]
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-beasiswa-menu', text: '4' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('numeric_menu');
+    expect(res.body.selection).toBe(4);
+
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
+    expect(q).toMatch(/beasiswa/);
+    expect(q).toMatch(/apa\s+saja/);
+    // The menu prompt should not contain the keyword that triggers the discount rule.
+    expect(q).not.toMatch(/potongan\b/);
+
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    const msg = String(provider.sendMessage.mock.calls[0][1] || '');
+    expect(msg).toMatch(/jenis\s+beasiswa/i);
+    expect(msg).toMatch(/ranking/i);
+
+    const persisted = sessionStore.get('user-beasiswa-menu');
+    expect(persisted && persisted.data && persisted.data.pendingScholarshipChoice && persisted.data.pendingScholarshipChoice.ts).toBeTruthy();
+  });
+
   test('schedule wave follow-up: accepts arabic input like "2 b" and rewrites to gelombang II B', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);

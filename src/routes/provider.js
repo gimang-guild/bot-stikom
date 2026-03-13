@@ -685,7 +685,9 @@ module.exports = function (provider) {
     },
     4: {
       label: 'Beasiswa yang Tersedia',
-      ragQuestion: 'Jelaskan beasiswa/potongan yang tersedia di ITB STIKOM Bali (misalnya potongan DPP/potongan per gelombang) dan syarat singkatnya (jika ada).'
+      // Keep this as an overview question and avoid the keyword "potongan"
+      // so it doesn't get routed to the enrollment-discount rule.
+      ragQuestion: 'Saya mau tau tentang beasiswa apa saja yang ada di ITB STIKOM Bali.'
     },
     5: {
       label: 'Fasilitas & Lingkungan Kampus',
@@ -3034,6 +3036,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           // Prefer RAG if enabled/training exists.
           let answer = null;
+          let answerSource = null;
           if (isRagEnabled()) {
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
@@ -3041,6 +3044,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               const ragResult = await ragQuery(menu.ragQuestion, topK, { answerQuestion: menu.ragQuestion, minScore: 0 });
               if (ragResult && ragResult.success && ragResult.answer && contextsLookRelevantForMenu(effectiveSelection, ragResult.contexts)) {
                 answer = ragResult.answer;
+                answerSource = ragResult.source || null;
               }
             }
           }
@@ -3154,6 +3158,30 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
 
           await sendBotMessage(chatId, answer);
+
+          // If option 4 returns the scholarship overview, persist pendingScholarshipChoice
+          // so short follow-ups like "ranking" are interpreted correctly.
+          if (effectiveSelection === 4 && answerSource === 'rag-scholarship-overview') {
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = {
+                ...prevData,
+                lastNumericMenuSelection: selection,
+                lastNumericMenuLabel: welcomeLabel || (menu && menu.label ? menu.label : 'Beasiswa yang Tersedia'),
+                lastNumericMenuEffectiveSelection: effectiveSelection,
+                pendingScholarshipChoice: { ts: new Date().toISOString() }
+              };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScholarshipChoice (numeric menu)');
+            }
+          }
+
           return res.send({ ok: true, source: 'numeric_menu', selection });
         }
       }
