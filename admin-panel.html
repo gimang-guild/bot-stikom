@@ -2594,11 +2594,11 @@
 
       console.log('[Training] Selected file:', file.name, 'Type:', file.type, 'Size:', file.size);
 
-      // Validate file size (10MB - sesuai default MAX_FILE_SIZE)
-      const maxSize = 10 * 1024 * 1024; // 10MB
+      // Validate file size (15MB - sesuai default MAX_FILE_SIZE)
+      const maxSize = 15 * 1024 * 1024; // 15MB
       if (file.size > maxSize) {
         console.warn('[Training] File too large:', file.size, 'bytes');
-        showAlert(`❌ Ukuran file maksimal 10MB (file Anda: ${(file.size / 1024 / 1024).toFixed(2)}MB). Silakan compress atau split file.`, 'error');
+        showAlert(`❌ Ukuran file maksimal 15MB (file Anda: ${(file.size / 1024 / 1024).toFixed(2)}MB). Silakan compress atau split file.`, 'error');
         return;
       }
 

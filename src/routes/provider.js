@@ -38,6 +38,12 @@ module.exports = function (provider) {
     return v === 'true' || v === '1' || v === 'yes' || v === 'y' || v === 'on';
   }
 
+  function isRagEnabled() {
+    // Default behavior: if ENABLE_RAG is not set, follow ENABLE_AI.
+    // This avoids production silently falling back when AI is enabled but ENABLE_RAG was omitted.
+    return envFlag('ENABLE_RAG', envFlag('ENABLE_AI', false));
+  }
+
   function isProgramListQuestion(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return false;
@@ -1323,7 +1329,7 @@ module.exports = function (provider) {
     if (!programLabel) return null;
 
     // Try RAG first (best chance to compute from official components/totals).
-    if (envFlag('ENABLE_RAG', false)) {
+    if (isRagEnabled()) {
       const trainingCount = await prisma.trainingData.count().catch(() => 0);
       if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
         const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -1468,6 +1474,22 @@ module.exports = function (provider) {
       if (code === 'sk') return 'Sistem Komputer';
     }
 
+    // Loose code parsing (SI/TI/BD/SK) for cost/registration questions.
+    // Example: "biaya pendaftaran si" or "rincian biaya si".
+    // Keep conservative to avoid treating the Indonesian particle "si" as a program.
+    const hasProgramContext = /\b(biaya|pendaftaran|registrasi|rincian|detail|dpp|semester|gelombang|kuliah|uang\s+kuliah)\b/i.test(t) ||
+      /\b(program\s+studi|prodi|jurusan)\b/i.test(t);
+    if (hasProgramContext) {
+      const loose = /\b(ti|si|bd|sk)\b/i.exec(t);
+      if (loose && loose[1]) {
+        const code = loose[1].toLowerCase();
+        if (code === 'ti') return 'Teknologi Informasi';
+        if (code === 'si') return 'Sistem Informasi';
+        if (code === 'bd') return 'Bisnis Digital';
+        if (code === 'sk') return 'Sistem Komputer';
+      }
+    }
+
     return null;
   }
 
@@ -1520,6 +1542,20 @@ module.exports = function (provider) {
       if (c === 'si') found.add('Sistem Informasi');
       if (c === 'bd') found.add('Bisnis Digital');
       if (c === 'sk') found.add('Sistem Komputer');
+    }
+
+    // Loose code parsing for cost/registration context (see extractProgramHint).
+    const hasProgramContext = /\b(biaya|pendaftaran|registrasi|rincian|detail|dpp|semester|gelombang|kuliah|uang\s+kuliah)\b/i.test(t) ||
+      /\b(program\s+studi|prodi|jurusan)\b/i.test(t);
+    if (hasProgramContext) {
+      const loose = /\b(ti|si|bd|sk)\b/i.exec(t);
+      if (loose && loose[1]) {
+        const c = String(loose[1]).toLowerCase();
+        if (c === 'ti') found.add('Teknologi Informasi');
+        if (c === 'si') found.add('Sistem Informasi');
+        if (c === 'bd') found.add('Bisnis Digital');
+        if (c === 'sk') found.add('Sistem Komputer');
+      }
     }
 
     if (found.size === 1) return Array.from(found)[0];
@@ -2060,7 +2096,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             update: { state: currentState, data: clearedData }
           });
 
-          if (process.env.ENABLE_RAG === 'true') {
+          if (isRagEnabled()) {
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -2154,7 +2190,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
 
           // No deterministic breakdown found; fall back to anchored RAG to compute using history.
-          if (process.env.ENABLE_RAG === 'true') {
+          if (isRagEnabled()) {
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const program =
@@ -2279,7 +2315,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               let biayaAnswer = null;
               let discountAnswer = null;
 
-              if (process.env.ENABLE_RAG === 'true') {
+              if (isRagEnabled()) {
                 const trainingCount = await prisma.trainingData.count().catch(() => 0);
                 if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
                   const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -2731,7 +2767,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const question = 'Berikan lokasi/alamat kampus ITB STIKOM Bali (Denpasar/Renon, Jimbaran, Abiansemal) dan kontak singkat jika ada.';
 
           let answer = null;
-          if (process.env.ENABLE_RAG === 'true') {
+          if (isRagEnabled()) {
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -2759,7 +2795,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
 
           await sendBotMessage(chatId, answer);
-          return res.send({ ok: true, source: 'numeric_menu', selection, label: welcomeLabel, ragUsed: !!(answer && process.env.ENABLE_RAG === 'true') });
+          return res.send({ ok: true, source: 'numeric_menu', selection, label: welcomeLabel, ragUsed: !!(answer && isRagEnabled()) });
         }
 
         // Backward-compatible numeric 7 still triggers handover even if labels weren't parsed.
@@ -2837,7 +2873,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           // Prefer RAG if enabled/training exists.
           let answer = null;
-          if (process.env.ENABLE_RAG === 'true') {
+          if (isRagEnabled()) {
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -2913,7 +2949,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const mentionsSk = /(sistem\s*komputer|\bsk\b)/i.test(base);
 
             // If the model says SK is not listed (or simply omits it), double-check directly from training chunks.
-            if (envFlag('ENABLE_RAG', false)) {
+            if (isRagEnabled()) {
               // Prefer deterministic list from bundled index when available (stable, complete).
               if (HAS_BUNDLED_RAG_INDEX) {
                 const programs = extractProgramListFromBundledIndex();
@@ -3060,7 +3096,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // If the message is already a specific question (not just "biaya/kontak/alur"), answer directly.
         if (flow && flow.degree === 'S1' && program && !keywordOnly && looksLikeProgramSpecificQuestion(trimmed)) {
           let answer = null;
-          if (process.env.ENABLE_RAG === 'true') {
+          if (isRagEnabled()) {
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -3102,7 +3138,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               logger.warn({ err: e.message }, '[Provider] Registration follow-up web fallback failed');
             }
 
-            if (!answer && process.env.ENABLE_RAG === 'true') {
+            if (!answer && isRagEnabled()) {
               try {
                 const trainingCount = await prisma.trainingData.count().catch(() => 0);
                 if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
@@ -3126,7 +3162,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           if (choice === 'biaya') {
             let answer = null;
-            if (process.env.ENABLE_RAG === 'true') {
+            if (isRagEnabled()) {
               const trainingCount = await prisma.trainingData.count().catch(() => 0);
               if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
                 const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -3285,7 +3321,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // If the same message already includes a specific question (e.g. biaya gelombang 1), answer directly.
         if (!isPureS1ProgramSelection(trimmed) && looksLikeProgramSpecificQuestion(trimmed)) {
           let answer = null;
-          if (process.env.ENABLE_RAG === 'true') {
+          if (isRagEnabled()) {
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
@@ -3411,7 +3447,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // RAG-powered reply: gunakan data training sebagai sumber utama
     let shouldCountAsBotFail = false;
-    if (envFlag('ENABLE_RAG', false)) {
+    if (isRagEnabled()) {
       const trainingCount = await prisma.trainingData.count().catch(() => 0);
       if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
         // Deterministic program list: avoids AI omissions for queries like "prodi/jurusan apa saja".
@@ -3446,6 +3482,15 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
         let ragQuestion = text;
         let ragOptions = null;
+
+        // Anchor initial program-specific cost/registration questions to the detected program.
+        // This prevents drift to other prodi when user uses short codes like "SI".
+        if (!ragOptions && ragQuestion === text) {
+          const programHint = extractProgramHint(text);
+          if (programHint && looksLikeProgramSpecificQuestion(text) && !/^Program Studi:/i.test(ragQuestion)) {
+            ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+          }
+        }
 
         // Follow-up handling:
         // - For ultra-short replies ("iya/ok/lanjut"), use contextual question for retrieval + answering.
@@ -3637,6 +3682,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed) };
             }
           }
+        }
+
+        // Final safety net: if the current user message itself contains a program hint (e.g. "... biaya pendaftaran SI"),
+        // make sure we keep it anchored even if follow-up heuristics rewrote ragQuestion back to the trimmed text.
+        const programHintFromText = extractProgramHint(text);
+        if (programHintFromText && looksLikeProgramSpecificQuestion(text) && !/^Program Studi:/i.test(ragQuestion)) {
+          ragQuestion = `Program Studi: ${programHintFromText}\n${ragQuestion}`;
         }
 
         const ragResult = await ragQuery(ragQuestion, topK, ragOptions);

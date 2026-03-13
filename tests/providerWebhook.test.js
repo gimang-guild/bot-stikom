@@ -143,6 +143,24 @@ describe('Provider webhook', () => {
     expect(sentTexts.join('\n')).toContain('MAIN_ANSWER');
   });
 
+  test('program code in cost question anchors to correct prodi ("biaya pendaftaran si" => Sistem Informasi)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'OK', contexts: [] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'saya ingin bertanya berapa biaya pendaftaran si?' })
+      .expect(200);
+
+    expect(provider.sendMessage).toHaveBeenCalled();
+    const firstArg = rag.query.mock.calls[0] ? String(rag.query.mock.calls[0][0] || '') : '';
+    expect(firstArg).toMatch(/Program Studi:\s*Sistem Informasi/i);
+    expect(firstArg).not.toMatch(/Program Studi:\s*Sistem Komputer/i);
+  });
+
   test('post-program follow-up: offers and handles biaya/kontak/alur keywords', async () => {
     process.env.ENABLE_RAG = 'true';
 
