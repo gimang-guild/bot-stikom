@@ -38,10 +38,16 @@ let prisma;
 describe('Provider webhook', () => {
   let app;
   let provider;
+  let sessionStore;
+  let chatStore;
 
   beforeEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
+
+    // Simple stateful stores so multi-request follow-ups behave like production.
+    sessionStore = new Map(); // chatId -> { chatId, state, data }
+    chatStore = new Map(); // chatId -> [{ direction, message, at }]
 
     provider = {
       sendMessage: jest.fn().mockResolvedValue(undefined)
@@ -50,6 +56,40 @@ describe('Provider webhook', () => {
     // Re-require after resetModules so the route picks up mocked modules.
     providerRouterFactory = require('../src/routes/provider');
     prisma = require('../src/db');
+
+    // Make mocked Prisma session behave statefully across requests.
+    prisma.session.findUnique.mockImplementation(async ({ where }) => {
+      const chatId = where && where.chatId ? String(where.chatId) : '';
+      return chatId ? (sessionStore.get(chatId) || null) : null;
+    });
+    prisma.session.upsert.mockImplementation(async ({ where, create, update }) => {
+      const chatId = where && where.chatId ? String(where.chatId) : '';
+      if (!chatId) return {};
+
+      const existing = sessionStore.get(chatId);
+      const base = existing || (create ? { ...create } : { chatId, state: 'root', data: {} });
+      const next = { ...base };
+      if (update && Object.prototype.hasOwnProperty.call(update, 'state')) next.state = update.state;
+      if (update && Object.prototype.hasOwnProperty.call(update, 'data')) next.data = update.data;
+      if (!next.chatId) next.chatId = chatId;
+
+      sessionStore.set(chatId, next);
+      return next;
+    });
+
+    // Make mocked chat log store messages so getConversationContext() works.
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.appendChatMessage.mockImplementation(async (chatId, direction, message) => {
+      const id = String(chatId || '');
+      if (!id) return;
+      const arr = chatStore.get(id) || [];
+      arr.push({ direction, message: String(message || ''), at: new Date().toISOString() });
+      chatStore.set(id, arr);
+    });
+    chatLog.getChatMessages.mockImplementation(async (chatId) => {
+      const id = String(chatId || '');
+      return id ? (chatStore.get(id) || []) : [];
+    });
 
     app = express();
     app.use(express.json());
@@ -159,6 +199,35 @@ describe('Provider webhook', () => {
     const firstArg = rag.query.mock.calls[0] ? String(rag.query.mock.calls[0][0] || '') : '';
     expect(firstArg).toMatch(/Program Studi:\s*Sistem Informasi/i);
     expect(firstArg).not.toMatch(/Program Studi:\s*Sistem Komputer/i);
+  });
+
+  test('program list follow-up: "prodi sk" is treated as Sistem Komputer selection (not SKS confusion)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // First message asks for program list; ensure bundled index path is used.
+    // We don't depend on OpenAI here.
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'OK', contexts: [] });
+
+    // Ask program list
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-prodi', text: 'prodi apa aja yang ada di stikom?' })
+      .expect(200);
+
+    // Follow-up selection
+    rag.query.mockClear();
+    provider.sendMessage.mockClear();
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-prodi', text: 'prodi sk' })
+      .expect(200);
+
+    const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentTexts).toMatch(/Prodi\s+Sistem\s+Komputer/i);
+    expect(sentTexts).toMatch(/Kakak\s+mau\s+info\s+yang\s+mana/i);
   });
 
   test('post-program follow-up: offers and handles biaya/kontak/alur keywords', async () => {

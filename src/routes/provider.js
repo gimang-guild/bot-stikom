@@ -44,6 +44,33 @@ module.exports = function (provider) {
     return envFlag('ENABLE_RAG', envFlag('ENABLE_AI', false));
   }
 
+  function lastBotAskedWhichProgram(lastBotText) {
+    const t = String(lastBotText || '').toLowerCase();
+    if (!t.trim()) return false;
+    return /info\s+lebih\s+detail[\s\S]{0,120}(prodi|program\s+studi|jurusan)[\s\S]{0,40}yang\s+mana\?/i.test(t) ||
+      /(prodi|program\s+studi|jurusan)[\s\S]{0,40}yang\s+mana\?/i.test(t);
+  }
+
+  function looksLikeProgramSelectionReply(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+    const normalized = normalizeProgramSelectionText(t);
+
+    // Common selection formats after the bot asked user to choose a prodi.
+    if (/^(si|ti|bd|sk)$/.test(normalized)) return true;
+    if (/\b(prodi|jurusan|program\s+studi)\b/i.test(t)) return true;
+    if (/\b(sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer)\b/i.test(t)) return true;
+    return false;
+  }
+
+  function normalizeProgramSelectionText(rawText) {
+    // Allow short selections like: "SK", "prodi sk", "jurusan si", etc.
+    const t = String(rawText || '').trim();
+    if (!t) return '';
+    // Strip common fillers.
+    return t.replace(/^(prodi|program\s+studi|jurusan)\s*[:\-]?\s*/i, '').trim();
+  }
+
   function isProgramListQuestion(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return false;
@@ -3450,18 +3477,100 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     if (isRagEnabled()) {
       const trainingCount = await prisma.trainingData.count().catch(() => 0);
       if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+        // If the bot just asked the user to pick a program (e.g., after sending program list)
+        // and the user replies with a short code like "prodi sk", treat it as a program selection
+        // (Sistem Komputer) instead of letting RAG interpret "SK" as "SKS".
+        try {
+          const enableContextFollowupsEarly = envFlag('ENABLE_CONTEXT_FOLLOWUPS', true);
+          const trimmedEarly = String(text || '').trim();
+          const shortEarly = trimmedEarly && trimmedEarly.length <= 40;
+          const looksLikePickEarly = looksLikeProgramSelectionReply(trimmedEarly);
+
+          const pendingSel = sessionData && sessionData.pendingProgramSelection ? sessionData.pendingProgramSelection : null;
+          const pendingTs = pendingSel && pendingSel.ts ? new Date(pendingSel.ts) : null;
+          const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 30 : false; // 30 minutes
+
+          let lastBotAsks = false;
+          if (enableContextFollowupsEarly && shortEarly && looksLikePickEarly && !pendingFresh) {
+            const ctx = await getConversationContext(chatId);
+            lastBotAsks = lastBotAskedWhichProgram(ctx && ctx.lastBot ? ctx.lastBot : '');
+          }
+
+          if (enableContextFollowupsEarly && shortEarly && looksLikePickEarly && (pendingFresh || lastBotAsks)) {
+            const normalizedPick = normalizeProgramSelectionText(trimmedEarly);
+            const programPick = extractProgramHint(normalizedPick) || extractProgramHint(trimmedEarly);
+            if (programPick) {
+              // Persist lastProgramHint and clear pending flag.
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, lastProgramHint: programPick };
+                delete newData.pendingProgramSelection;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist program selection');
+              }
+
+              // If user already asked a specific question along with the pick, answer via RAG.
+              // Otherwise ask what detail they want.
+              if (looksLikeProgramSpecificQuestion(trimmedEarly) && !/^(ti|si|bd|sk)$/i.test(normalizedPick)) {
+                const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+                const q = `Program Studi: ${programPick}\n${trimmedEarly}`;
+                const ragResult = await ragQuery(q, topK, { answerQuestion: q, minScore: 0 });
+                if (ragResult && ragResult.success && ragResult.answer) {
+                  await sendBotMessage(chatId, ragResult.answer);
+                  return res.send({ ok: true, source: 'program_pick_rag', program: programPick, ragUsed: true });
+                }
+              }
+
+              await sendBotMessage(
+                chatId,
+                `Siap, untuk Prodi ${programPick}.\n` +
+                  'Kakak mau info yang mana?\n' +
+                  '- Biaya (pendaftaran/DPP/semester/skema cicilan)\n' +
+                  '- Jadwal PMB\n' +
+                  '- Syarat & dokumen\n' +
+                  '- Kontak PMB\n\n' +
+                  'Balas misalnya: "biaya" atau "rincian biaya".'
+              );
+              return res.send({ ok: true, source: 'program_pick_prompt', program: programPick });
+            }
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Program pick follow-up handler failed');
+        }
+
         // Deterministic program list: avoids AI omissions for queries like "prodi/jurusan apa saja".
         if (isProgramListQuestion(text) && HAS_BUNDLED_RAG_INDEX) {
           const programs = extractProgramListFromBundledIndex();
           if (programs && programs.length) {
             const lines = [
-              'Program studi yang tercantum di data ITB STIKOM Bali yang saya miliki saat ini:',
+              'Berikut daftar program studi yang tersedia di ITB STIKOM Bali:',
               '',
               ...programs.map(p => `- ${p}`),
               '',
               'Kakak mau info lebih detail untuk prodi yang mana?'
             ].join('\n');
             await sendBotMessage(chatId, lines);
+
+            // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingProgramSelection: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection');
+            }
+
             return res.send({ ok: true, source: 'program_list' });
           }
         }
