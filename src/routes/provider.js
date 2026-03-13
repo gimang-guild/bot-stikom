@@ -516,26 +516,19 @@ module.exports = function (provider) {
     if (!base) return base;
 
     const t = base.toLowerCase();
-    const hasSI = /sistem\s+informasi/i.test(t);
-    const hasTI = /teknologi\s+informasi/i.test(t);
-    const hasBD = /bisnis\s+digital/i.test(t);
-    const hasSK = /sistem\s+komputer/i.test(t);
 
-    // If answer already enumerates all common S1 programs, keep as-is.
-    if (hasSI && hasTI && hasBD && hasSK) return base;
+    // If this already looks like a program-list response, don't append anything.
+    if (/program\s+studi\s+yang\s+tersedia/i.test(t)) return base;
+    if (/\bs1\s*\(sarjana\)\s*:/i.test(t)) return base;
+    if (/\bd3\s*\/\s*diploma\b/i.test(t)) return base;
 
-    // Avoid duplicating if the answer already contains a similar “pilihan prodi” section.
-    if (/pilihan\s+prodi|program\s+studi\s+s1/i.test(t)) return base;
+    const assistLine =
+      'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
 
-    return (
-      base +
-      '\n\n' +
-      'Untuk pendaftaran S1 di sistem PMB kami, pilihan prodi yang tersedia adalah:\n' +
-      '- Sistem Informasi\n' +
-      '- Teknologi Informasi\n' +
-      '- Bisnis Digital\n' +
-      '- Sistem Komputer'
-    );
+    // Avoid duplicating the exact assist line.
+    if (/sebutkan\s+prodi\s*\+\s*gelombang/i.test(t)) return base;
+
+    return base + '\n\n' + assistLine;
   }
 
   async function detectProgramsFromTrainingViaProbes(ragQueryFn) {
@@ -3758,7 +3751,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (isProgramListQuestion(text) && HAS_BUNDLED_RAG_INDEX) {
           const programs = extractProgramListFromBundledIndex();
           if (programs && programs.length) {
-            const msg = buildProgramListMessage(programs, 'Kakak mau info lebih detail untuk prodi yang mana?');
+            const msg = buildProgramListMessage(
+              programs,
+              'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.'
+            );
             await sendBotMessage(chatId, msg || 'Kakak mau info lebih detail untuk prodi yang mana?');
 
             // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
