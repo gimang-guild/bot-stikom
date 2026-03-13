@@ -1215,6 +1215,39 @@ function tryStructuredScholarshipAnswer(question, contextText) {
   const asksSchoolList = /(daftar\s+sekolah|lampiran\s+sekolah|sekolah\s+apa\s+aja|sekolah\s+apa\s+saja|sekolah[\s\S]{0,40}\bdaftar\b|sekolah[\s\S]{0,40}\blampiran\b)/i.test(q);
   if (!/(beasiswa|prestasi|juara|rangking|ranking|peringkat|potongan)/i.test(q) && !asksSchoolCertainMeaning && !asksSchoolList) return null;
 
+  // Jika user bertanya umum "beasiswa apa saja" / "jenis beasiswa", jawab dengan overview
+  // agar tidak langsung nyasar ke satu program tertentu.
+  const asksGeneralScholarshipList =
+    /(beasiswa|potongan)/i.test(q) &&
+    /(apa\s+aja|apa\s+saja|jenis|macam|daftar|info|informasi|yang\s+ada|tersedia)/i.test(q) &&
+    !/(rangking|ranking|peringkat|kelas\s*xii|kelas\s+12|rapor|raport)/i.test(q) &&
+    !/(nasional|juara|prestasi\s+nasional)/i.test(q) &&
+    !/(pendaftaran|gelombang|potongan\s+biaya\s+pendaftaran)/i.test(q) &&
+    !asksSchoolCertainMeaning &&
+    !asksSchoolList;
+
+  if (asksGeneralScholarshipList) {
+    const textLower = String(contextText || '').toLowerCase();
+    const mentionsAlumniProgram = /(alumni\s+itb\s+stikom|alumni\s+smk\s*ti)/i.test(textLower);
+
+    const lines = [];
+    lines.push('Ada beberapa jenis beasiswa/potongan yang biasanya tersedia atau ditanyakan di PMB:');
+    lines.push('');
+    lines.push('- Beasiswa ranking kelas (potongan DPP)');
+    lines.push('- Beasiswa prestasi nasional (potongan/bebas DPP)');
+    lines.push('- Potongan biaya pendaftaran (biasanya tergantung gelombang PMB)');
+    if (mentionsAlumniProgram) {
+      lines.push('- Program potongan khusus alumni tertentu (jika memenuhi ketentuan)');
+    }
+    lines.push('');
+    lines.push('Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi nasional" / "potongan pendaftaran".');
+
+    return {
+      answer: lines.join('\n'),
+      source: 'rag-scholarship-overview'
+    };
+  }
+
   const text = String(contextText);
 
   // If user asks "sekolah apa saja yang ada di daftar/lampiran", don't return a short partial list

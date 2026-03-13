@@ -157,4 +157,15 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).toMatch(/daftar\s+sekolah/i);
     expect(String(res.answer || '')).toMatch(/cukup\s+panjang/i);
   });
+
+  test('general scholarship question returns types overview first', async () => {
+    const res = await query('saya mau tau tentang beasiswa yang ada di stikom');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-scholarship-overview');
+    const answer = String(res.answer || '').toLowerCase();
+    expect(answer).toMatch(/beberapa\s+jenis/);
+    expect(answer).toMatch(/ranking/);
+    expect(answer).toMatch(/prestasi\s+nasional/);
+    expect(answer).toMatch(/potongan\s+biaya\s+pendaftaran/);
+  });
 });
