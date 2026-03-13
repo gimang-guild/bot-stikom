@@ -7,7 +7,8 @@ const {
   validateUploadRequest, 
   handleUploadResponse, 
   handleMulterError, 
-  cleanupUploadedFile 
+  cleanupUploadedFile,
+  MAX_FILE_SIZE
 } = require('../middleware/uploadSecurity');
 const { FileParser } = require('../engine/fileParser');
 const { AnalyticsEngine } = require('../engine/analyticsEngine');
@@ -70,6 +71,10 @@ module.exports = function (provider) {
       res.send({
         ok: true,
         env: process.env.NODE_ENV || 'development',
+        upload: {
+          maxFileSizeBytes: MAX_FILE_SIZE,
+          maxFileSizeMB: Number.isFinite(MAX_FILE_SIZE) ? Number((MAX_FILE_SIZE / 1024 / 1024).toFixed(2)) : null
+        },
         databaseUrlPresent: !!dbUrlRaw,
         databaseUrlHash: dbUrlHash,
         database: dbInfo,

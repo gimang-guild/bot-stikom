@@ -1,5 +1,14 @@
-// Muat konfigurasi environment dari .env
-require('dotenv').config();
+// Muat konfigurasi environment dari file env.
+// - Default: .env
+// - Production: .env.production
+// - Override: DOTENV_CONFIG_PATH
+const dotenv = require('dotenv');
+dotenv.config({
+  path: process.env.DOTENV_CONFIG_PATH ||
+    ((String(process.env.NODE_ENV || '').toLowerCase() === 'production')
+      ? '.env.production'
+      : '.env')
+});
 
 // Modul inti
 const express = require('express');
