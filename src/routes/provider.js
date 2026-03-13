@@ -1475,13 +1475,27 @@ module.exports = function (provider) {
     const t = String(lastBotText || '').replace(/\s+/g, ' ').trim();
     if (!t) return null;
 
-    // If the bot ended with a clear question about explaining a payment plan, reuse that intent.
-    if (/(skema\s+cicilan|cicilan\/?pembayaran|skema\s+pembayaran|pembayaran\s+per\s+komponen|DPP|per\s+semester)/i.test(t) && /\?\s*$/.test(t)) {
-      return 'Jelaskan skema cicilan/pembayaran per komponen (mis. DPP dan per semester) untuk Reg 1.';
+    const endsWithQuestion = /\?\s*$/.test(t);
+
+    // If the bot ended with a clear question about explaining payment installments, reuse that intent.
+    // IMPORTANT: require explicit installment/payment-plan words to avoid hijacking general "rincian biaya" offers.
+    const wantsPaymentPlan = /(skema\s+cicilan|cicilan\b|dicicil\b|skema\s+pembayaran|pembayaran\s+per\s+komponen)/i.test(t);
+    if (wantsPaymentPlan && endsWithQuestion) {
+      return 'Jelaskan skema cicilan/pembayaran per komponen (mis. DPP dan biaya per semester) untuk program yang dibahas.';
+    }
+
+    // If the bot offered to explain cost breakdown details (common after answering "biaya pendaftaran"),
+    // turn it into an explicit cost-breakdown question so RAG retrieval stays on the fee table.
+    const offeredExplain = /(mau\s+sekalian\s+saya\s+jelaskan|mau\s+saya\s+jelaskan|apakah\s+anda\s+ingin\s+saya\s+jelaskan|boleh\s+saya\s+jelaskan)/i.test(t);
+    const mentionsCostComponents = /(rincian\s+biaya|biaya\s+lainnya|komponen\s+biaya|biaya\s+pendidikan|DPP|per\s+semester|registrasi)/i.test(t);
+    if (offeredExplain && mentionsCostComponents && endsWithQuestion) {
+      return (
+        'Jelaskan rincian biaya pendidikan/biaya lainnya untuk program studi yang dibahas (minimal: biaya pendaftaran, DPP, atribut/registrasi awal, biaya pendidikan per semester, dan komponen lain yang tercantum).'
+      );
     }
 
     // Generic: if the last bot message contains "Mau saya jelaskan" or similar, assume the user wants details.
-    if (/(mau\s+saya\s+jelaskan|apakah\s+anda\s+ingin\s+saya\s+jelaskan|boleh\s+saya\s+jelaskan)/i.test(t)) {
+    if (offeredExplain) {
       return 'Tolong jelaskan lebih detail sesuai penjelasan sebelumnya.';
     }
 
@@ -3518,10 +3532,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const anchored = program ? `Program Studi: ${program}\n${answerQ}` : answerQ;
 
             ragQuestion = anchored;
-            ragOptions = {
-              conversationContext: ctx.transcript || '',
-              answerQuestion: answerQ
-            };
+            // If we have a clear pending intent from the last bot prompt, keep the context focused
+            // to the last exchange only. Full transcripts can contain other unanswered prompts
+            // (e.g., campus choice) that can hijack the follow-up.
+            const focusedCtx = pending
+              ? `User sebelumnya: ${ctx.lastUser || ''}\nBot sebelumnya: ${ctx.lastBot || ''}`.trim()
+              : (ctx.transcript || '');
+            ragOptions = { conversationContext: focusedCtx, answerQuestion: answerQ };
           } else if (isUltraShort && looksLikeWaveOnlyFollowup(trimmed)) {
             const ctx = await getConversationContext(chatId);
             const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);

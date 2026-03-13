@@ -930,6 +930,51 @@ describe('Provider webhook', () => {
     expect(upsertCall[0].update.data.pendingFollowupChoice).toBeTruthy();
   });
 
+  test('follow-up "iya tolong jelaskan" after biaya pendaftaran offer anchors to rincian biaya (not campus)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      {
+        direction: 'bot',
+        message:
+          'Untuk biaya pendaftaran Prodi Sistem Informasi (kelas reguler) T.A 2026/2027, biaya pendaftarannya Rp 500.000.\n\n' +
+          'Mau sekalian saya jelaskan juga rincian biaya lainnya (DPP, biaya per semester, dll) untuk Prodi Sistem Informasi?',
+        at: new Date(Date.now() - 10000).toISOString()
+      },
+      {
+        direction: 'user',
+        message: 'iya tolong jelaskan',
+        at: new Date(Date.now() - 1000).toISOString()
+      }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'RINCIAN_BIAYA_OK', source: 'rag', contexts: [] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'iya tolong jelaskan' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    // Ensure we call RAG with an explicit cost breakdown query, anchored to the program.
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0][0] || '');
+    expect(q).toMatch(/^Program Studi:\s*Sistem Informasi\n/i);
+    expect(q.toLowerCase()).toContain('rincian biaya');
+    expect(q.toLowerCase()).toContain('biaya pendidikan');
+
+    // Ensure the answer was sent and does not prompt campus choice.
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/RINCIAN_?BIAYA_?OK/i);
+    expect(sentText.toLowerCase()).not.toContain('denpasar');
+    expect(sentText.toLowerCase()).not.toContain('jimbaran');
+    expect(sentText.toLowerCase()).not.toContain('abiansemal');
+  });
+
   test('pending dual-offer choice "1" computes total (overrides numeric menu)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
