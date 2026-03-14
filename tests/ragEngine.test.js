@@ -225,5 +225,16 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).toMatch(/Malaysia/i);
     // Should not keep answering DNUI in this follow-up.
     expect(answer).not.toMatch(/DNUI/i);
+
+    // Ensure the main fee table rows are present (not just repeated registration fee).
+    expect(answer).toMatch(/Dana\s+Pendidikan\s+Pokok/i);
+    expect(answer).toMatch(/Rp\s*20\.000\.000/i);
+    expect(answer).toMatch(/Bahasa\s+Inggris/i);
+    expect(answer).toMatch(/Rp\s*5\.000\.000/i);
+    expect(answer).toMatch(/Ujian\/Subject/i);
+
+    // Avoid duplicated "Pendaftaran" bullets.
+    const pCount = (answer.match(/-\s*Pendaftaran\s*:/gi) || []).length;
+    expect(pCount).toBe(1);
   });
 });

@@ -1601,9 +1601,41 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
           ? /(\bHELP\b\s*UNIVERSITY|MALAYSIA)/i
           : /(\bUTB\b|UNIVERSITAS\s+TEKNOLOGI\s+BANDUNG)/i);
 
-    candidates = fullIndex
-      .map(i => (i && i.chunk ? String(i.chunk) : ''))
-      .filter(t => keyRe.test(t) && /RINCIAN\s+BIAYA\s+PENDIDIKAN/i.test(t));
+    // Prefer a stable, complete context by taking all chunks from the best-matching trainingId.
+    // This prevents partial answers when the fee table is split across chunks and avoids relying on top-K.
+    const idCounts = new Map();
+    for (const item of fullIndex) {
+      const chunk = item && item.chunk ? String(item.chunk) : '';
+      const trainingId = item && item.trainingId ? String(item.trainingId) : '';
+      if (!chunk || !trainingId) continue;
+      if (!keyRe.test(chunk)) continue;
+      const prev = idCounts.get(trainingId) || 0;
+      // Slightly boost chunks that look like the fee table header.
+      const bonus = /RINCIAN\s+BIAYA\s+PENDIDIKAN/i.test(chunk) || /No\.?\s*Jenis\s*Biaya/i.test(chunk) ? 2 : 0;
+      idCounts.set(trainingId, prev + 1 + bonus);
+    }
+
+    let bestTrainingId = null;
+    let bestScore = -1;
+    for (const [tid, score] of idCounts.entries()) {
+      if (score > bestScore) {
+        bestScore = score;
+        bestTrainingId = tid;
+      }
+    }
+
+    if (bestTrainingId) {
+      candidates = fullIndex
+        .filter(item => item && String(item.trainingId || '') === bestTrainingId)
+        .map(item => (item && item.chunk ? String(item.chunk) : ''));
+    }
+
+    // Legacy fallback: if trainingId match fails for any reason, try a direct chunk filter.
+    if (!candidates.length) {
+      candidates = fullIndex
+        .map(i => (i && i.chunk ? String(i.chunk) : ''))
+        .filter(t => keyRe.test(t) && /RINCIAN\s+BIAYA\s+PENDIDIKAN/i.test(t));
+    }
   }
 
   // Fallback: use same-trainingId chunks from retrieval top-K.
@@ -1618,7 +1650,18 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
 
   if (!candidates.length) return null;
 
-  const combined = candidates.join('\n');
+  // De-dupe identical chunk text (chunk overlap can repeat the same table rows).
+  const uniqueChunks = [];
+  const seenChunkText = new Set();
+  for (const c of candidates) {
+    const s = String(c || '').trim();
+    if (!s) continue;
+    if (seenChunkText.has(s)) continue;
+    seenChunkText.add(s);
+    uniqueChunks.push(s);
+  }
+
+  const combined = uniqueChunks.join('\n');
   if (!combined.trim()) return null;
 
   // Parse fee items from OCR-ish tables.
@@ -1697,7 +1740,16 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     const seg = [];
     for (let j = i + 1; j < tableTokens.length; j += 1) {
       const t = tableTokens[j];
-      if (isNumberStart(t)) break;
+      // OCR sometimes writes "Registrasi I" as "Registrasi" + "1" on the next line.
+      // The solitary "1" must be treated as part of timing, not a new row marker.
+      if (isNumberStart(t)) {
+        const prevTok = seg.length ? String(seg[seg.length - 1] || '') : '';
+        if (/registrasi/i.test(prevTok) && String(t).trim() === '1') {
+          seg.push(t);
+          continue;
+        }
+        break;
+      }
       seg.push(t);
     }
 
@@ -1734,10 +1786,20 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
 
   if (!items.length) return null;
 
+  // De-dupe repeated fee rows caused by chunk overlap.
+  const seenItemKey = new Set();
+  const dedupedItems = [];
+  for (const it of items) {
+    const key = `${String(it.label || '').trim().toLowerCase()}|${String(it.amount || '').trim()}|${String(it.timing || '').trim().toLowerCase()}`;
+    if (seenItemKey.has(key)) continue;
+    seenItemKey.add(key);
+    dedupedItems.push(it);
+  }
+
   // If user asked for "biaya lainnya", focus on non-registration components.
   const filteredItems = wantsOtherOnly
-    ? items.filter(x => !/\bpendaftaran\b/i.test(x.label))
-    : items;
+    ? dedupedItems.filter(x => !/\bpendaftaran\b/i.test(x.label))
+    : dedupedItems;
 
   if (!filteredItems.length) return null;
 
