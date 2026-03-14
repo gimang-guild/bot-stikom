@@ -44,6 +44,16 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
   });
 
+  test('general dual degree question lists UTB, DNUI, and HELP', async () => {
+    const res = await query('apakah ada program dual degree di stikom?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-dual-degree-list');
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/UTB/i);
+    expect(answer).toMatch(/DNUI/i);
+    expect(answer).toMatch(/HELP/i);
+  });
+
   test('current wave question returns currently open waves (realtime by date)', async () => {
     // 2026-04-01 in WITA (UTC+8) => 2026-04-01T04:00:00Z
     jest.useFakeTimers();

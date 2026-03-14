@@ -100,6 +100,8 @@ module.exports = function (provider) {
 
   let cachedProgramList = null;
   let cachedProgramListMtimeMs = 0;
+  let cachedDualDegreeList = null;
+  let cachedDualDegreeListMtimeMs = 0;
 
   function titleCaseWords(s) {
     return String(s || '')
@@ -167,7 +169,7 @@ module.exports = function (provider) {
     return out;
   }
 
-  function buildProgramListMessage(programsRaw, footerLine) {
+  function buildProgramListMessage(programsRaw, footerLine, dualDegreeLines = null) {
     const programs = dedupeProgramLabels(programsRaw);
     if (!programs.length) return '';
 
@@ -202,11 +204,53 @@ module.exports = function (provider) {
       lines.push('', 'D3/Diploma & S2 (Pascasarjana):', ...nonS1Lines);
     }
 
+    if (Array.isArray(dualDegreeLines) && dualDegreeLines.length) {
+      lines.push('', 'Program Dual Degree:', ...dualDegreeLines.map(d => `- ${d}`));
+    }
+
     if (footerLine) {
       lines.push('', String(footerLine));
     }
 
     return lines.join('\n').trim();
+  }
+
+  function extractDualDegreeListFromBundledIndex() {
+    try {
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+      if (cachedDualDegreeList && cachedDualDegreeListMtimeMs === mtimeMs) return cachedDualDegreeList;
+
+      const raw = fs.readFileSync(p, 'utf-8');
+      if (!raw || raw.length < 500) return null;
+
+      const lower = raw.toLowerCase();
+      if (!/dual\s*degree/i.test(lower)) return null;
+
+      const out = [];
+      const add = (line) => {
+        const v = String(line || '').trim();
+        if (!v) return;
+        if (out.includes(v)) return;
+        out.push(v);
+      };
+
+      // Keep a stable order for display.
+      const hasUtb = /(\bUTB\b|universitas\s+teknologi\s+bandung)/i.test(raw) && /dual\s*degree/i.test(raw);
+      const hasDnui = /(\bDNUI\b|dalian\s+neusoft)/i.test(raw) && /dual\s*degree/i.test(raw);
+      const hasHelp = /help\s+university/i.test(raw) && /dual\s*degree/i.test(raw);
+
+      if (hasUtb) add('Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB)');
+      if (hasDnui) add('Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China');
+      if (hasHelp) add('Dual Degree (International Class) dengan HELP University, Malaysia');
+
+      cachedDualDegreeList = out.length ? out : null;
+      cachedDualDegreeListMtimeMs = mtimeMs;
+      return cachedDualDegreeList;
+    } catch (e) {
+      return null;
+    }
   }
 
   function extractProgramListFromBundledIndex() {
@@ -3139,9 +3183,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               if (HAS_BUNDLED_RAG_INDEX) {
                 const programs = extractProgramListFromBundledIndex();
                 if (programs && programs.length) {
+                  const dualDegreeLines = extractDualDegreeListFromBundledIndex();
                   const footer =
                     'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
-                  const msg = buildProgramListMessage(programs, footer);
+                  const msg = buildProgramListMessage(programs, footer, dualDegreeLines);
                   if (msg) answer = msg;
                 }
               }
@@ -3167,6 +3212,12 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
                 msg +=
                   '\n\nKalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+
+                // Also mention Dual Degree if it exists in the bundled training index.
+                const dd = HAS_BUNDLED_RAG_INDEX ? extractDualDegreeListFromBundledIndex() : null;
+                if (dd && dd.length) {
+                  msg += '\n\nProgram Dual Degree:\n' + dd.map(d => `- ${d}`).join('\n');
+                }
                 answer = msg;
               } else if (answer) {
                 // Keep existing answer, but ensure the operational list is visible and avoid misleading omissions.

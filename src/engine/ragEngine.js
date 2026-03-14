@@ -133,6 +133,92 @@ function extractCurrentUserQuestionText(rawQuestion) {
   return best;
 }
 
+let cachedDualDegreePrograms = null;
+let cachedDualDegreeProgramsHash = null;
+
+function extractDualDegreeProgramsFromIndex() {
+  const fullIndex = loadIndex();
+  if (!Array.isArray(fullIndex) || fullIndex.length === 0) return [];
+
+  // Cache by content hash to avoid repeated full scans.
+  const raw = fullIndex.map(i => (i && i.chunk ? String(i.chunk) : '')).join('\n');
+  const hash = crypto.createHash('sha1').update(raw.slice(0, 220000)).digest('hex');
+  if (cachedDualDegreePrograms && cachedDualDegreeProgramsHash === hash) return cachedDualDegreePrograms;
+
+  const found = {
+    utb: false,
+    dnui: false,
+    help: false
+  };
+
+  for (const item of fullIndex) {
+    const chunk = String(item && item.chunk ? item.chunk : '');
+    if (!chunk) continue;
+    const lower = chunk.toLowerCase();
+    if (!/dual\s*degree/i.test(lower)) continue;
+
+    if (!found.utb && (/(\bUTB\b|universitas\s+teknologi\s+bandung)/i.test(chunk))) found.utb = true;
+    if (!found.dnui && (/(\bDNUI\b|dalian\s+neusoft)/i.test(chunk))) found.dnui = true;
+    if (!found.help && (/help\s+university/i.test(chunk))) found.help = true;
+
+    if (found.utb && found.dnui && found.help) break;
+  }
+
+  const programs = [];
+  if (found.utb) {
+    programs.push({
+      key: 'utb',
+      line: 'Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB)'
+    });
+  }
+  if (found.dnui) {
+    programs.push({
+      key: 'dnui',
+      line: 'Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China'
+    });
+  }
+  if (found.help) {
+    programs.push({
+      key: 'help',
+      line: 'Dual Degree (International Class) dengan HELP University, Malaysia'
+    });
+  }
+
+  cachedDualDegreePrograms = programs;
+  cachedDualDegreeProgramsHash = hash;
+  return programs;
+}
+
+function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion);
+  const q = String(currentQ || '').trim();
+  if (!q) return null;
+  const qLower = q.toLowerCase();
+
+  const mentionsDualDegree = /(dual\s*degree|double\s*degree)/i.test(qLower);
+  if (!mentionsDualDegree) return null;
+
+  // If user is asking for fees/details, let the fee breakdown rule handle it.
+  if (/(biaya|rincian|detail|berapa|dpp|pendaftaran|per\s*semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) {
+    return null;
+  }
+
+  const programs = extractDualDegreeProgramsFromIndex();
+  if (!programs || programs.length === 0) return null;
+
+  const lines = [];
+  lines.push('Ada. Di data PMB, program Dual Degree yang tercantum yaitu:');
+  lines.push('');
+  for (const p of programs) lines.push(`- ${p.line}`);
+  lines.push('');
+  lines.push('Kakak mau info Dual Degree yang mana? Balas: UTB / DNUI / HELP.');
+
+  return {
+    answer: lines.join('\n').trim(),
+    source: 'rag-dual-degree-list'
+  };
+}
+
 function toRomanUpTo12(num) {
   const n = Number(num);
   if (!Number.isFinite(n) || n <= 0 || n > 12) return null;
@@ -1645,6 +1731,17 @@ async function query(question, topK = 3, options = null) {
   try {
     const opts = (options && typeof options === 'object') ? options : {};
     const index = loadIndex();
+
+    // Deterministic rule: general questions about Dual Degree should list all available programs
+    // from the index (UTB, DNUI, HELP), without depending on top-K similarity.
+    try {
+      const dualDegree = tryStructuredDualDegreeProgramsAnswer(question);
+      if (dualDegree && dualDegree.answer) {
+        return { success: true, answer: cleanAnswerLanguage(dualDegree.answer), source: dualDegree.source, contexts: [] };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Dual-degree rule failed');
+    }
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
     if (!index || index.length === 0) {
