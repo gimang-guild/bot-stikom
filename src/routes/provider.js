@@ -2395,13 +2395,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           // If RAG cannot answer, continue below into fallback.
         } else {
+          // If the user sends a new explicit question instead of choosing 1/2,
+          // clear the pending disambiguation and proceed with normal handling.
+          // This prevents the bot from repeatedly asking the same 1/2 question and ignoring the user's new intent.
+          const raw = String(text || '').trim();
+          const looksLikeNewQuestion =
+            /\?/.test(raw) ||
+            /\b(berapa|apa|bagaimana|gimana|kapan|dimana|di\s*mana|jadwal|syarat|dokumen|kontak|biaya|pendaftaran|registrasi|dpp|semester|cicil|cicilan|prodi|program\s+studi|akreditasi|beasiswa|lokasi|alamat|fasilitas|karier|karir|lulusan)\b/i.test(raw);
+
           await prisma.session.upsert({
             where: { chatId },
             create: { chatId, state: currentState, data: clearedData },
             update: { state: currentState, data: clearedData }
           });
-          await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
-          return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
+
+          if (!looksLikeNewQuestion) {
+            await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
+            return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
+          }
+          // Otherwise, continue normal flow below.
         }
       }
     } catch (e) {

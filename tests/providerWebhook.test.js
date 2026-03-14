@@ -1208,6 +1208,52 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('pending dual-offer choice does not hijack a new explicit question (clears pending and answers via RAG)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Session includes pending follow-up choice
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user1',
+      state: 'root',
+      data: {
+        pendingFollowupChoice: { type: 'total_vs_discount', ts: new Date().toISOString() }
+      }
+    });
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      {
+        direction: 'bot',
+        message:
+          'Komponen biayanya adalah:\n\n- Pendaftaran: Rp500.000\n- DPP: Rp14.000.000\n- Jas almamater & topi: Rp750.000\n- Kaos + tas + GMTI: Rp750.000\n\nAda juga skema potongan biaya pendaftaran per gelombang.\nMau saya jelaskan juga rincian biaya total awal masuk atau skema potongan per gelombangnya?',
+        at: new Date(Date.now() - 10000).toISOString()
+      }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: 'JAWABAN_BIAYA_PENDAFTARAN', source: 'rag', contexts: [] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'berapa biaya pendaftaran prodi si?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    // Should proceed to RAG instead of re-asking 1/2.
+    expect(rag.query).toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    // Outbound sanitizer may strip underscores.
+    expect(sentText.replace(/_/g, '')).toContain('JAWABANBIAYAPENDAFTARAN');
+    expect(sentText).not.toMatch(/Mau pilih yang mana, kak\?/i);
+
+    // Ensure pending choice is cleared in session.
+    const upsertCall = prisma.session.upsert.mock.calls.find(Boolean);
+    expect(upsertCall).toBeTruthy();
+    expect(upsertCall[0].update.data.pendingFollowupChoice).toBeFalsy();
+  });
+
   test('numeric welcome menu: custom "5 Lokasi Kampus" routes to location answer (label-driven)', async () => {
     process.env.ENABLE_RAG = 'true';
 
