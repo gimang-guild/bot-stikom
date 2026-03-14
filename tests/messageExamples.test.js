@@ -64,6 +64,9 @@ describe('Message examples (real WA phrasing)', () => {
 
   test.each([
     'Halo',
+    'halo pak',
+    'halo bu',
+    'halo bang',
     'haloo',
     'halooo kak',
     'pgi min',

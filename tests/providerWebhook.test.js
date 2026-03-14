@@ -930,7 +930,10 @@ describe('Provider webhook', () => {
     'malem kak',
     'selamat malem kak',
     'met pagi',
-    'met siang kak'
+    'met siang kak',
+    'halo pak',
+    'halo bu',
+    'halo bang'
   ])('treats common greeting variant "%s" as greeting-only', async (msg) => {
     prisma.setting.findUnique
       .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
@@ -1004,6 +1007,22 @@ describe('Provider webhook', () => {
     const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
     expect(sentTexts.length).toBeGreaterThanOrEqual(2);
     expect(sentTexts.filter((t) => t === 'WELCOME_MENU').length).toBe(1);
+  });
+
+  test('greeting + addressee + question is not hijacked by welcome-only', async () => {
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null);
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Halo pak mau tanya biaya pendaftaran' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.source).not.toBe('welcome_only');
+    expect(res.body.source).not.toBe('welcome_restart');
+    const sentWelcome = provider.sendMessage.mock.calls.some((c) => c[1] === 'WELCOME_MENU');
+    expect(sentWelcome).toBe(true);
   });
 
   test('follow-up "boleh, coba hitung" sums butir 1-4 deterministically (no RPL/SKS clarifier)', async () => {

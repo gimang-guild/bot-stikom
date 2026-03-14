@@ -438,6 +438,51 @@ module.exports = function (provider) {
     return false;
   }
 
+  function isOutOfScopeNonStikomQuestion(text, sessionData) {
+    const enabled = String(process.env.ENABLE_SCOPE_GUARD || 'false').toLowerCase() === 'true';
+    if (!enabled) return false;
+
+    const tRaw = String(text || '').trim();
+    const t = tRaw.toLowerCase();
+    if (!t) return false;
+
+    // If the user is clearly in an active STIKOM flow/menu, don't block.
+    const sd = (sessionData && typeof sessionData === 'object') ? sessionData : {};
+    if (sd.numericMenuActive) return false;
+    if (sd.pendingMenuCost) return false;
+    if (sd.pendingPmbMenu) return false;
+    if (sd.registrationFlow) return false;
+    if (sd.lastNumericMenuSelection || sd.lastNumericMenuLabel || sd.lastProgramHint) return false;
+
+    // Direct STIKOM anchors.
+    const stikomAnchor = /(itb\s*stikom|stikom\s*bali|\bstikom\b|stikom-bali\.ac\.id|www\.stikom-bali\.ac\.id)/i;
+    if (stikomAnchor.test(tRaw)) return false;
+
+    // Allowed “admission + campus info” intents that commonly omit the campus name in follow-up.
+    const admissionIntent = /(pmb|penerimaan\s+mahasiswa\s+baru|pendaftaran|registrasi|gelombang|jadwal|testing|pengumuman|biaya|rincian|dpp|beasiswa|prodi|program\s+studi|jurusan|kuliah|kampus|alamat|lokasi|fasilitas|karier|akreditasi)/i;
+
+    // If the user explicitly mentions another institution/topic, block.
+    // (Keep this heuristic simple; scope guard is meant to be conservative.)
+    const otherInstitutionSignals = /(\buniversitas\b|\bkampus\b|\bpoliteknik\b|\binstitut\b|\bsekolah\b|\bsma\b|\bsmk\b)/i;
+    const otherPopularCampus = /(\bui\b|\bugm\b|\bits\b|\bunair\b|\bundip\b|\bunpad\b|\bbinus\b|\btelkom\b|\bunud\b)/i;
+
+    // If it looks like a general knowledge query with no STIKOM signals, block.
+    const generalOutsideSignals = /(cuaca|weather|politik|pemilu|presiden|bitcoin|crypto|saham|bola|sepak\s*bola|film|lagu|resep|coding|programming|bug\s+di\s+pc|laptop\s+rusak)/i;
+
+    if (generalOutsideSignals.test(tRaw)) return true;
+
+    // If mentions other campus names without STIKOM anchor, treat as out-of-scope.
+    if (otherPopularCampus.test(tRaw)) return true;
+
+    // If they say "universitas/kampus/institut" but don't mention STIKOM, require admission intent.
+    if (otherInstitutionSignals.test(tRaw) && !admissionIntent.test(tRaw)) return true;
+
+    // If there's no admission/campus intent and no STIKOM anchor, treat as out-of-scope.
+    if (!admissionIntent.test(tRaw)) return true;
+
+    return false;
+  }
+
   function looksLikeNumericWelcomeMenu(message) {
     const raw = String(message || '');
     if (!raw.trim()) return false;
@@ -881,7 +926,15 @@ module.exports = function (provider) {
 
       // Common WA shorthand: "pagi kak" / "siang min" / "malem kak".
       // Keep conservative: must be short and look like a greeting, not a full question.
-      const allowTail = new Set(['kak', 'kakak', 'admin', 'min', 'bot', 'cs']);
+      const allowTail = new Set([
+        'kak', 'kakak', 'admin', 'min', 'bot', 'cs',
+        // Common Indonesian honorifics
+        'pak', 'bapak',
+        'bu', 'ibu',
+        'bang',
+        // Common alternative spelling
+        'bng'
+      ]);
       const shortTimes = new Set(['pagi', 'pgi', 'pg', 'siang', 'siank', 'sore', 'malam', 'mlm', 'malem']);
       if (parts.length <= 3 && shortTimes.has(parts[0])) {
         if (parts.length === 1) return true;
@@ -927,7 +980,15 @@ module.exports = function (provider) {
     if (baseGreetings.includes(t)) return true;
 
     // Allow one addressee word: "halo kak", "pagi min", "assalamualaikum kak".
-    const allowTail = new Set(['kak', 'kakak', 'admin', 'min', 'bot', 'cs']);
+    const allowTail = new Set([
+      'kak', 'kakak', 'admin', 'min', 'bot', 'cs',
+      // Common Indonesian honorifics
+      'pak', 'bapak',
+      'bu', 'ibu',
+      'bang',
+      // Common alternative spelling
+      'bng'
+    ]);
     for (const g of baseGreetings) {
       if (t.startsWith(g + ' ')) {
         const tail = t.slice(g.length).trim();
@@ -944,7 +1005,7 @@ module.exports = function (provider) {
 
     // Elongated "halo" spellings.
     if (/^hal+o+$/.test(t)) return true;
-    if (/^hal+o+\s+(kak|kakak|admin|min|bot|cs)$/i.test(t)) return true;
+    if (/^hal+o+\s+(kak|kakak|admin|min|bot|cs|pak|bapak|bu|ibu|bang|bng)$/i.test(t)) return true;
 
     // Shorthand: "met pagi" / "met siang" (+ optional addressee).
     if (t === 'met pagi' || t === 'met siang' || t === 'met sore' || t === 'met malam' || t === 'met malem') return true;
@@ -2049,6 +2110,34 @@ module.exports = function (provider) {
 
       await sendBotMessage(chatId, 'Maaf, saya hanya bisa menjawab seputaran STIKOM Bali.');
       return res.send({ ok: true, source: 'out_of_scope' });
+    }
+
+    // Out-of-scope guard (non-STIKOM questions)
+    if (isOutOfScopeNonStikomQuestion(text, sessionData)) {
+      try {
+        const currentState = session ? session.state : 'root';
+        const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0 };
+        await prisma.session.upsert({
+          where: { chatId },
+          create: { chatId, state: currentState, data: newData },
+          update: { state: currentState, data: newData }
+        });
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Failed to reset flags for scope-guard message');
+      }
+
+      await prisma.chat.upsert({
+        where: { chatId },
+        create: { chatId, lastSeenAt: now },
+        update: { lastSeenAt: now }
+      });
+
+      await sendBotMessage(
+        chatId,
+        'Maaf, saya hanya bisa menjawab pertanyaan seputar ITB STIKOM Bali.\n' +
+          'Kalau pertanyaannya tentang kampus, mohon sebutkan konteksnya (mis. PMB/biaya/prodi/jadwal) atau ketik "STIKOM Bali".'
+      );
+      return res.send({ ok: true, source: 'scope_guard' });
     }
 
     // Welcome logic: jika pertama kali chat atau sudah lewat threshold jam
