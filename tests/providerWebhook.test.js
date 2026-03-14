@@ -100,6 +100,23 @@ describe('Provider webhook', () => {
     app.use('/provider', providerRouterFactory(provider));
   });
 
+  test('unhandled errors are caught and bot replies with a safe apology (not silent)', async () => {
+    // Force a runtime/DB error mid-handler.
+    prisma.chat.upsert.mockRejectedValueOnce(new Error('db down'));
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'berapa biaya pendaftaran prodi si?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('unhandled_error');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toContain('maaf');
+    expect(sentText.toLowerCase()).toContain('admin');
+  });
+
   test('faculty question: if RAG says "not in data", route uses website excerpt fallback when enabled', async () => {
     process.env.ENABLE_RAG = 'true';
     process.env.ENABLE_WEB_SEARCH_FALLBACK = 'true';

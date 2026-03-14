@@ -2054,6 +2054,10 @@ module.exports = function (provider) {
       if (lastInboundTsByChat.size > 20000) lastInboundTsByChat.clear();
     }
 
+    // Safety net: never let an unhandled runtime/DB error make the bot go silent.
+    // If anything below throws, send a brief apology + recovery instruction.
+    try {
+
     // Ambil session lebih awal untuk keperluan FSM & handover
     const session = await prisma.session.findUnique({ where: { chatId } });
     const sessionData = (session && session.data) ? session.data : {};
@@ -4489,6 +4493,20 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     }
 
     res.send({ ok: true, ragUsed: false, source: 'fallback' });
+    } catch (err) {
+      logger.error({ err: err && err.message ? err.message : String(err), stack: err && err.stack ? err.stack : undefined }, '[ProviderRoute] Unhandled webhook error');
+      try {
+        await sendBotMessage(
+          chatId,
+          'Maaf kak, sistem kami sedang kendala sehingga pesan tadi belum terbaca dengan benar.\n' +
+            'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
+            'Kalau masih sama, balas: ADMIN agar dibantu human agent.'
+        );
+      } catch (e) {
+        // swallow; sendBotMessage already logs send failures
+      }
+      return res.status(200).send({ ok: true, source: 'unhandled_error' });
+    }
   });
 
   return router;
