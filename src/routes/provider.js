@@ -460,14 +460,8 @@ module.exports = function (provider) {
       return null;
     }
 
-    // Add a compact reference for common fee basics when available (still deterministic).
-    const extras = [];
-    if (table.pendaftaran) extras.push(`- Pendaftaran: ${formatRupiah(table.pendaftaran)}`);
-    if (table.dpp) extras.push(`- DPP: ${formatRupiah(table.dpp)}`);
-    if (table.semester) extras.push(`- Biaya per semester: ${formatRupiah(table.semester)}`);
-    if (extras.length >= 2) {
-      lines.push('', 'Ringkas biaya (berdasarkan tabel di dokumen):', ...extras);
-    }
+    // Keep the answer focused: if user asked one component (pendaftaran/DPP/semester),
+    // don't append other components unless they asked for rincian/detail.
 
     return lines.join('\n').trim();
   }
