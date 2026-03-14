@@ -1574,15 +1574,21 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   const wantsOtherOnly = /\b(lainnya|selain\s+itu|yang\s+lain)\b/i.test(qLower);
 
   // Prefer explicit program anchors so this rule is deterministic even when embeddings are mocked.
+  // IMPORTANT: use the current user question first.
+  // In WhatsApp follow-ups, the full `question` string may include prior context (e.g., DNUI)
+  // which must not override the user's current intent (e.g., HELP).
   const qAllLower = String(question || '').toLowerCase();
-  const programKey =
-    /\bdnui\b|dalian\s+neusoft|university\s+of\s+information/i.test(qAllLower)
-      ? 'dnui'
-      : (/\bhelp\b|help\s+university|malaysia/i.test(qAllLower)
-        ? 'help'
-        : (/\butb\b|universitas\s+teknologi\s+bandung/i.test(qAllLower)
-          ? 'utb'
-          : null));
+  const qProgramLower = String(currentQ || '').toLowerCase();
+
+  const detectProgramKey = (textLower) => {
+    if (!textLower) return null;
+    if (/\bhelp\b|help\s+university|malaysia/i.test(textLower)) return 'help';
+    if (/\bdnui\b|dalian\s+neusoft|university\s+of\s+information/i.test(textLower)) return 'dnui';
+    if (/\butb\b|universitas\s+teknologi\s+bandung/i.test(textLower)) return 'utb';
+    return null;
+  };
+
+  const programKey = detectProgramKey(qProgramLower) || detectProgramKey(qAllLower);
 
   const fullIndex = loadIndex();
   let candidates = [];

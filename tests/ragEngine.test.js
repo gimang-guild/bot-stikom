@@ -214,4 +214,16 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).toMatch(/UTB/i);
     expect(answer).toMatch(/Dana\s+Pendidikan\s+Pokok/i);
   });
+
+  test('follow-up asking HELP after DNUI returns HELP breakdown (not DNUI)', async () => {
+    const q = 'kalo biaya pendaftaran dnui berapa?\nFollow-up: kalo biaya pendaftaran help?';
+    const res = await query(q);
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-fee-breakdown');
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/HELP/i);
+    expect(answer).toMatch(/Malaysia/i);
+    // Should not keep answering DNUI in this follow-up.
+    expect(answer).not.toMatch(/DNUI/i);
+  });
 });
