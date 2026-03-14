@@ -1946,11 +1946,44 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     out = out.replace(/Pada\s*Saat\s*Daftar/gi, 'Pada Saat Daftar');
     out = out.replace(/Menjelang\s*Perwalian/gi, 'Menjelang Perwalian');
     out = out.replace(/Kecuali\s*Reg\s*1/gi, 'Kecuali Reg 1');
+    out = out.replace(/\bReg\s*1\b/gi, 'Reg 1');
+    out = out.replace(/\bReg1\b/gi, 'Reg 1');
     out = out.replace(/Dicicil\s*Per\s*Bln/gi, 'Dicicil per bulan');
+    out = out.replace(/Dicicil\s*2\s*Kali/gi, 'Dicicil 2 kali');
+    out = out.replace(/Dicicil2Kali/gi, 'Dicicil 2 kali');
+    out = out.replace(/dicicil2kali/gi, 'dicicil 2 kali');
     out = out.replace(/s\.d\s*UTS\-?1/gi, 's/d UTS-1');
     out = out.replace(/s\/d\s*UTS\-?1/gi, 's/d UTS-1');
+    out = out.replace(/s\/d\s*UTS\b/gi, 's/d UTS');
+    out = out.replace(/s\.d\s*UTS\b/gi, 's/d UTS');
+    out = out.replace(/s\/dUTS\b/gi, 's/d UTS');
+    out = out.replace(/s\.dUTS\b/gi, 's/d UTS');
+
+    // Insert missing separators when OCR concatenates tokens.
+    out = out.replace(/Reg\s*1\s*Dicicil/gi, 'Reg 1, dicicil');
+    out = out.replace(/Reg\s*1\s*dicicil/gi, 'Reg 1, dicicil');
+    out = out.replace(/Reg\s*1Dicicil/gi, 'Reg 1, dicicil');
+    out = out.replace(/\bKecuali\s*Reg\s*1\s*,?\s*dicicil\b/gi, 'Kecuali Reg 1, dicicil');
+    out = out.replace(/\bKecuali\s*Reg\s*1\s*dicicil\b/gi, 'Kecuali Reg 1, dicicil');
+    out = out.replace(/\bReg\s*1\s*Dicicil\s*2\s*kali\b/gi, 'Reg 1, dicicil 2 kali');
+
+    // Ensure spacing around "s/d".
+    out = out.replace(/\bs\/d\s*(UTS\-?1|UTS|September)\b/gi, 's/d $1');
     out = out.replace(/s\.d\s*September/gi, 's/d September');
     out = out.replace(/s\/d\s*September/gi, 's/d September');
+
+    // Remove noisy fee-table header fragments that sometimes get concatenated into timing/label.
+    // Examples seen: "DIDIKANMAHASISWABARUKELASREGULER PROGRAMSTUDI... No.Jenis BiayaRp WaktuPembayaran"
+    out = out.replace(/DIDIKANMAHASISWABARU\S*/gi, '');
+    out = out.replace(/KELAS\s*REGULER\S*/gi, '');
+    out = out.replace(/PROGRAM\s*STUDI\S*/gi, '');
+    out = out.replace(/PROGRAMSTUDI\S*/gi, '');
+    out = out.replace(/\bT\.?A\b\s*\d{4}\s*\/?\s*\d{4}\b/gi, '');
+    out = out.replace(/\bNo\.?\s*Jenis\b[\s\S]*?Waktu\s*Pembayaran\b/gi, '');
+    out = out.replace(/\bJenis\s*Biaya\b/gi, '');
+    out = out.replace(/\bWaktu\s*Pembayaran\b/gi, '');
+    out = out.replace(/\bBiayaRp\b/gi, '');
+    out = out.replace(/\bRp\s*Waktu\b/gi, '');
 
     out = out.replace(/\s{2,}/g, ' ').trim();
     return out;
@@ -2156,13 +2189,54 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     const key = `${String(it.label || '').trim().toLowerCase()}|${String(it.amount || '').trim()}|${String(it.timing || '').trim().toLowerCase()}`;
     if (seenItemKey.has(key)) continue;
     seenItemKey.add(key);
-    dedupedItems.push(it);
+    dedupedItems.push({
+      label: normalizeFeePhrase(it.label),
+      amount: it.amount,
+      timing: normalizeFeePhrase(it.timing)
+    });
   }
+
+  // Consolidate duplicates (same label+amount) by picking the most readable timing.
+  // This removes cases like DPP appearing twice where one bullet includes table header noise.
+  const pickBestPerLabelAmount = (rows) => {
+    const groups = new Map();
+    for (const r of rows) {
+      const labelKey = String(r.label || '').trim().toLowerCase();
+      const amountKey = String(r.amount || '').trim();
+      const key = `${labelKey}|${amountKey}`;
+      const arr = groups.get(key) || [];
+      arr.push(r);
+      groups.set(key, arr);
+    }
+
+    const scoreRow = (r) => {
+      const label = String(r.label || '');
+      const timing = String(r.timing || '');
+      const text = `${label} ${timing}`.toLowerCase();
+
+      let score = 0;
+      if (timing && timing.length > 0) score += 2;
+      if (/pada\s*saat\s*daftar|dicicil|menjelang|saat\s*registrasi|awal\s*semester|semester\s*ii|s\/d\s*uts/i.test(text)) score += 3;
+      if (/programstudi|waktu\s*pembayaran|jenis\s*biaya|no\.?\s*jenis|biayarp|dilik?anmahasiswa|kelasreguler/i.test(text)) score -= 8;
+      if (/[A-Z]{12,}/.test(`${label} ${timing}`)) score -= 4;
+      if (timing.length > 120) score -= 3;
+      return score;
+    };
+
+    const out = [];
+    for (const arr of groups.values()) {
+      arr.sort((a, b) => scoreRow(b) - scoreRow(a));
+      out.push(arr[0]);
+    }
+    return out;
+  };
+
+  const consolidatedItems = pickBestPerLabelAmount(dedupedItems);
 
   // If user asked for "biaya lainnya", focus on non-registration components.
   const filteredItems = wantsOtherOnly
-    ? dedupedItems.filter(x => !/\bpendaftaran\b/i.test(x.label))
-    : dedupedItems;
+    ? consolidatedItems.filter(x => !/\bpendaftaran\b/i.test(x.label))
+    : consolidatedItems;
 
   if (!filteredItems.length) return null;
 
@@ -2185,9 +2259,27 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
                     ? 'Kelas Reguler — Program Studi Sistem Informasi'
                     : 'rincian biaya')))))));
 
-  const bullets = filteredItems.map(it => {
+  // Stable, user-friendly ordering (especially for regular programs).
+  const orderKey = (label) => {
+    const l = String(label || '').toLowerCase();
+    if (l.includes('pendaftaran')) return 10;
+    if (l.includes('dana pendidikan pokok')) return 20;
+    if (l.includes('biaya registrasi')) return 25;
+    if (l.includes('jas')) return 30;
+    if (l.includes('kaos')) return 40;
+    if (l.includes('biaya pendidikan per semester')) return 50;
+    if (l.includes('biaya pengalaman industri')) return 60;
+    return 90;
+  };
+
+  const sortedItems = filteredItems
+    .slice()
+    .sort((a, b) => orderKey(a.label) - orderKey(b.label));
+
+  const bullets = sortedItems.map(it => {
     const amt = it.amount ? `Rp ${it.amount}` : '';
-    const time = it.timing ? ` — ${it.timing}` : '';
+    const cleanTiming = String(it.timing || '').trim();
+    const time = cleanTiming ? ` — ${cleanTiming}` : '';
     return `- ${it.label}: ${amt}${time}`.trim();
   });
 
