@@ -233,7 +233,7 @@ describe('Provider webhook', () => {
     expect(sentTexts.join('\n')).toContain('MAIN_ANSWER');
   });
 
-  test('program code in cost question anchors to correct prodi ("biaya pendaftaran si" => Sistem Informasi)', async () => {
+  test('program code in cost question uses fast fee path ("biaya pendaftaran si" => Sistem Informasi)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
 
@@ -246,9 +246,54 @@ describe('Provider webhook', () => {
       .expect(200);
 
     expect(provider.sendMessage).toHaveBeenCalled();
-    const firstArg = rag.query.mock.calls[0] ? String(rag.query.mock.calls[0][0] || '') : '';
-    expect(firstArg).toMatch(/Program Studi:\s*Sistem Informasi/i);
-    expect(firstArg).not.toMatch(/Program Studi:\s*Sistem Komputer/i);
+    expect(rag.query).not.toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
+    expect(sentText).toMatch(/biaya\s+pendaftaran/i);
+    expect(sentText).toMatch(/Rp\s*500\.000/);
+  });
+
+  test('fast fee path works even when RAG is disabled ("biaya pendaftaran prodi si")', async () => {
+    process.env.ENABLE_RAG = 'false';
+    process.env.ENABLE_AI = 'false';
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-fast-fee-off', text: 'berapa biaya pendaftaran prodi si?' })
+      .expect(200);
+
+    expect(provider.sendMessage).toHaveBeenCalled();
+    expect(rag.query).not.toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
+    expect(sentText).toMatch(/Rp\s*500\.000/);
+  });
+
+  test('open waves now: answers current active registration wave without asking user to pick', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-03-14T04:00:00.000Z'));
+
+    process.env.ENABLE_RAG = 'false';
+    process.env.ENABLE_AI = 'false';
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-open-wave', text: 'sekarang gelombang yang dibuka apa ya?' })
+      .expect(200);
+
+    expect(provider.sendMessage).toHaveBeenCalled();
+    expect(rag.query).not.toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Gelombang\s+II\s*A/i);
+    expect(sentText).not.toMatch(/gelombang\s+yang\s+mana\?/i);
+
+    jest.useRealTimers();
   });
 
   test('program list follow-up: "prodi sk" is treated as Sistem Komputer selection (not SKS confusion)', async () => {
@@ -1225,7 +1270,7 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
-  test('pending dual-offer choice does not hijack a new explicit question (clears pending and answers via RAG)', async () => {
+  test('pending dual-offer choice does not hijack a new explicit question (clears pending and answers deterministically)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
 
@@ -1258,11 +1303,12 @@ describe('Provider webhook', () => {
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
 
-    // Should proceed to RAG instead of re-asking 1/2.
-    expect(rag.query).toHaveBeenCalled();
+    // Should answer directly (fast path) instead of re-asking 1/2.
+    expect(rag.query).not.toHaveBeenCalled();
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    // Outbound sanitizer may strip underscores.
-    expect(sentText.replace(/_/g, '')).toContain('JAWABANBIAYAPENDAFTARAN');
+    expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
+    expect(sentText).toMatch(/biaya\s+pendaftaran/i);
+    expect(sentText).toMatch(/Rp\s*500\.000/);
     expect(sentText).not.toMatch(/Mau pilih yang mana, kak\?/i);
 
     // Ensure pending choice is cleared in session.

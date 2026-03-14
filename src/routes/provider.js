@@ -102,6 +102,10 @@ module.exports = function (provider) {
   let cachedProgramListMtimeMs = 0;
   let cachedDualDegreeList = null;
   let cachedDualDegreeListMtimeMs = 0;
+  let cachedFeeBasics = null;
+  let cachedFeeBasicsMtimeMs = 0;
+  let cachedRegistrationCalendar = null;
+  let cachedRegistrationCalendarMtimeMs = 0;
 
   function titleCaseWords(s) {
     return String(s || '')
@@ -335,6 +339,268 @@ module.exports = function (provider) {
     } catch (e) {
       return null;
     }
+  }
+
+  function parseCompactRupiahNumber(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const digits = s.replace(/[^0-9.]/g, '').replace(/\./g, '');
+    if (!digits) return null;
+    const n = parseInt(digits, 10);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function extractFeeBasicsFromSection(sectionText) {
+    const section = String(sectionText || '').replace(/\\n/g, '\n').replace(/\s{2,}/g, ' ').trim();
+    if (!section) return null;
+
+    const grab = (res) => {
+      for (const re of res) {
+        const m = re.exec(section);
+        if (m && m[1]) {
+          const n = parseCompactRupiahNumber(m[1]);
+          if (n) return n;
+        }
+      }
+      return null;
+    };
+
+    const pendaftaran = grab([
+      /\b1\s*\.\s*Pendaftaran\s*([0-9][0-9.]{0,20})/i,
+      /\bPendaftaran\s*([0-9][0-9.]{0,20})/i
+    ]);
+
+    const dpp = grab([
+      /\b2\s*\.\s*(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i,
+      /(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i
+    ]);
+
+    const atribut1 = grab([
+      /\b3\s*\.\s*Jas[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
+      /\bJas[^0-9]{0,80}([0-9][0-9.]{0,20})/i
+    ]);
+
+    const atribut2 = grab([
+      /\b4\s*\.\s*Kaos[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
+      /\bKaos[^0-9]{0,80}([0-9][0-9.]{0,20})/i
+    ]);
+
+    const semester = grab([
+      /\b5\s*\.\s*(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i,
+      /(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i
+    ]);
+
+    const totalAwalMasuk = (pendaftaran && dpp && atribut1 && atribut2)
+      ? (pendaftaran + dpp + atribut1 + atribut2)
+      : null;
+
+    if (!pendaftaran && !dpp && !semester) return null;
+    return { pendaftaran, dpp, atribut1, atribut2, semester, totalAwalMasuk };
+  }
+
+  function extractFeeBasicsFromBundledIndex() {
+    try {
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+      if (cachedFeeBasics && cachedFeeBasicsMtimeMs === mtimeMs) return cachedFeeBasics;
+
+      const raw = fs.readFileSync(p, 'utf-8');
+      if (!raw || raw.length < 1000) return null;
+
+      const takeAround = (markerRe, window = 2600) => {
+        const m = markerRe.exec(raw);
+        if (!m) return null;
+        const start = Math.max(0, m.index);
+        return raw.slice(start, Math.min(raw.length, start + window));
+      };
+
+      // S1 regular combined table (Sistem Informasi, Teknologi Informasi, Bisnis Digital)
+      const s1Marker = /PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI[\s\S]{0,120}(?:TEKNOLOGI\s*INFORMASI|TEKNOLOGIINFORMASI)[\s\S]{0,120}(?:BISNIS\s*DIGITAL|BISNISDIGITAL)/i;
+      const s1Section = takeAround(s1Marker);
+      const s1 = s1Section ? extractFeeBasicsFromSection(s1Section) : null;
+
+      // S1 Sistem Komputer table
+      const skMarker = /PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAM\s*(?:\\n|\n)\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAM\s*(?:\\n|\n)\s*STUDISISTEMKOMPUTER|PROGRAMSTUDISISTEMKOMPUTER/i;
+      const skSection = takeAround(skMarker);
+      const sk = skSection ? extractFeeBasicsFromSection(skSection) : null;
+
+      cachedFeeBasics = (s1 || sk)
+        ? { s1, sk }
+        : null;
+      cachedFeeBasicsMtimeMs = mtimeMs;
+      return cachedFeeBasics;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function buildFastFeeAnswer(program, choice, feeBasics) {
+    if (!program || !choice || !feeBasics) return null;
+
+    const p = String(program);
+    const isS1Group = /sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital/i.test(p);
+    const isSk = /sistem\s+komputer/i.test(p);
+    const table = isSk ? feeBasics.sk : (isS1Group ? feeBasics.s1 : null);
+    if (!table) return null;
+
+    const lines = [];
+
+    if (choice === 'pendaftaran') {
+      if (!table.pendaftaran) return null;
+      lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(table.pendaftaran)} (dibayar saat daftar).`);
+    } else if (choice === 'dpp') {
+      if (!table.dpp) return null;
+      lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(table.dpp)}.`);
+    } else if (choice === 'semester') {
+      if (!table.semester) return null;
+      lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(table.semester)}.`);
+    } else if (choice === 'cicilan') {
+      // Keep this on RAG because cicilan rules can be longer/varied.
+      return null;
+    } else {
+      return null;
+    }
+
+    // Add a compact reference for common fee basics when available (still deterministic).
+    const extras = [];
+    if (table.pendaftaran) extras.push(`- Pendaftaran: ${formatRupiah(table.pendaftaran)}`);
+    if (table.dpp) extras.push(`- DPP: ${formatRupiah(table.dpp)}`);
+    if (table.semester) extras.push(`- Biaya per semester: ${formatRupiah(table.semester)}`);
+    if (extras.length >= 2) {
+      lines.push('', 'Ringkas biaya (berdasarkan tabel di dokumen):', ...extras);
+    }
+
+    return lines.join('\n').trim();
+  }
+
+  function parseIndoMonthToIndex(monthRaw) {
+    const m = String(monthRaw || '').trim().toUpperCase();
+    const map = {
+      JANUARI: 0,
+      FEBRUARI: 1,
+      MARET: 2,
+      APRIL: 3,
+      MEI: 4,
+      JUNI: 5,
+      JULI: 6,
+      AGUSTUS: 7,
+      AGUST: 7,
+      SEPTEMBER: 8,
+      OKTOBER: 9,
+      NOVEMBER: 10,
+      DESEMBER: 11
+    };
+    return Object.prototype.hasOwnProperty.call(map, m) ? map[m] : null;
+  }
+
+  function parseIndoDateToken(token, fallbackYear = null) {
+    const t = String(token || '').trim().replace(/\s{2,}/g, ' ');
+    if (!t) return null;
+    const mm = /^([0-9]{1,2})\s+([A-Z]+)(?:\s+([0-9]{4}))?$/i.exec(t);
+    if (!mm) return null;
+    const day = parseInt(mm[1], 10);
+    const monthIdx = parseIndoMonthToIndex(mm[2]);
+    const year = mm[3] ? parseInt(mm[3], 10) : (fallbackYear ? parseInt(fallbackYear, 10) : null);
+    if (!Number.isFinite(day) || day < 1 || day > 31) return null;
+    if (monthIdx === null) return null;
+    if (!Number.isFinite(year) || year < 2000 || year > 2100) return null;
+    return new Date(year, monthIdx, day, 0, 0, 0, 0);
+  }
+
+  function formatIndoDate(d) {
+    if (!(d instanceof Date) || Number.isNaN(d.getTime())) return '';
+    const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+    return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
+  }
+
+  function extractRegistrationCalendarFromBundledIndex() {
+    try {
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+      if (cachedRegistrationCalendar && cachedRegistrationCalendarMtimeMs === mtimeMs) return cachedRegistrationCalendar;
+
+      const raw = fs.readFileSync(p, 'utf-8');
+      if (!raw || raw.length < 1000) return null;
+      if (!/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(raw)) return null;
+
+      // Parse rows like:
+      // "II A | 8 MARET 2026 s/d 28 MARET 2026 | ..."
+      const rows = [];
+      const re = /\b(KHUSUS|I\s*[A-C]|II\s*[A-C]|III|IV|SISIPAN\s*\d{1,2})\b\s*\|\s*([0-9]{1,2}\s+[A-Z]+\s+[0-9]{4})\s*s\/d\s*([0-9]{1,2}\s+[A-Z]+\s+[0-9]{4})\s*\|/gi;
+      let m;
+      while ((m = re.exec(raw)) !== null) {
+        const wave = String(m[1] || '').replace(/\s{2,}/g, ' ').trim().toUpperCase();
+        const startTok = String(m[2] || '').trim().toUpperCase();
+        const endTok = String(m[3] || '').trim().toUpperCase();
+        const start = parseIndoDateToken(startTok);
+        const end0 = parseIndoDateToken(endTok, start ? start.getFullYear() : null);
+        if (!start || !end0) continue;
+        const end = new Date(end0.getFullYear(), end0.getMonth(), end0.getDate(), 23, 59, 59, 999);
+        rows.push({ wave, start, end });
+        if (rows.length >= 24) break;
+      }
+
+      cachedRegistrationCalendar = rows.length ? rows : null;
+      cachedRegistrationCalendarMtimeMs = mtimeMs;
+      return cachedRegistrationCalendar;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function looksLikeOpenWaveNowQuestion(rawText) {
+    const t = String(rawText || '').toLowerCase();
+    if (!t.trim()) return false;
+    // Examples:
+    // - "gelombang yang tersedia sekarang"
+    // - "sekarang gelombang berapa"
+    // - "gelombang apa yang dibuka"
+    // - "pendaftaran gelombang berapa sekarang"
+    if (!/(gelombang|pmb|pendaftaran|daftar)/i.test(t)) return false;
+    if (!/(sekarang|saat\s+ini|lagi\s+dibuka|dibuka|terbuka|available|open)/i.test(t)) return false;
+    // Avoid confusing with explicit wave requests like "gelombang 2B"
+    if (/\b(gelombang\s*)?(khusus|sisipan\s*\d{1,2}|[1-4]|i{1,3}|iv)\b/i.test(t) && /(\b2\s*[a-c]\b|\bii\s*[a-c]\b|\bi\s*[a-c]\b)/i.test(t)) return false;
+    return true;
+  }
+
+  function buildOpenWavesNowAnswer(nowDate, calendarRows) {
+    if (!(nowDate instanceof Date) || Number.isNaN(nowDate.getTime())) return null;
+    const rows = Array.isArray(calendarRows) ? calendarRows : [];
+    if (!rows.length) return null;
+
+    const open = rows.filter(r => r && r.start && r.end && nowDate >= r.start && nowDate <= r.end);
+    const upcoming = rows
+      .filter(r => r && r.start && r.end && r.start > nowDate)
+      .sort((a, b) => a.start - b.start)
+      .slice(0, 2);
+
+    const dayLabel = formatIndoDate(nowDate);
+    if (open.length) {
+      const openSorted = open.slice().sort((a, b) => a.start - b.start);
+      const lines = [`Per ${dayLabel}, pendaftaran yang sedang dibuka:`];
+      for (const r of openSorted) {
+        lines.push(`- Gelombang ${r.wave}: ${formatIndoDate(r.start)} s/d ${formatIndoDate(new Date(r.end.getFullYear(), r.end.getMonth(), r.end.getDate()))}`);
+      }
+      if (upcoming.length) {
+        lines.push('', 'Gelombang berikutnya:');
+        for (const r of upcoming) {
+          lines.push(`- Gelombang ${r.wave}: ${formatIndoDate(r.start)} s/d ${formatIndoDate(new Date(r.end.getFullYear(), r.end.getMonth(), r.end.getDate()))}`);
+        }
+      }
+      return lines.join('\n').trim();
+    }
+
+    if (upcoming.length) {
+      const r = upcoming[0];
+      return (
+        `Per ${dayLabel}, belum ada gelombang pendaftaran yang sedang berjalan.\n` +
+        `Gelombang terdekat: Gelombang ${r.wave} (${formatIndoDate(r.start)} s/d ${formatIndoDate(new Date(r.end.getFullYear(), r.end.getMonth(), r.end.getDate()))}).`
+      );
+    }
+
+    return null;
   }
 
   // Idempotency guard: prevent double-processing the same inbound WA message.
@@ -3910,6 +4176,68 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     if (fsmReply) {
       await sendBotMessage(chatId, fsmReply);
       return res.send({ ok: true });
+    }
+
+    // Deterministic fast-path (no OpenAI/RAG): answer the most important FAQs quickly.
+    // - Fee basics: biaya pendaftaran / DPP / biaya per semester (requires program hint)
+    // - Open waves now: gelombang pendaftaran yang sedang dibuka saat ini
+    try {
+      const trimmedFast = String(text || '').trim();
+
+      // Avoid hijacking numeric welcome menu selections (bare digits).
+      const selectionFast = getNumericMenuSelection(trimmedFast);
+      let menuFreshFast = false;
+      if (selectionFast && sessionData && sessionData.numericMenuActive) {
+        const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
+        const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
+        menuFreshFast = shownAt && !Number.isNaN(shownAt.getTime())
+          ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+          : false;
+      }
+
+      // 1) Gelombang yang sedang dibuka sekarang (realtime from bundled calendar)
+      if (!menuFreshFast && HAS_BUNDLED_RAG_INDEX && looksLikeOpenWaveNowQuestion(trimmedFast)) {
+        const cal = extractRegistrationCalendarFromBundledIndex();
+        const ans = buildOpenWavesNowAnswer(now, cal);
+        if (ans) {
+          // Clear pending schedule-wave prompts so we don't loop asking "gelombang yang mana".
+          try {
+            const currentState = session ? session.state : 'root';
+            const cleared = { ...(sessionData || {}) };
+            delete cleared.pendingScheduleWave;
+            delete cleared.pendingWaveClarification;
+            delete cleared.pendingFollowupChoice;
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: cleared },
+              update: { state: currentState, data: cleared }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pending flags for open-waves-now');
+          }
+
+          await sendBotMessage(chatId, ans);
+          return res.send({ ok: true, source: 'open_waves_now' });
+        }
+      }
+
+      // 2) Fee basics fast-path
+      if (!menuFreshFast && HAS_BUNDLED_RAG_INDEX) {
+        const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(trimmedFast);
+        const feeChoice = parseFeeDetailChoice(trimmedFast);
+        const programFast = extractProgramHint(trimmedFast) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+
+        if (!mentionsDiscountOrWave && feeChoice && programFast) {
+          const feeBasics = extractFeeBasicsFromBundledIndex();
+          const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics);
+          if (fast) {
+            await sendBotMessage(chatId, fast);
+            return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice });
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Deterministic fast-path failed');
     }
     // Deteksi sederhana untuk handover ke human agent
     if (/\b(admin|cs|complain|komplain)\b/i.test(text)) {
