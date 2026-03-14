@@ -1670,13 +1670,39 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
 
   const detectProgramKey = (textLower) => {
     if (!textLower) return null;
+
+    // Dual degree
     if (/\bhelp\b|help\s+university|malaysia/i.test(textLower)) return 'help';
     if (/\bdnui\b|dalian\s+neusoft|university\s+of\s+information/i.test(textLower)) return 'dnui';
     if (/\butb\b|universitas\s+teknologi\s+bandung/i.test(textLower)) return 'utb';
+
+    // Regular programs
+    if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(textLower)) return 'sk';
+    if (/manajemen\s+informatika|informat(i)?c\s*diploma|\bprodi\s*mi\b|\bjurusan\s*mi\b/i.test(textLower)) return 'mi';
+    if (/sistem\s+informasi|\bprodi\s*si\b|\bjurusan\s*si\b/i.test(textLower)) return 'si';
+    if (/teknologi\s+informasi|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(textLower)) return 'ti';
+    if (/bisnis\s+digital|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(textLower)) return 'bd';
+
+    // Loose code parsing only when tied to program context.
+    if (/\b(prodi|program\s+studi|jurusan)\b/i.test(textLower)) {
+      const m = /\b(ti|si|bd|sk|mi)\b/i.exec(textLower);
+      if (m && m[1]) return m[1].toLowerCase();
+    }
+
     return null;
   };
 
   const programKey = detectProgramKey(qProgramLower) || detectProgramKey(qAllLower);
+
+  // If user only asks the registration fee for regular programs, keep it short
+  // and let tryStructuredProgramRegistrationFeeAnswer() handle it.
+  // NOTE: for Dual Degree, we still allow breakdown even if user says "biaya pendaftaran".
+  const asksOnlyRegistrationFee =
+    ((/(biaya|uang)\s+pendaftaran/i.test(qLower) || /biaya\s+daftar\b/i.test(qLower)) &&
+    !/(rincian|detail|komponen|lengkap|lainnya|selain\s+itu|dpp|semester|per\s*semester|cicil|cicilan|skema\s*pembayaran)/i.test(qLower));
+  if (asksOnlyRegistrationFee && ['si', 'ti', 'bd', 'sk', 'mi'].includes(programKey || '')) {
+    return null;
+  }
 
   const fullIndex = loadIndex();
   let candidates = [];
@@ -1687,16 +1713,35 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
         ? /(\bDNUI\b|DALIAN\s+NEUSOFT)/i
         : (programKey === 'help'
           ? /(\bHELP\b\s*UNIVERSITY|MALAYSIA)/i
-          : /(\bUTB\b|UNIVERSITAS\s+TEKNOLOGI\s+BANDUNG)/i);
+          : (programKey === 'utb'
+            ? /(\bUTB\b|UNIVERSITAS\s+TEKNOLOGI\s+BANDUNG)/i
+            : (programKey === 'sk'
+              ? /(PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAMSTUDISISTEMKOMPUTER|SISTEMKOMPUTER)/i
+              : (programKey === 'mi'
+                ? /(MANAJEMEN\s*INFORMATIKA|MANAJEMENINFORMATIKA|INFORMATIC\s*DIPLOMA)/i
+                : /(PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI|TEKNOLOGI\s*INFORMASI|TEKNOLOGIINFORMASI|BISNIS\s*DIGITAL|BISNISDIGITAL)/i
+              )
+            )
+          )
+        );
 
     // Prefer a stable, complete context by taking all chunks from the best-matching trainingId.
     // This prevents partial answers when the fee table is split across chunks and avoids relying on top-K.
     const idCounts = new Map();
+    const idHasFeeSignal = new Map();
     for (const item of fullIndex) {
       const chunk = item && item.chunk ? String(item.chunk) : '';
       const trainingId = item && item.trainingId ? String(item.trainingId) : '';
       if (!chunk || !trainingId) continue;
       if (!keyRe.test(chunk)) continue;
+
+      const hasFeeSignal =
+        /RINCIAN\s*BIAYA\s*PENDIDIKAN/i.test(chunk) ||
+        /RINCIANBIAYAPENDIDIKAN/i.test(chunk) ||
+        /No\.?\s*Jenis\s*Biaya/i.test(chunk) ||
+        /Waktu\s*Pembayaran/i.test(chunk);
+      if (hasFeeSignal) idHasFeeSignal.set(trainingId, true);
+
       const prev = idCounts.get(trainingId) || 0;
       // Slightly boost chunks that look like the fee table header.
       const bonus = /RINCIAN\s+BIAYA\s+PENDIDIKAN/i.test(chunk) || /No\.?\s*Jenis\s*Biaya/i.test(chunk) ? 2 : 0;
@@ -1706,9 +1751,21 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     let bestTrainingId = null;
     let bestScore = -1;
     for (const [tid, score] of idCounts.entries()) {
+      // Prefer trainingIds that actually contain the fee table/header signals.
+      if (!idHasFeeSignal.get(tid)) continue;
       if (score > bestScore) {
         bestScore = score;
         bestTrainingId = tid;
+      }
+    }
+
+    // Fallback: if no id had fee signal (index is messy), fall back to best overall.
+    if (!bestTrainingId) {
+      for (const [tid, score] of idCounts.entries()) {
+        if (score > bestScore) {
+          bestScore = score;
+          bestTrainingId = tid;
+        }
       }
     }
 
@@ -1722,7 +1779,7 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     if (!candidates.length) {
       candidates = fullIndex
         .map(i => (i && i.chunk ? String(i.chunk) : ''))
-        .filter(t => keyRe.test(t) && /RINCIAN\s+BIAYA\s+PENDIDIKAN/i.test(t));
+        .filter(t => keyRe.test(t) && (/RINCIAN\s+BIAYA\s+PENDIDIKAN/i.test(t) || /RINCIANBIAYAPENDIDIKAN/i.test(t)));
     }
   }
 
@@ -1753,11 +1810,56 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   if (!combined.trim()) return null;
 
   // Parse fee items from OCR-ish tables.
-  const lines = combined
+  const rawLines = combined
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map(l => String(l || '').trim())
     .filter(Boolean);
+
+  // Expand OCR-stuck tokens, e.g. "1.Pendaftaran" or "DanaPendidikanPokok14.000.000".
+  const expandedLines = [];
+  const splitNumberPrefix = (token) => {
+    const s = String(token || '').trim();
+    if (!s) return [];
+
+    // Only split when OCR sticks the number directly to the label, e.g. "1.Pendaftaran".
+    // Do NOT split normal rows like "1. Pendaftaran 500.000 ..." because inline parsing handles it well.
+    const stuckDot = /^([0-9]{1,2})\.(?=[A-Za-z\p{L}])(\S.+)$/u.exec(s);
+    if (stuckDot && stuckDot[1] && stuckDot[2]) return [`${stuckDot[1]}.`, String(stuckDot[2]).trim()];
+
+    const stuckParen = /^([0-9]{1,2})\)(?=[A-Za-z\p{L}])(\S.+)$/u.exec(s);
+    if (stuckParen && stuckParen[1] && stuckParen[2]) return [`${stuckParen[1]}.`, String(stuckParen[2]).trim()];
+
+    return [s];
+  };
+  const splitLabelAmountTail = (token) => {
+    const s = String(token || '').trim();
+    if (!s) return [];
+    const m = /^(.+?)(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})$/.exec(s);
+    if (!m || !m[1] || !m[2]) return [s];
+    const left = String(m[1]).trim();
+    const right = String(m[2]).trim();
+    // Avoid splitting when left is too short/non-descriptive.
+    if (left.length < 3) return [s];
+    if (/^(rp\.?|idr)$/i.test(left)) return [s];
+    // Critical guard: only split when the left side looks like a label (contains letters).
+    // This prevents corrupting pure amount tokens like "14.000.000" into "14." + "000.000".
+    if (!/[A-Za-z\p{L}]/u.test(left)) return [s];
+    return [left, right];
+  };
+
+  for (const l of rawLines) {
+    const parts = splitNumberPrefix(l);
+    for (const p of parts) {
+      const more = splitLabelAmountTail(p);
+      for (const x of more) {
+        const t = String(x || '').trim();
+        if (t) expandedLines.push(t);
+      }
+    }
+  }
+
+  const lines = expandedLines;
 
   const isNumberStart = (s) => /^\d+\.?$/.test(String(s || '').replace(/\s+/g, ''));
   const looksLikeAmount = (s) => {
@@ -1802,11 +1904,19 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   };
 
   // Only parse within the main fee table area (before discount details), but keep payment notes.
-  const stopWords = /^(Penjelasan\s+Tambahan\s*:|Potongan\s+Biaya\s+Pendaftaran\s*:)/i;
+  // Support both spaced and OCR-concatenated variants.
+  const stopWords = /^(Penjelasan\s*Tambahan\s*:|PenjelasanTambahan\s*:|Potongan\s*Biaya\s*Pendaftaran\s*:|PotonganBiayaPendaftaran\s*:)/i;
   const tableTokens = [];
   const inlineItems = [];
-  for (const l of lines) {
+  for (let li = 0; li < lines.length; li += 1) {
+    const l = lines[li];
+    const next = String(lines[li + 1] || '').trim();
+
     if (stopWords.test(l)) break;
+    // Handle split markers like "Penjelasan" + "Tambahan" on separate lines.
+    if (/^Penjelasan$/i.test(l) && /^Tambahan/i.test(next)) break;
+    if (/^Potongan$/i.test(l) && /^Biaya/i.test(next)) break;
+
     // Skip obvious headers.
     if (/^(No\.|No|Jenis|Biaya|Rp|Waktu|Pembayaran)$/i.test(l)) continue;
     if (/^T\.?A\b/i.test(l)) continue;
@@ -1820,9 +1930,45 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   }
 
   const items = [];
+  const normalizeFeePhrase = (s) => {
+    let out = String(s || '').trim();
+    if (!out) return out;
+
+    // Common OCR concatenations in the PMB fee tables
+    out = out.replace(/DanaPendidikanPokok\s*\(\s*DPP\s*\)/gi, 'Dana Pendidikan Pokok (DPP)');
+    out = out.replace(/DanaPendidikanPokok/gi, 'Dana Pendidikan Pokok');
+    out = out.replace(/BiayaPendidikanPerSemester/gi, 'Biaya Pendidikan Per Semester');
+    out = out.replace(/BiayaPengalamanIndustri/gi, 'Biaya Pengalaman Industri');
+    out = out.replace(/Jas\s*Alamater/gi, 'Jas Almamater');
+    out = out.replace(/Kaos\s*,\s*Tas\s*,\s*GMTI/gi, 'Kaos, Tas, GMTI');
+    out = out.replace(/Kaos\s*,\s*Topi\s*,\s*GMTI/gi, 'Kaos, Topi, GMTI');
+    out = out.replace(/Saat\s*Registrasi\s*I/gi, 'Saat Registrasi I');
+    out = out.replace(/Pada\s*Saat\s*Daftar/gi, 'Pada Saat Daftar');
+    out = out.replace(/Menjelang\s*Perwalian/gi, 'Menjelang Perwalian');
+    out = out.replace(/Kecuali\s*Reg\s*1/gi, 'Kecuali Reg 1');
+    out = out.replace(/Dicicil\s*Per\s*Bln/gi, 'Dicicil per bulan');
+    out = out.replace(/s\.d\s*UTS\-?1/gi, 's/d UTS-1');
+    out = out.replace(/s\/d\s*UTS\-?1/gi, 's/d UTS-1');
+    out = out.replace(/s\.d\s*September/gi, 's/d September');
+    out = out.replace(/s\/d\s*September/gi, 's/d September');
+
+    out = out.replace(/\s{2,}/g, ' ').trim();
+    return out;
+  };
+  const parseMoneyToInt = (amt) => {
+    const s = String(amt || '').replace(/\D/g, '');
+    const n = parseInt(s || '0', 10);
+    return Number.isFinite(n) ? n : 0;
+  };
+
   for (let i = 0; i < tableTokens.length; i += 1) {
     const tok = tableTokens[i];
     if (!isNumberStart(tok)) continue;
+
+    // Stop if we seem to have left the fee table (e.g., section numbering 10/11/12 about transfers).
+    // Most fee tables are 1..4/6; anything >8 after we've collected several items is likely another section.
+    const nTok = parseInt(String(tok).replace(/\D/g, '') || '0', 10);
+    if (items.length >= 4 && nTok >= 9) break;
 
     // Gather until next number marker.
     const seg = [];
@@ -1844,6 +1990,33 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     const amountIdx = seg.findIndex(looksLikeAmount);
     if (amountIdx === -1) continue;
 
+    // Special case: "Biaya Pengalaman Industri" often has 3 amounts (Internasional/Nasional/Lokal).
+    const segLower = seg.join(' ').toLowerCase();
+    const allAmounts = seg.filter(looksLikeAmount).map(normalizeAmount);
+    const mentionsBPI = /biaya\s*pengalaman\s*industri/i.test(segLower) || /pengalaman\s*industri/i.test(segLower);
+    const mentionsAllTiers = segLower.includes('internasional') && segLower.includes('nasional') && segLower.includes('lokal');
+    if (mentionsBPI && mentionsAllTiers && allAmounts.length >= 3) {
+      const uniq = Array.from(new Set(allAmounts));
+      if (uniq.length >= 3) {
+        const sorted = uniq
+          .slice(0, 6)
+          .sort((a, b) => parseMoneyToInt(b) - parseMoneyToInt(a));
+
+        const tierMap = [
+          { tier: 'Internasional', amount: sorted[0] },
+          { tier: 'Nasional', amount: sorted[1] },
+          { tier: 'Lokal', amount: sorted[2] }
+        ].filter(x => x.amount);
+
+        if (tierMap.length === 3) {
+          for (const tm of tierMap) {
+            items.push({ label: `Biaya Pengalaman Industri (${tm.tier})`, amount: tm.amount, timing: '' });
+          }
+          continue;
+        }
+      }
+    }
+
     const labelParts = seg.slice(0, amountIdx);
     const amountTok = normalizeAmount(seg[amountIdx]);
     const timingParts = seg.slice(amountIdx + 1);
@@ -1855,13 +2028,13 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
       .trim();
 
     // Sometimes OCR includes a dash token before amount: "—".
-    const cleanedLabel = label.replace(/\s*[—-]\s*$/g, '').trim();
+    const cleanedLabel = normalizeFeePhrase(label.replace(/\s*[—-]\s*$/g, '').trim());
     if (!cleanedLabel) continue;
 
-    const timing = timingParts
+    const timing = normalizeFeePhrase(timingParts
       .join(' ')
       .replace(/\s{2,}/g, ' ')
-      .trim();
+      .trim());
 
     items.push({ label: cleanedLabel, amount: amountTok, timing });
   }
@@ -1869,7 +2042,109 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   // Fallback for OCR rows that stay on one line (common for UTB).
   // If the token-based table parser didn't find anything but inline rows exist, use them.
   if (!items.length && inlineItems.length) {
-    for (const it of inlineItems) items.push(it);
+    for (const it of inlineItems) {
+      items.push({
+        label: normalizeFeePhrase(it.label),
+        amount: it.amount,
+        timing: normalizeFeePhrase(it.timing)
+      });
+    }
+  }
+
+  // Targeted fallback for regular-program OCR tables where some rows are missed by token parsing.
+  // This especially helps the S1 (SI/TI/BD) table where row 5/6 are sometimes skipped.
+  try {
+    const isRegularProgram = ['si', 'ti', 'bd', 'sk', 'mi'].includes(programKey || '');
+    if (isRegularProgram) {
+      const hasSemesterFee = items.some(it => /Biaya\s*Pendidikan\s*Per\s*Semester/i.test(String(it.label || '')));
+      const hasIndustryFee = items.some(it => /Biaya\s*Pengalaman\s*Industri/i.test(String(it.label || '')));
+
+      const findRowStartIdx = (num) => {
+        const n = String(num);
+        for (let i = 0; i < rawLines.length; i += 1) {
+          const l = String(rawLines[i] || '').trim();
+          if (!l) continue;
+          if (l === `${n}.` || l === `${n}`) return i;
+          if (l.startsWith(`${n}.`)) {
+            // Avoid matching amounts like "5.000.000" or "500.000".
+            if (new RegExp(`^${escapeRegex(n)}\\.\\d`).test(l)) continue;
+            return i;
+          }
+        }
+        return -1;
+      };
+
+      const sliceRowTokens = (startIdx) => {
+        if (startIdx < 0) return [];
+        const out = [];
+        for (let i = startIdx; i < rawLines.length; i += 1) {
+          const l = String(rawLines[i] || '').trim();
+          if (!l) continue;
+          // Stop when reaching explanation/discount markers.
+          const next = String(rawLines[i + 1] || '').trim();
+          if (stopWords.test(l)) break;
+          if (/^Penjelasan$/i.test(l) && /^Tambahan/i.test(next)) break;
+          if (/^Potongan$/i.test(l) && /^Biaya/i.test(next)) break;
+          // Stop if we reach the next numbered row after the first line.
+          if (out.length > 0 && /^\d{1,2}\.?$/.test(l)) break;
+          if (out.length > 0 && /^\d{1,2}\.(?!\d)/.test(l) && !/^\d{1,2}\.\d/.test(l)) break;
+          out.push(l);
+        }
+        return out;
+      };
+
+      if (!hasSemesterFee) {
+        const idx5 = findRowStartIdx(5);
+        const row5 = sliceRowTokens(idx5);
+        if (row5.length) {
+          const expanded = [];
+          for (const r of row5) expanded.push(...splitNumberPrefix(r));
+          const flat = expanded.filter(Boolean);
+          // Remove the leading number token if present.
+          const startAt = flat[0] && isNumberStart(flat[0]) ? 1 : 0;
+          const seg = flat.slice(startAt);
+          const amountIdx = seg.findIndex(looksLikeAmount);
+          if (amountIdx >= 0) {
+            const label = normalizeFeePhrase(seg.slice(0, amountIdx).join(' '));
+            const amount = normalizeAmount(seg[amountIdx]);
+            const timing = normalizeFeePhrase(seg.slice(amountIdx + 1).join(' '));
+            if (label && amount) items.push({ label, amount, timing });
+          }
+        }
+      }
+
+      if (!hasIndustryFee) {
+        const idx6 = findRowStartIdx(6);
+        const row6 = sliceRowTokens(idx6);
+        if (row6.length) {
+          const expanded = [];
+          for (const r of row6) {
+            const parts = splitNumberPrefix(r);
+            for (const p of parts) expanded.push(p);
+          }
+          const seg = expanded.filter(Boolean);
+          const textLower = seg.join(' ').toLowerCase();
+          const amounts = Array.from(new Set(seg.filter(looksLikeAmount).map(normalizeAmount)));
+          if (/pengalaman\s*industri/i.test(textLower) && amounts.length >= 3) {
+            const sorted = amounts
+              .slice(0, 6)
+              .sort((a, b) => parseMoneyToInt(b) - parseMoneyToInt(a));
+            const tiers = [
+              { tier: 'Internasional', amount: sorted[0] },
+              { tier: 'Nasional', amount: sorted[1] },
+              { tier: 'Lokal', amount: sorted[2] }
+            ].filter(x => x.amount);
+            if (tiers.length === 3) {
+              for (const tm of tiers) {
+                items.push({ label: `Biaya Pengalaman Industri (${tm.tier})`, amount: tm.amount, timing: '' });
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {
+    // Ignore and let normal flow continue.
   }
 
   if (!items.length) return null;
@@ -1898,7 +2173,17 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
         ? 'Dual Degree (International Class) HELP University (Malaysia)'
         : (programKey === 'utb'
           ? 'Dual Degree (National Class) UTB'
-          : 'rincian biaya'));
+          : (programKey === 'sk'
+            ? 'Kelas Reguler — Program Studi Sistem Komputer'
+            : (programKey === 'mi'
+              ? 'Kelas Reguler — Program Studi Manajemen Informatika (Diploma)'
+              : (programKey === 'ti'
+                ? 'Kelas Reguler — Program Studi Teknologi Informasi'
+                : (programKey === 'bd'
+                  ? 'Kelas Reguler — Program Studi Bisnis Digital'
+                  : (programKey === 'si'
+                    ? 'Kelas Reguler — Program Studi Sistem Informasi'
+                    : 'rincian biaya')))))));
 
   const bullets = filteredItems.map(it => {
     const amt = it.amount ? `Rp ${it.amount}` : '';

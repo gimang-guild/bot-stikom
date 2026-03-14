@@ -54,6 +54,22 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '').length).toBeLessThan(240);
   });
 
+  test('fee breakdown follow-up for SI returns structured breakdown (not program list)', async () => {
+    const res = await query('biaya lengkap prodi si ada apa saja?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-fee-breakdown');
+
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/Sistem\s+Informasi/i);
+    expect(answer).toMatch(/Pendaftaran/i);
+    expect(answer).toMatch(/Dana\s+Pendidikan\s+Pokok/i);
+    expect(answer).toMatch(/Biaya\s+Pendidikan\s+Per\s+Semester/i);
+
+    // Should answer fee components, not switch to listing all programs.
+    expect(answer).not.toMatch(/Program\s+studi\s+yang\s+tersedia/i);
+    expect(answer).not.toMatch(/Program\s+studi\s+yang\s+tersedia\s+di/i);
+  });
+
   test('general dual degree question lists UTB, DNUI, and HELP', async () => {
     const res = await query('apakah ada program dual degree di stikom?');
     expect(res && res.success).toBe(true);
