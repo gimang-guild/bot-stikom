@@ -205,4 +205,13 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).not.toMatch(/semester\s*5/i);
     expect(answer).not.toMatch(/tesis/i);
   });
+
+  test('UTB fee breakdown works even for short query', async () => {
+    const res = await query('rincian biaya utb');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-fee-breakdown');
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/UTB/i);
+    expect(answer).toMatch(/Dana\s+Pendidikan\s+Pokok/i);
+  });
 });

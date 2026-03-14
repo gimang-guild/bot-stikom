@@ -1632,14 +1632,53 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   };
   const normalizeAmount = (s) => String(s || '').trim().replace(/,\-$/g, '');
 
+  const parseInlineRow = (rawLine) => {
+    const line = String(rawLine || '').replace(/\s{2,}/g, ' ').trim();
+    if (!line) return null;
+
+    // Examples:
+    // "1. Pendaftaran 500.000 Pada Saat Daftar"
+    // "2. Dana Pendidikan Pokok (DPP) 14.000.000 Dicicil 2 Kali s/d September"
+    // "- Biaya Pendidikan Per Semester 6.500.000 Dicicil 2 Kali s/d September"
+    const reNumbered = /^(\d+)\.?\s*[\)\.]\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
+    const reDashed = /^(?:[-•]+)\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
+
+    const m1 = reNumbered.exec(line);
+    if (m1) {
+      const label = String(m1[2] || '').trim().replace(/^[—\-]+\s*/g, '').trim();
+      const amount = normalizeAmount(m1[3]);
+      const timing = String(m1[4] || '').trim();
+      if (!label || !amount) return null;
+      return { label, amount, timing };
+    }
+
+    const m2 = reDashed.exec(line);
+    if (m2) {
+      const label = String(m2[1] || '').trim().replace(/^[—\-]+\s*/g, '').trim();
+      const amount = normalizeAmount(m2[2]);
+      const timing = String(m2[3] || '').trim();
+      if (!label || !amount) return null;
+      return { label, amount, timing };
+    }
+
+    return null;
+  };
+
   // Only parse within the main fee table area (before discount details), but keep payment notes.
   const stopWords = /^(Penjelasan\s+Tambahan\s*:|Potongan\s+Biaya\s+Pendaftaran\s*:)/i;
   const tableTokens = [];
+  const inlineItems = [];
   for (const l of lines) {
     if (stopWords.test(l)) break;
     // Skip obvious headers.
     if (/^(No\.|No|Jenis|Biaya|Rp|Waktu|Pembayaran)$/i.test(l)) continue;
     if (/^T\.?A\b/i.test(l)) continue;
+
+    const inline = parseInlineRow(l);
+    if (inline) {
+      inlineItems.push(inline);
+      continue;
+    }
     tableTokens.push(l);
   }
 
@@ -1679,6 +1718,12 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
       .trim();
 
     items.push({ label: cleanedLabel, amount: amountTok, timing });
+  }
+
+  // Fallback for OCR rows that stay on one line (common for UTB).
+  // If the token-based table parser didn't find anything but inline rows exist, use them.
+  if (!items.length && inlineItems.length) {
+    for (const it of inlineItems) items.push(it);
   }
 
   if (!items.length) return null;
@@ -1741,6 +1786,22 @@ async function query(question, topK = 3, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Dual-degree rule failed');
+    }
+
+    // Deterministic rule: fee breakdown for UTB/DNUI/HELP should not depend on retrieval.
+    // This prevents "Tidak ada jawaban" when strict/coverage guards reject the retrieved top-K.
+    try {
+      const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null);
+      if (feeBreakdownEarly && feeBreakdownEarly.answer) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(feeBreakdownEarly.answer),
+          source: feeBreakdownEarly.source,
+          contexts: []
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Fee-breakdown early rule failed');
     }
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
