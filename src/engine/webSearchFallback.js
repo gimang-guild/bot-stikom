@@ -57,7 +57,7 @@ async function isSearchAllowedByRobots(siteUrl) {
   }
 }
 
-function extractRelevantSnippets(text, intent) {
+function extractRelevantSnippets(text, intent, question = '') {
   const t = String(text || '');
   if (!t) return [];
 
@@ -114,6 +114,35 @@ function extractRelevantSnippets(text, intent) {
       if (hasEmail) add(line, 5);
       continue;
     }
+
+    if (intent === 'academics') {
+      let score = 0;
+
+      // Primary: faculty list often appears in nav/menu.
+      if (/\bfakultas\b/i.test(lower)) score += 6;
+      if (/\bprogram\s+pascasarjana\b/i.test(lower)) score += 3;
+      if (/\bmagister\b|\bS2\b/i.test(line)) score += 2;
+      if (/\bakademik\b/i.test(lower)) score += 1;
+
+      // Nudge scoring when the user actually asks about faculties.
+      if (/\bfakultas\b/i.test(String(question || '').toLowerCase()) && /\bfakultas\b/i.test(lower)) score += 3;
+
+      // Avoid very generic labels.
+      if (score > 0) {
+        const clean = line.replace(/\s{2,}/g, ' ').trim();
+        if (/\bfakultas\b/i.test(clean) && clean.length >= 16) add(clean, score);
+      }
+      continue;
+    }
+
+    if (intent === 'about') {
+      let score = 0;
+      if (/\bvisi\b/i.test(lower)) score += 4;
+      if (/\bmisi\b/i.test(lower)) score += 4;
+      if (/\btujuan\b/i.test(lower)) score += 2;
+      if (score > 0) add(line, score);
+      continue;
+    }
   }
 
   scored.sort((a, b) => b.score - a.score);
@@ -125,7 +154,7 @@ function extractRelevantSnippets(text, intent) {
     if (seen.has(s.line)) continue;
     seen.add(s.line);
     out.push(s.line);
-    if (out.length >= 3) break;
+    if (out.length >= (intent === 'academics' ? 6 : 3)) break;
   }
 
   return out;
@@ -448,10 +477,25 @@ async function webSearchFallbackAnswer(question, options = null) {
     if (intent === 'contact' || intent === 'location' || intent === 'phone' || intent === 'email') {
       const html = await fetchHtml(parsed);
       const text = htmlToText(html);
-      const snippets = extractRelevantSnippets(text, intent);
+      const snippets = extractRelevantSnippets(text, intent, question);
       if (snippets.length) {
         const lines = snippets.map(s => `- ${s}`).join('\n');
         const answer = `Saya menemukan info berikut di website resmi STIKOM Bali:\n\n${lines}\n\nSumber: ${parsed.toString()}`;
+        return { ok: true, answer, sourceUrl: parsed.toString(), intent };
+      }
+    }
+
+    // For academics/about, quick scan seed page too (navigation/menu often contains the relevant items).
+    if (intent === 'academics' || intent === 'about') {
+      const html = await fetchHtml(parsed);
+      const text = htmlToText(html);
+      const snippets = extractRelevantSnippets(text, intent, question);
+      if (snippets.length) {
+        const lines = snippets.map(s => `- ${s}`).join('\n');
+        const intro = intent === 'academics'
+          ? 'Saya menemukan info berikut di website resmi STIKOM Bali (tanpa ringkasan AI):'
+          : 'Saya menemukan kutipan berikut di website resmi STIKOM Bali (tanpa ringkasan AI):';
+        const answer = `${intro}\n\n${lines}\n\nSumber: ${parsed.toString()}`;
         return { ok: true, answer, sourceUrl: parsed.toString(), intent };
       }
     }
