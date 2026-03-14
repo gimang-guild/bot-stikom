@@ -104,8 +104,6 @@ module.exports = function (provider) {
   let cachedDualDegreeListMtimeMs = 0;
   let cachedFeeBasics = null;
   let cachedFeeBasicsMtimeMs = 0;
-  let cachedRegistrationCalendar = null;
-  let cachedRegistrationCalendarMtimeMs = 0;
 
   function titleCaseWords(s) {
     return String(s || '')
@@ -472,135 +470,6 @@ module.exports = function (provider) {
     }
 
     return lines.join('\n').trim();
-  }
-
-  function parseIndoMonthToIndex(monthRaw) {
-    const m = String(monthRaw || '').trim().toUpperCase();
-    const map = {
-      JANUARI: 0,
-      FEBRUARI: 1,
-      MARET: 2,
-      APRIL: 3,
-      MEI: 4,
-      JUNI: 5,
-      JULI: 6,
-      AGUSTUS: 7,
-      AGUST: 7,
-      SEPTEMBER: 8,
-      OKTOBER: 9,
-      NOVEMBER: 10,
-      DESEMBER: 11
-    };
-    return Object.prototype.hasOwnProperty.call(map, m) ? map[m] : null;
-  }
-
-  function parseIndoDateToken(token, fallbackYear = null) {
-    const t = String(token || '').trim().replace(/\s{2,}/g, ' ');
-    if (!t) return null;
-    const mm = /^([0-9]{1,2})\s+([A-Z]+)(?:\s+([0-9]{4}))?$/i.exec(t);
-    if (!mm) return null;
-    const day = parseInt(mm[1], 10);
-    const monthIdx = parseIndoMonthToIndex(mm[2]);
-    const year = mm[3] ? parseInt(mm[3], 10) : (fallbackYear ? parseInt(fallbackYear, 10) : null);
-    if (!Number.isFinite(day) || day < 1 || day > 31) return null;
-    if (monthIdx === null) return null;
-    if (!Number.isFinite(year) || year < 2000 || year > 2100) return null;
-    return new Date(year, monthIdx, day, 0, 0, 0, 0);
-  }
-
-  function formatIndoDate(d) {
-    if (!(d instanceof Date) || Number.isNaN(d.getTime())) return '';
-    const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
-    return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
-  }
-
-  function extractRegistrationCalendarFromBundledIndex() {
-    try {
-      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
-      const st = fs.statSync(p);
-      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
-      if (cachedRegistrationCalendar && cachedRegistrationCalendarMtimeMs === mtimeMs) return cachedRegistrationCalendar;
-
-      const raw = fs.readFileSync(p, 'utf-8');
-      if (!raw || raw.length < 1000) return null;
-      if (!/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(raw)) return null;
-
-      // Parse rows like:
-      // "II A | 8 MARET 2026 s/d 28 MARET 2026 | ..."
-      const rows = [];
-      const re = /\b(KHUSUS|I\s*[A-C]|II\s*[A-C]|III|IV|SISIPAN\s*\d{1,2})\b\s*\|\s*([0-9]{1,2}\s+[A-Z]+\s+[0-9]{4})\s*s\/d\s*([0-9]{1,2}\s+[A-Z]+\s+[0-9]{4})\s*\|/gi;
-      let m;
-      while ((m = re.exec(raw)) !== null) {
-        const wave = String(m[1] || '').replace(/\s{2,}/g, ' ').trim().toUpperCase();
-        const startTok = String(m[2] || '').trim().toUpperCase();
-        const endTok = String(m[3] || '').trim().toUpperCase();
-        const start = parseIndoDateToken(startTok);
-        const end0 = parseIndoDateToken(endTok, start ? start.getFullYear() : null);
-        if (!start || !end0) continue;
-        const end = new Date(end0.getFullYear(), end0.getMonth(), end0.getDate(), 23, 59, 59, 999);
-        rows.push({ wave, start, end });
-        if (rows.length >= 24) break;
-      }
-
-      cachedRegistrationCalendar = rows.length ? rows : null;
-      cachedRegistrationCalendarMtimeMs = mtimeMs;
-      return cachedRegistrationCalendar;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function looksLikeOpenWaveNowQuestion(rawText) {
-    const t = String(rawText || '').toLowerCase();
-    if (!t.trim()) return false;
-    // Examples:
-    // - "gelombang yang tersedia sekarang"
-    // - "sekarang gelombang berapa"
-    // - "gelombang apa yang dibuka"
-    // - "pendaftaran gelombang berapa sekarang"
-    if (!/(gelombang|pmb|pendaftaran|daftar)/i.test(t)) return false;
-    if (!/(sekarang|saat\s+ini|lagi\s+dibuka|dibuka|terbuka|available|open)/i.test(t)) return false;
-    // Avoid confusing with explicit wave requests like "gelombang 2B"
-    if (/\b(gelombang\s*)?(khusus|sisipan\s*\d{1,2}|[1-4]|i{1,3}|iv)\b/i.test(t) && /(\b2\s*[a-c]\b|\bii\s*[a-c]\b|\bi\s*[a-c]\b)/i.test(t)) return false;
-    return true;
-  }
-
-  function buildOpenWavesNowAnswer(nowDate, calendarRows) {
-    if (!(nowDate instanceof Date) || Number.isNaN(nowDate.getTime())) return null;
-    const rows = Array.isArray(calendarRows) ? calendarRows : [];
-    if (!rows.length) return null;
-
-    const open = rows.filter(r => r && r.start && r.end && nowDate >= r.start && nowDate <= r.end);
-    const upcoming = rows
-      .filter(r => r && r.start && r.end && r.start > nowDate)
-      .sort((a, b) => a.start - b.start)
-      .slice(0, 2);
-
-    const dayLabel = formatIndoDate(nowDate);
-    if (open.length) {
-      const openSorted = open.slice().sort((a, b) => a.start - b.start);
-      const lines = [`Per ${dayLabel}, pendaftaran yang sedang dibuka:`];
-      for (const r of openSorted) {
-        lines.push(`- Gelombang ${r.wave}: ${formatIndoDate(r.start)} s/d ${formatIndoDate(new Date(r.end.getFullYear(), r.end.getMonth(), r.end.getDate()))}`);
-      }
-      if (upcoming.length) {
-        lines.push('', 'Gelombang berikutnya:');
-        for (const r of upcoming) {
-          lines.push(`- Gelombang ${r.wave}: ${formatIndoDate(r.start)} s/d ${formatIndoDate(new Date(r.end.getFullYear(), r.end.getMonth(), r.end.getDate()))}`);
-        }
-      }
-      return lines.join('\n').trim();
-    }
-
-    if (upcoming.length) {
-      const r = upcoming[0];
-      return (
-        `Per ${dayLabel}, belum ada gelombang pendaftaran yang sedang berjalan.\n` +
-        `Gelombang terdekat: Gelombang ${r.wave} (${formatIndoDate(r.start)} s/d ${formatIndoDate(new Date(r.end.getFullYear(), r.end.getMonth(), r.end.getDate()))}).`
-      );
-    }
-
-    return null;
   }
 
   // Idempotency guard: prevent double-processing the same inbound WA message.
@@ -3067,6 +2936,32 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           } else {
             // Normal pending schedule handling continues below.
             const trimmed = String(text || '').trim();
+
+            // If user asks which wave is open *right now*, do not hijack them into choosing a specific wave.
+            // Clear the pending state and allow the main RAG flow to answer "realtime" open waves.
+            const asksCurrentOpenWaves = /\bgelombang\b/i.test(trimmed) && /(sekarang|saat\s*ini|hari\s*ini|lagi\s*buka|yang\s+sedang\s+buka|terbuka|dibuka|open)/i.test(trimmed);
+            if (asksCurrentOpenWaves) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const clearedData = { ...(sessionData || {}) };
+                delete clearedData.pendingScheduleWave;
+                delete sessionData.pendingScheduleWave;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingScheduleWave (current-open-waves question)');
+              }
+
+              // Do NOT reply here; continue the normal processing pipeline.
+              // (The RAG engine has a deterministic current-open-waves answer.)
+              // eslint-disable-next-line no-lone-blocks
+              {
+                // noop
+              }
+            } else {
             const waveKey = parseScheduleWaveKey(trimmed);
             const looksLikeWaveReply = looksLikeScheduleWaveSelectionReply(trimmed);
 
@@ -3120,6 +3015,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 );
                 return res.send({ ok: true, source: 'pending_schedule_wave_clarify' });
               }
+            }
             }
           }
         } catch (e) {
@@ -4177,68 +4073,6 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       await sendBotMessage(chatId, fsmReply);
       return res.send({ ok: true });
     }
-
-    // Deterministic fast-path (no OpenAI/RAG): answer the most important FAQs quickly.
-    // - Fee basics: biaya pendaftaran / DPP / biaya per semester (requires program hint)
-    // - Open waves now: gelombang pendaftaran yang sedang dibuka saat ini
-    try {
-      const trimmedFast = String(text || '').trim();
-
-      // Avoid hijacking numeric welcome menu selections (bare digits).
-      const selectionFast = getNumericMenuSelection(trimmedFast);
-      let menuFreshFast = false;
-      if (selectionFast && sessionData && sessionData.numericMenuActive) {
-        const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
-        const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
-        menuFreshFast = shownAt && !Number.isNaN(shownAt.getTime())
-          ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
-          : false;
-      }
-
-      // 1) Gelombang yang sedang dibuka sekarang (realtime from bundled calendar)
-      if (!menuFreshFast && HAS_BUNDLED_RAG_INDEX && looksLikeOpenWaveNowQuestion(trimmedFast)) {
-        const cal = extractRegistrationCalendarFromBundledIndex();
-        const ans = buildOpenWavesNowAnswer(now, cal);
-        if (ans) {
-          // Clear pending schedule-wave prompts so we don't loop asking "gelombang yang mana".
-          try {
-            const currentState = session ? session.state : 'root';
-            const cleared = { ...(sessionData || {}) };
-            delete cleared.pendingScheduleWave;
-            delete cleared.pendingWaveClarification;
-            delete cleared.pendingFollowupChoice;
-            await prisma.session.upsert({
-              where: { chatId },
-              create: { chatId, state: currentState, data: cleared },
-              update: { state: currentState, data: cleared }
-            });
-          } catch (e) {
-            logger.warn({ err: e.message }, '[Provider] Failed to clear pending flags for open-waves-now');
-          }
-
-          await sendBotMessage(chatId, ans);
-          return res.send({ ok: true, source: 'open_waves_now' });
-        }
-      }
-
-      // 2) Fee basics fast-path
-      if (!menuFreshFast && HAS_BUNDLED_RAG_INDEX) {
-        const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(trimmedFast);
-        const feeChoice = parseFeeDetailChoice(trimmedFast);
-        const programFast = extractProgramHint(trimmedFast) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
-
-        if (!mentionsDiscountOrWave && feeChoice && programFast) {
-          const feeBasics = extractFeeBasicsFromBundledIndex();
-          const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics);
-          if (fast) {
-            await sendBotMessage(chatId, fast);
-            return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice });
-          }
-        }
-      }
-    } catch (e) {
-      logger.warn({ err: e.message }, '[Provider] Deterministic fast-path failed');
-    }
     // Deteksi sederhana untuk handover ke human agent
     if (/\b(admin|cs|complain|komplain)\b/i.test(text)) {
       // Default behavior: offer handover first (do not switch immediately)
@@ -4625,6 +4459,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
         } catch (e) {
           // ignore normalization failure
+        }
+
+        // Fast-path: answer common fee basics deterministically from bundled index
+        // to avoid OpenAI latency (target <3s) when the program is known.
+        try {
+          const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(text);
+          const feeChoice = parseFeeDetailChoice(trimmed);
+          const programFast = extractProgramHint(text) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+
+          if (!mentionsDiscountOrWave && feeChoice && programFast && HAS_BUNDLED_RAG_INDEX) {
+            const feeBasics = extractFeeBasicsFromBundledIndex();
+            const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics);
+            if (fast) {
+              await sendBotMessage(chatId, fast);
+              return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice });
+            }
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Fast fee path failed');
         }
 
         const ragResult = await ragQuery(ragQuestion, topK, ragOptions);

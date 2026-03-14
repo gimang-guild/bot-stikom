@@ -44,6 +44,16 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
   });
 
+  test('program registration fee question returns short answer (SI)', async () => {
+    const res = await query('berapa biaya pendaftaran prodi si');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-program-fee-registration');
+    expect(String(res.answer || '')).toMatch(/Sistem\s+Informasi/i);
+    expect(String(res.answer || '')).toMatch(/Rp\s*500\.000/i);
+    // Keep it short (avoid sending multi-page table to WhatsApp).
+    expect(String(res.answer || '').length).toBeLessThan(240);
+  });
+
   test('general dual degree question lists UTB, DNUI, and HELP', async () => {
     const res = await query('apakah ada program dual degree di stikom?');
     expect(res && res.success).toBe(true);

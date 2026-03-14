@@ -525,6 +525,94 @@ function tryStructuredCurrentOpenWavesAnswer(question) {
   return null;
 }
 
+function tryStructuredProgramRegistrationFeeAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion);
+  const q = String(currentQ || '').trim();
+  if (!q) return null;
+  const qLower = q.toLowerCase();
+
+  // Only for simple registration-fee asks (keep short to avoid WhatsApp send failures).
+  const asksRegistrationFee = /(biaya|uang)\s+pendaftaran/i.test(qLower) || /biaya\s+daftar\b/i.test(qLower);
+  if (!asksRegistrationFee) return null;
+  if (/(potongan|diskon|beasiswa|gelombang)/i.test(qLower)) return null;
+  if (/(rincian|detail|komponen|dpp|semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) return null;
+
+  // Detect program hint (S1 SI/TI/BD share one table; SK has its own table).
+  const detectProgram = () => {
+    if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(qLower)) return { program: 'Sistem Komputer', key: 'sk' };
+    if (/sistem\s+informasi|\bprodi\s*si\b|\bjurusan\s*si\b/i.test(qLower)) return { program: 'Sistem Informasi', key: 's1' };
+    if (/teknologi\s+informasi|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(qLower)) return { program: 'Teknologi Informasi', key: 's1' };
+    if (/bisnis\s+digital|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(qLower)) return { program: 'Bisnis Digital', key: 's1' };
+
+    // Loose code parsing only when tied to program context.
+    if (/\b(prodi|program\s+studi|jurusan)\b/i.test(qLower)) {
+      const m = /\b(ti|si|bd|sk)\b/i.exec(qLower);
+      if (m && m[1]) {
+        const code = m[1].toLowerCase();
+        if (code === 'sk') return { program: 'Sistem Komputer', key: 'sk' };
+        if (code === 'si') return { program: 'Sistem Informasi', key: 's1' };
+        if (code === 'ti') return { program: 'Teknologi Informasi', key: 's1' };
+        if (code === 'bd') return { program: 'Bisnis Digital', key: 's1' };
+      }
+    }
+
+    return null;
+  };
+
+  const prog = detectProgram();
+  if (!prog) return null;
+
+  const fullIndex = loadIndex();
+  if (!Array.isArray(fullIndex) || fullIndex.length === 0) return null;
+
+  const keyRe = prog.key === 'sk'
+    ? /(PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAMSTUDISISTEMKOMPUTER)/i
+    : /(PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI|TEKNOLOGI\s*INFORMASI|TEKNOLOGIINFORMASI|BISNIS\s*DIGITAL|BISNISDIGITAL)/i;
+
+  // Pick the best trainingId that contains the regular-class fee table for the program.
+  const idCounts = new Map();
+  for (const item of fullIndex) {
+    const chunk = item && item.chunk ? String(item.chunk) : '';
+    const trainingId = item && item.trainingId ? String(item.trainingId) : '';
+    if (!chunk || !trainingId) continue;
+    if (!keyRe.test(chunk)) continue;
+    if (!/RINCIAN\s*BIAYA\s*PENDIDIKAN/i.test(chunk) && !/RINCIANBIAYAPENDIDIKAN/i.test(chunk)) continue;
+    const prev = idCounts.get(trainingId) || 0;
+    const bonus = /\bPendaftaran\b/i.test(chunk) ? 2 : 0;
+    idCounts.set(trainingId, prev + 1 + bonus);
+  }
+
+  let bestTrainingId = null;
+  let bestScore = -1;
+  for (const [tid, score] of idCounts.entries()) {
+    if (score > bestScore) {
+      bestScore = score;
+      bestTrainingId = tid;
+    }
+  }
+
+  const candidates = bestTrainingId
+    ? fullIndex.filter(i => i && String(i.trainingId || '') === bestTrainingId).map(i => String(i.chunk || ''))
+    : fullIndex.map(i => String(i && i.chunk ? i.chunk : '')).filter(t => keyRe.test(t) && (/RINCIAN\s*BIAYA\s*PENDIDIKAN/i.test(t) || /RINCIANBIAYAPENDIDIKAN/i.test(t)));
+
+  if (!candidates || candidates.length === 0) return null;
+
+  const combined = candidates.join('\n');
+  const flat = combined.replace(/\\n/g, '\n').replace(/[\r\n]+/g, '\n');
+
+  // Extract registration fee number (e.g., 500.000)
+  const m = /\bPendaftaran\b[^0-9]{0,30}([0-9]{1,3}(?:\.[0-9]{3})+|[0-9]{6,})/i.exec(flat);
+  if (!m || !m[1]) return null;
+
+  const amount = String(m[1]).trim();
+  const timing = /Pada\s+Saat\s+Daftar/i.test(flat) ? ' (dibayar saat daftar)' : '';
+
+  return {
+    answer: `Untuk Prodi ${prog.program}, biaya pendaftaran: Rp ${amount}${timing}.`,
+    source: 'rag-program-fee-registration'
+  };
+}
+
 // Bersihkan beberapa frasa yang kurang nyaman dibaca user
 function cleanAnswerLanguage(answer) {
   if (!answer || typeof answer !== 'string') return answer;
@@ -1870,6 +1958,38 @@ async function query(question, topK = 3, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Fee-breakdown early rule failed');
+    }
+
+    // Deterministic rule: "gelombang yang sedang dibuka sekarang" should not depend on retrieval/coverage.
+    // This fixes cases where relevance/coverage guards return null even though the schedule table exists.
+    try {
+      const currentOpen = tryStructuredCurrentOpenWavesAnswer(extractCurrentUserQuestionText(question));
+      if (currentOpen && currentOpen.answer) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(currentOpen.answer),
+          source: currentOpen.source || 'rag-current-open-waves',
+          contexts: []
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Current-open-waves early rule failed');
+    }
+
+    // Deterministic rule: short question "biaya pendaftaran prodi SI/TI/BD/SK" should return a short answer.
+    // Avoids WhatsApp send failures due to overly long breakdown answers.
+    try {
+      const feeReg = tryStructuredProgramRegistrationFeeAnswer(question);
+      if (feeReg && feeReg.answer) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(feeReg.answer),
+          source: feeReg.source || 'rag-program-fee-registration',
+          contexts: []
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Program registration-fee early rule failed');
     }
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
