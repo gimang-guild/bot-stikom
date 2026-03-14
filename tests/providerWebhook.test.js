@@ -32,6 +32,10 @@ jest.mock('../src/engine/ragEngine', () => ({
   query: jest.fn().mockResolvedValue({ success: true, answer: null, source: 'rag-no-match', contexts: [] })
 }));
 
+jest.mock('../src/engine/webSearchFallback', () => ({
+  webSearchFallbackAnswer: jest.fn().mockResolvedValue({ ok: false, reason: 'mock_default' })
+}));
+
 let providerRouterFactory;
 let prisma;
 
@@ -94,6 +98,35 @@ describe('Provider webhook', () => {
     app = express();
     app.use(express.json());
     app.use('/provider', providerRouterFactory(provider));
+  });
+
+  test('faculty question: if RAG says "not in data", route uses website excerpt fallback when enabled', async () => {
+    process.env.ENABLE_RAG = 'true';
+    process.env.ENABLE_WEB_SEARCH_FALLBACK = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({
+      success: true,
+      answer: 'Info "fakultas apa saja" tidak tercantum di data yang ada. Yang tersedia hanya rincian biaya...',
+      source: 'rag',
+      contexts: []
+    });
+
+    const web = require('../src/engine/webSearchFallback');
+    web.webSearchFallbackAnswer.mockResolvedValue({ ok: true, answer: 'WEB SNIPPET ANSWER', intent: 'academics' });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'fakultas apa saja yang ada di stikom?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('web_search_fallback_after_rag');
+    expect(provider.sendMessage).toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('WEB SNIPPET ANSWER');
+    expect(web.webSearchFallbackAnswer).toHaveBeenCalledTimes(1);
   });
   
   test('PMB submenu numeric reply works even if last bot menu text is missing (pendingPmbMenu)', async () => {

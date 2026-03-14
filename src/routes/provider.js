@@ -858,6 +858,34 @@ module.exports = function (provider) {
     return true;
   }
 
+  function looksLikeMissingInfoOrMismatchAnswer(questionText, answerText) {
+    const q = String(questionText || '')
+      .replace(/[^ -\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toLowerCase();
+    const a = String(answerText || '')
+      .replace(/[^ -\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toLowerCase();
+
+    if (!a) return true;
+
+    // Common honest-but-unhelpful patterns from the AI/RAG layer.
+    if (/(tidak\s+tercantum|tidak\s+ada|belum\s+ada).{0,40}\b(data|training)\b/i.test(a)) return true;
+    if (/informasi\s+.*belum\s+tersedia/i.test(a)) return true;
+    if (/saya\s+belum\s+(punya|memiliki)\s+informasi/i.test(a)) return true;
+
+    // Mismatch heuristic: user asks about faculty/academics, but answer drifts to fee/cost-only.
+    const asksFaculty = /\bfakultas\b/i.test(q);
+    const answerMentionsFaculty = /\bfakultas\b/i.test(a);
+    const answerLooksLikeCost = /(rincian\s+biaya|biaya\s+pendaftaran|biaya\s+pendidikan|\bdpp\b|per\s*semester|cicil)/i.test(a);
+    if (asksFaculty && !answerMentionsFaculty && answerLooksLikeCost) return true;
+
+    return false;
+  }
+
   function isSimpleGreeting(text) {
     const t = String(text || '')
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')
@@ -4257,6 +4285,22 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         const ragResult = await ragQuery(ragQuestion, topK, ragOptions);
         if (ragResult.success && ragResult.answer) {
+          // If RAG returns a clear "info not in data" / mismatched answer, try non-AI website excerpt fallback.
+          // This improves coverage for in-scope questions that exist on the official STIKOM website.
+          try {
+            const enableWeb = String(process.env.ENABLE_WEB_SEARCH_FALLBACK || 'false').toLowerCase() === 'true';
+            const inScope = !isOutOfScopeNonStikomQuestion(text, sessionData);
+            if (enableWeb && inScope && looksLikeMissingInfoOrMismatchAnswer(text, ragResult.answer)) {
+              const web = await webSearchFallbackAnswer(text, { seedUrl: process.env.WEB_SEARCH_SEED_URL || 'https://www.stikom-bali.ac.id/id/' });
+              if (web && web.ok && web.answer) {
+                await sendBotMessage(chatId, web.answer);
+                return res.send({ ok: true, source: 'web_search_fallback_after_rag', intent: web.intent || null });
+              }
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Web fallback after RAG failed');
+          }
+
           await sendBotMessage(chatId, ragResult.answer);
 
           // If the answer is a wave clarification prompt (e.g. "Anda ingin informasi apa untuk gelombang 2 B?"),

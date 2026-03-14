@@ -34,6 +34,10 @@ jest.mock('../src/engine/ragEngine', () => ({
   query: jest.fn().mockResolvedValue({ success: true, answer: null, source: 'rag-no-match', contexts: [] })
 }));
 
+jest.mock('../src/engine/webSearchFallback', () => ({
+  webSearchFallbackAnswer: jest.fn().mockResolvedValue({ ok: false, reason: 'mock_default' })
+}));
+
 let providerRouterFactory;
 let prisma;
 
