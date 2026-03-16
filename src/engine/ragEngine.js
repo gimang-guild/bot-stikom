@@ -1936,11 +1936,24 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     let out = String(s || '').trim();
     if (!out) return out;
 
+    // Humanize common OCR concatenations: insert spaces between letters/digits and camelCase boundaries.
+    // Keep conservative: only affects mixed alnum tokens.
+    const humanizeOcrConcat = (v) => {
+      let t = String(v || '');
+      if (!t) return t;
+      t = t
+        .replace(/([A-Za-z])([0-9])/g, '$1 $2')
+        .replace(/([0-9])([A-Za-z])/g, '$1 $2')
+        .replace(/([a-z])([A-Z])/g, '$1 $2');
+      return t;
+    };
+
     // Common OCR concatenations in the PMB fee tables
     out = out.replace(/DanaPendidikanPokok\s*\(\s*DPP\s*\)/gi, 'Dana Pendidikan Pokok (DPP)');
     out = out.replace(/DanaPendidikanPokok/gi, 'Dana Pendidikan Pokok');
     out = out.replace(/BiayaPendidikanPerSemester/gi, 'Biaya Pendidikan Per Semester');
     out = out.replace(/BiayaPengalamanIndustri/gi, 'Biaya Pengalaman Industri');
+    out = out.replace(/Biaya\s*Pengalaman\s*Industri/gi, 'Biaya Pengalaman Industri');
     out = out.replace(/Jas\s*Alamater/gi, 'Jas Almamater');
     out = out.replace(/Kaos\s*,\s*Tas\s*,\s*GMTI/gi, 'Kaos, Tas, GMTI');
     out = out.replace(/Kaos\s*,\s*Topi\s*,\s*GMTI/gi, 'Kaos, Topi, GMTI');
@@ -1954,6 +1967,9 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     out = out.replace(/Dicicil\s*2\s*Kali/gi, 'Dicicil 2 kali');
     out = out.replace(/Dicicil2Kali/gi, 'Dicicil 2 kali');
     out = out.replace(/dicicil2kali/gi, 'dicicil 2 kali');
+    out = out.replace(/Dicicil\s*5\s*Kali\s*Per\s*Semester/gi, 'Dicicil 5 kali per semester');
+    out = out.replace(/Dicicil5KaliPerSemester/gi, 'Dicicil 5 kali per semester');
+    out = out.replace(/PerSemester/gi, 'Per Semester');
     out = out.replace(/s\.d\s*UTS\-?1/gi, 's/d UTS-1');
     out = out.replace(/s\/d\s*UTS\-?1/gi, 's/d UTS-1');
     out = out.replace(/s\/d\s*UTS\b/gi, 's/d UTS');
@@ -1986,6 +2002,9 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     out = out.replace(/\bWaktu\s*Pembayaran\b/gi, '');
     out = out.replace(/\bBiayaRp\b/gi, '');
     out = out.replace(/\bRp\s*Waktu\b/gi, '');
+
+    // Apply OCR humanization late so it can fix remaining tokens like "Nasional2.500.000".
+    out = humanizeOcrConcat(out);
 
     out = out.replace(/\s{2,}/g, ' ').trim();
     return out;
@@ -2027,13 +2046,28 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
 
     // Special case: "Biaya Pengalaman Industri" often has 3 amounts (Internasional/Nasional/Lokal).
     const segLower = seg.join(' ').toLowerCase();
-    const allAmounts = seg.filter(looksLikeAmount).map(normalizeAmount);
+    const extractAmountsFromText = (txt) => {
+      const raw = String(txt || '');
+      if (!raw) return [];
+      const found = [];
+      const re = /(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})/g;
+      let m;
+      while ((m = re.exec(raw)) !== null) {
+        const v = normalizeAmount(m[1]);
+        if (v) found.push(v);
+      }
+      return found;
+    };
+
+    const allAmounts = Array.from(new Set([
+      ...seg.filter(looksLikeAmount).map(normalizeAmount),
+      ...extractAmountsFromText(seg.join(' '))
+    ].filter(Boolean)));
     const mentionsBPI = /biaya\s*pengalaman\s*industri/i.test(segLower) || /pengalaman\s*industri/i.test(segLower);
     const mentionsAllTiers = segLower.includes('internasional') && segLower.includes('nasional') && segLower.includes('lokal');
     if (mentionsBPI && mentionsAllTiers && allAmounts.length >= 3) {
-      const uniq = Array.from(new Set(allAmounts));
-      if (uniq.length >= 3) {
-        const sorted = uniq
+      if (allAmounts.length >= 3) {
+        const sorted = allAmounts
           .slice(0, 6)
           .sort((a, b) => parseMoneyToInt(b) - parseMoneyToInt(a));
 
@@ -2044,8 +2078,14 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
         ].filter(x => x.amount);
 
         if (tierMap.length === 3) {
+          let bpiTiming = '';
+          if (/dicicil/i.test(segLower)) {
+            bpiTiming = /dicicil\s*5\s*kali|dicicil5kali/i.test(segLower)
+              ? 'Dicicil 5 kali per semester'
+              : 'Dicicil';
+          }
           for (const tm of tierMap) {
-            items.push({ label: `Biaya Pengalaman Industri (${tm.tier})`, amount: tm.amount, timing: '' });
+            items.push({ label: `Biaya Pengalaman Industri (${tm.tier})`, amount: tm.amount, timing: bpiTiming });
           }
           continue;
         }
