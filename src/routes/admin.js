@@ -918,6 +918,22 @@ router.post('/upload', upload.single('file'), async (req, res, next) => {
     }
   });
 
+  // Get full message history for any chat (BOT/HUMAN)
+  router.get('/chats/:chatId/messages', async (req, res, next) => {
+    try {
+      const chatId = req.params.chatId;
+      if (!chatId) {
+        return res.status(400).send({ error: 'chatId required' });
+      }
+
+      const messages = await getChatMessages(chatId);
+      res.send(messages);
+    } catch (err) {
+      console.error('[GET /admin/chats/:chatId/messages] Error:', err.message);
+      next(err);
+    }
+  });
+
   // Get full message history for a chat
   router.get('/live-chats/:chatId/messages', async (req, res, next) => {
     try {

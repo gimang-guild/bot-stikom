@@ -844,6 +844,45 @@
         padding-inline: 14px;
       }
     }
+
+    .chat-messages-wrap {
+      position: relative;
+      flex: 1;
+      margin-bottom: 8px;
+    }
+
+    .chat-messages-box {
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 8px;
+      overflow-y: auto;
+      font-size: 0.88em;
+      background: #f9fafb;
+      height: 420px;
+      max-height: 420px;
+    }
+
+    .chat-scroll-bottom-btn {
+      position: absolute;
+      right: 10px;
+      bottom: 10px;
+      width: 34px;
+      height: 34px;
+      border-radius: 999px;
+      border: 1px solid #d1d5db;
+      background: rgba(255, 255, 255, 0.95);
+      color: #111827;
+      cursor: pointer;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 8px 18px rgba(15, 23, 42, 0.12);
+    }
+
+    .chat-scroll-bottom-btn:hover {
+      background: #ffffff;
+      border-color: #9ca3af;
+    }
   </style>
 </head>
 <body>
@@ -881,6 +920,7 @@
             <button class="tab-btn" onclick="switchTab('menu')">📋 <span class="label">Menu</span></button>
             <button class="tab-btn" onclick="switchTab('broadcast')">📢 <span class="label">Broadcast</span></button>
             <button class="tab-btn" onclick="switchTab('livechat')">👥 <span class="label">Live Chat</span></button>
+            <button class="tab-btn" onclick="switchTab('history')">🕘 <span class="label">Histori</span></button>
             <button class="tab-btn" onclick="switchTab('training')">📚 <span class="label">Training Data</span></button>
             <button class="tab-btn" onclick="switchTab('whatsapp')">💬 <span class="label">WhatsApp</span></button>
             <button class="tab-btn" onclick="switchTab('test')">🧪 <span class="label">Testing</span></button>
@@ -1431,7 +1471,7 @@
           </div>
         </div>
 
-        <div style="background:#ffffff; border:1px solid #e5e7eb; border-radius:10px; padding:12px; min-height:260px; display:flex; flex-direction:column;">
+        <div style="background:#ffffff; border:1px solid #e5e7eb; border-radius:10px; padding:12px; min-height:260px; display:flex; flex-direction:column; max-height:560px;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
             <div>
               <strong id="liveChatHeader">Pilih chat di sebelah kiri</strong>
@@ -1442,7 +1482,10 @@
             </div>
           </div>
 
-          <div id="liveChatMessages" style="flex:1; border:1px solid #e5e7eb; border-radius:8px; padding:8px; overflow-y:auto; font-size:0.88em; background:#f9fafb; margin-bottom:8px;"></div>
+          <div class="chat-messages-wrap">
+            <div id="liveChatMessages" class="chat-messages-box"></div>
+            <button type="button" id="liveChatScrollBottomBtn" class="chat-scroll-bottom-btn" title="Scroll ke pesan terbaru">⬇️</button>
+          </div>
 
           <form onsubmit="sendLiveChatReply(event)" style="margin-top:4px;">
             <textarea id="liveChatReplyText" rows="2" placeholder="Ketik balasan untuk dikirim via WhatsApp..." style="width:100%; resize:vertical; margin-bottom:6px;"></textarea>
@@ -1452,6 +1495,40 @@
               <button type="submit" style="padding:6px 14px; font-size:0.9em;">📨 Kirim Balasan</button>
             </div>
           </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- HISTORY TAB -->
+    <div id="history" class="tab-content">
+      <h2>Histori Chat (Bot) + Recap</h2>
+      <p style="margin-bottom: 16px; color: #666;">Lihat riwayat chat user dengan bot dan ringkasan pertanyaan yang paling sering ditanyakan.</p>
+
+      <div style="display:flex; gap:10px; align-items:center; margin-bottom:12px;">
+        <input type="text" id="historyChatId" placeholder="Masukkan chatId (contoh: 628123456789)" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid #e5e7eb; font-size:0.9em;" />
+        <button type="button" style="padding:8px 12px; font-size:0.9em;" onclick="loadChatHistory()">🔎 Lihat Histori</button>
+      </div>
+
+      <div style="display:grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items:flex-start;">
+        <div style="background:#ffffff; border:1px solid #e5e7eb; border-radius:10px; padding:12px; display:flex; flex-direction:column; max-height:560px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <div>
+              <strong id="historyHeader">Masukkan chatId untuk melihat histori</strong>
+              <div id="historySubheader" style="font-size:0.8em; color:#6b7280;"></div>
+            </div>
+          </div>
+
+          <div class="chat-messages-wrap">
+            <div id="historyMessages" class="chat-messages-box"></div>
+            <button type="button" id="historyScrollBottomBtn" class="chat-scroll-bottom-btn" title="Scroll ke pesan terbaru">⬇️</button>
+          </div>
+        </div>
+
+        <div style="background:#f9fafb; border:1px solid #e5e7eb; border-radius:10px; padding:12px; max-height:560px; overflow-y:auto;">
+          <strong>Recap pertanyaan yang sering muncul</strong>
+          <div id="historyRecap" style="margin-top:10px; font-size:0.9em; color:#374151;">
+            <div style="color:#9ca3af; font-size:0.9em;">Belum ada data.</div>
+          </div>
         </div>
       </div>
     </div>
@@ -1717,9 +1794,39 @@
         if (tabName === 'whatsapp') loadWhatsAppConfig();
         if (tabName === 'test') loadTestTab();
         if (tabName === 'livechat') loadLiveChats();
+        if (tabName === 'history') initHistoryTab();
       } catch (err) {
         console.error('[Tab] Error:', err);
       }
+    }
+
+    function isNearBottom(el) {
+      return (el.scrollHeight - el.scrollTop - el.clientHeight) < 24;
+    }
+
+    function setupScrollToBottom(boxId, btnId) {
+      const box = document.getElementById(boxId);
+      const btn = document.getElementById(btnId);
+      if (!box || !btn) return;
+
+      if (box.dataset.scrollToBottomSetup === '1') return;
+      box.dataset.scrollToBottomSetup = '1';
+
+      const update = () => {
+        btn.style.display = isNearBottom(box) ? 'none' : 'inline-flex';
+      };
+
+      btn.onclick = () => {
+        box.scrollTop = box.scrollHeight;
+        update();
+      };
+
+      box.addEventListener('scroll', update);
+      update();
+    }
+
+    function initHistoryTab() {
+      setupScrollToBottom('historyMessages', 'historyScrollBottomBtn');
     }
 
     // ============ LOGIN FUNCTIONS ============
@@ -3637,6 +3744,136 @@
       }
     }
 
+    async function loadChatHistory() {
+      const input = document.getElementById('historyChatId');
+      const chatId = (input?.value || '').trim();
+      const box = document.getElementById('historyMessages');
+      const header = document.getElementById('historyHeader');
+      const sub = document.getElementById('historySubheader');
+      const recap = document.getElementById('historyRecap');
+
+      if (!chatId) {
+        showAlert('❌ Masukkan chatId terlebih dahulu', 'error');
+        return;
+      }
+
+      try {
+        if (box) box.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Loading...</div>';
+        if (recap) recap.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Loading...</div>';
+
+        const res = await fetch(`${API_BASE}/admin/chats/${encodeURIComponent(chatId)}/messages`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          showAlert(`❌ Error load histori: ${err.error || res.status}`, 'error');
+          if (box) box.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Gagal load histori.</div>';
+          if (recap) recap.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Gagal load recap.</div>';
+          return;
+        }
+
+        const messages = await res.json();
+
+        if (header) header.textContent = `Chat ID: ${chatId}`;
+        if (sub) sub.textContent = `Total pesan tersimpan: ${Array.isArray(messages) ? messages.length : 0}`;
+
+        if (!Array.isArray(messages) || messages.length === 0) {
+          if (box) box.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Belum ada riwayat pesan yang tersimpan.</div>';
+          if (recap) recap.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Tidak ada pesan user untuk direcap.</div>';
+          return;
+        }
+
+        let html = '';
+        messages.forEach(msg => {
+          const time = msg.at ? new Date(msg.at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '';
+          let align = 'flex-start';
+          let bg = '#e5e7eb';
+          let color = '#111827';
+          let label = msg.direction || 'user';
+
+          if (msg.direction === 'user') {
+            align = 'flex-start';
+            bg = '#e5e7eb';
+            label = 'User';
+          } else if (msg.direction === 'bot') {
+            align = 'flex-end';
+            bg = '#dbebff';
+            label = 'Bot';
+          } else if (msg.direction === 'agent') {
+            align = 'flex-end';
+            bg = '#dcfce7';
+            label = 'Agent';
+          } else {
+            align = 'center';
+            bg = '#fef9c3';
+            label = 'System';
+          }
+
+          html += `
+            <div style="display:flex; justify-content:${align}; margin-bottom:4px;">
+              <div style="max-width:80%; background:${bg}; color:${color}; padding:6px 8px; border-radius:6px; font-size:0.85em;">
+                <div style="font-size:0.75em; color:#6b7280; margin-bottom:2px;">${label} · ${time}</div>
+                <div style="white-space:pre-wrap;">${(msg.message || '').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</div>
+              </div>
+            </div>
+          `;
+        });
+
+        if (box) {
+          box.innerHTML = html;
+          box.scrollTop = box.scrollHeight;
+        }
+
+        if (recap) {
+          recap.innerHTML = buildHistoryRecapHtml(messages);
+        }
+      } catch (err) {
+        console.error('[History] Exception:', err);
+        showAlert(`❌ Error load histori: ${err.message}`, 'error');
+      }
+    }
+
+    function normalizeQuestion(text) {
+      return String(text || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function buildHistoryRecapHtml(messages) {
+      const counts = new Map();
+      let userCount = 0;
+
+      (messages || []).forEach(m => {
+        if (!m || m.direction !== 'user') return;
+        const raw = (m.message || '').trim();
+        if (!raw) return;
+        userCount += 1;
+        const key = normalizeQuestion(raw);
+        if (!key) return;
+        counts.set(key, (counts.get(key) || 0) + 1);
+      });
+
+      if (counts.size === 0) {
+        return '<div style="color:#9ca3af; font-size:0.9em;">Tidak ada pesan user untuk direcap.</div>';
+      }
+
+      const top = Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 12);
+
+      let html = `<div style="color:#6b7280; font-size:0.85em; margin-bottom:8px;">Total pesan user: ${userCount}</div>`;
+      html += '<ol style="padding-left:18px;">';
+      top.forEach(([q, c]) => {
+        const safe = q.replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        html += `<li style="margin-bottom:8px;"><div style="font-weight:600;">${safe}</div><div style="color:#6b7280; font-size:0.85em;">Ditanyakan: ${c}x</div></li>`;
+      });
+      html += '</ol>';
+      return html;
+    }
+
     async function sendLiveChatReply(e) {
       e.preventDefault();
       if (!currentLiveChatId) {
@@ -3730,6 +3967,10 @@
         showAlert(`❌ Error end handover: ${err.message}`, 'error');
       }
     }
+
+    // Setup scroll buttons once at startup
+    setupScrollToBottom('liveChatMessages', 'liveChatScrollBottomBtn');
+    setupScrollToBottom('historyMessages', 'historyScrollBottomBtn');
   </script>
 </body>
 </html>
