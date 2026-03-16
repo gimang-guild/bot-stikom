@@ -895,10 +895,10 @@
       </div>
       <div class="header-right">
         <div class="header-user">
-          <div class="header-avatar">AD</div>
+          <div class="header-avatar" id="headerAvatar">AD</div>
           <div class="header-user-info">
-            <span class="header-user-name">Admin</span>
-            <span class="header-user-role">WhatsApp Automation</span>
+            <span class="header-user-name" id="headerUserName">Admin</span>
+            <span class="header-user-role" id="headerUserRole">WhatsApp Automation</span>
           </div>
         </div>
       </div>
@@ -914,17 +914,17 @@
         </div>
         <div class="tabs">
           <div class="tabs-group">
-            <button class="tab-btn active" onclick="switchTab('analytics')">📊 <span class="label">Dashboard</span></button>
-            <button class="tab-btn" onclick="switchTab('keywords')">📝 <span class="label">Keywords</span></button>
-            <button class="tab-btn" onclick="switchTab('settings')">⚙️ <span class="label">Settings</span></button>
-            <button class="tab-btn" onclick="switchTab('menu')">📋 <span class="label">Menu</span></button>
-            <button class="tab-btn" onclick="switchTab('broadcast')">📢 <span class="label">Broadcast</span></button>
-            <button class="tab-btn" onclick="switchTab('livechat')">👥 <span class="label">Live Chat</span></button>
-            <button class="tab-btn" onclick="switchTab('history')">🕘 <span class="label">Histori</span></button>
-            <button class="tab-btn" onclick="switchTab('training')">📚 <span class="label">Training Data</span></button>
-            <button class="tab-btn" onclick="switchTab('whatsapp')">💬 <span class="label">WhatsApp</span></button>
-            <button class="tab-btn" onclick="switchTab('test')">🧪 <span class="label">Testing</span></button>
-            <button class="tab-btn" onclick="switchTab('docs'); loadDocs();">📖 <span class="label">Docs</span></button>
+            <button class="tab-btn active" data-tab="analytics" onclick="switchTab('analytics')">📊 <span class="label">Dashboard</span></button>
+            <button class="tab-btn" data-tab="keywords" onclick="switchTab('keywords')">📝 <span class="label">Keywords</span></button>
+            <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')">⚙️ <span class="label">Settings</span></button>
+            <button class="tab-btn" data-tab="menu" onclick="switchTab('menu')">📋 <span class="label">Menu</span></button>
+            <button class="tab-btn" data-tab="broadcast" onclick="switchTab('broadcast')">📢 <span class="label">Broadcast</span></button>
+            <button class="tab-btn" data-tab="livechat" onclick="switchTab('livechat')">👥 <span class="label">Live Chat</span></button>
+            <button class="tab-btn" data-tab="history" onclick="switchTab('history')">🕘 <span class="label">Histori</span></button>
+            <button class="tab-btn" data-tab="training" onclick="switchTab('training')">📚 <span class="label">Training Data</span></button>
+            <button class="tab-btn" data-tab="whatsapp" onclick="switchTab('whatsapp')">💬 <span class="label">WhatsApp</span></button>
+            <button class="tab-btn" data-tab="test" onclick="switchTab('test')">🧪 <span class="label">Testing</span></button>
+            <button class="tab-btn" data-tab="docs" onclick="switchTab('docs'); loadDocs();">📖 <span class="label">Docs</span></button>
           </div>
           <button class="tab-btn tab-logout" onclick="logout(); return false;">🚪 <span class="label">Logout</span></button>
         </div>
@@ -1289,6 +1289,7 @@
             <tr>
               <th>Filename</th>
               <th>Source</th>
+              <th>Uploader</th>
               <th>Status</th>
               <th>Dibuat</th>
               <th>Aksi</th>
@@ -1690,6 +1691,89 @@
     })();
     let token = localStorage.getItem('admin_token');
     let alertModalTimeout = null;
+    let currentUser = null;
+
+    function decodeJwtPayload(jwtToken) {
+      try {
+        if (!jwtToken || typeof jwtToken !== 'string') return null;
+        const parts = jwtToken.split('.');
+        if (parts.length !== 3) return null;
+        let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        while (base64.length % 4) base64 += '=';
+        const jsonPayload = decodeURIComponent(
+          atob(base64)
+            .split('')
+            .map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+            .join('')
+        );
+        return JSON.parse(jsonPayload);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function isAdminRole(role) {
+      const r = String(role || '').toLowerCase();
+      return r === 'admin' || r === 'superadmin';
+    }
+
+    function setCurrentUserFromToken(jwtToken) {
+      const payload = decodeJwtPayload(jwtToken);
+      if (!payload) {
+        currentUser = null;
+        return;
+      }
+      currentUser = {
+        adminId: payload.adminId || null,
+        username: payload.username || null,
+        displayName: payload.displayName || null,
+        role: payload.role || null
+      };
+    }
+
+    function updateHeaderUser() {
+      const nameEl = document.getElementById('headerUserName');
+      const roleEl = document.getElementById('headerUserRole');
+      const avatarEl = document.getElementById('headerAvatar');
+
+      const name = (currentUser && (currentUser.displayName || currentUser.username)) ? String(currentUser.displayName || currentUser.username) : 'Admin';
+      const role = (currentUser && currentUser.role) ? String(currentUser.role) : 'admin';
+
+      if (nameEl) nameEl.textContent = name;
+      if (roleEl) roleEl.textContent = role;
+      if (avatarEl) {
+        const initials = name
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map(s => s[0].toUpperCase())
+          .join('');
+        avatarEl.textContent = initials || 'AD';
+      }
+    }
+
+    function applyRoleUiRestrictions() {
+      const allowedTabs = (currentUser && !isAdminRole(currentUser.role))
+        ? new Set(['analytics', 'training'])
+        : null; // null means allow all
+
+      const tabButtons = document.querySelectorAll('.tab-btn[data-tab]');
+      tabButtons.forEach(btn => {
+        const tab = btn.getAttribute('data-tab');
+        if (!tab) return;
+        const allowed = !allowedTabs || allowedTabs.has(tab);
+        btn.style.display = allowed ? '' : 'none';
+      });
+
+      // If currently active tab is not allowed, force switch.
+      if (allowedTabs) {
+        const activeContent = document.querySelector('.tab-content.active');
+        const activeId = activeContent ? activeContent.id : null;
+        if (activeId && !allowedTabs.has(activeId)) {
+          switchTab('analytics');
+        }
+      }
+    }
     
     // ============ UTILITY FUNCTIONS ============
     function showAlert(message, type = 'info') {
@@ -1764,6 +1848,15 @@
     function switchTab(tabName) {
       try {
         console.log('[Tab] Switching to:', tabName);
+
+        if (currentUser && !isAdminRole(currentUser.role)) {
+          const allowed = tabName === 'analytics' || tabName === 'training';
+          if (!allowed) {
+            showAlert('⛔ Akses dibatasi. Role Anda hanya bisa melihat Dashboard & Training Data.', 'error');
+            return;
+          }
+        }
+
         const contents = document.querySelectorAll('.tab-content');
         contents.forEach(c => c.classList.remove('active'));
         
@@ -1778,15 +1871,9 @@
         // Remove active class from all tab buttons
         const btns = document.querySelectorAll('.tab-btn');
         btns.forEach(b => b.classList.remove('active'));
-        
-        // Find and activate the correct button by checking onclick attribute
-        const btnArray = Array.from(btns);
-        const activeBtn = btnArray.find(b => {
-          const onclickAttr = b.getAttribute('onclick');
-          if (!onclickAttr) return false;
-          // Check if onclick contains switchTab('tabName')
-          return onclickAttr.includes(`switchTab('${tabName}')`);
-        });
+
+        // Activate the correct button
+        const activeBtn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
         
         if (activeBtn) {
           activeBtn.classList.add('active');
@@ -1898,6 +1985,9 @@
           localStorage.setItem('admin_token', token);
           console.log('[Login] Token stored successfully');
           document.getElementById('loginModal').remove();
+          setCurrentUserFromToken(token);
+          updateHeaderUser();
+          applyRoleUiRestrictions();
           switchTab('analytics');
           showAlert('✅ Login berhasil!', 'success');
         } else {
@@ -1937,6 +2027,9 @@
         showLoginForm();
       } else {
         console.log('[INFO] User sudah login');
+        setCurrentUserFromToken(token);
+        updateHeaderUser();
+        applyRoleUiRestrictions();
         switchTab('analytics');
       }
       startRealtimeAnalyticsDateTime();
@@ -2603,8 +2696,10 @@
       tbody.innerHTML = '';
       if (pager) pager.innerHTML = '';
 
+      const canDeactivate = currentUser ? isAdminRole(currentUser.role) : true;
+
       if (!trainingCache || trainingCache.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #999;">Belum ada training data</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #999;">Belum ada training data</td></tr>';
         return;
       }
 
@@ -2617,16 +2712,28 @@
       const pageItems = trainingCache.slice(start, end);
 
       pageItems.forEach(item => {
+        const uploaderObj = item.uploadedBy || null;
+        const uploaderName = uploaderObj
+          ? (uploaderObj.displayName || uploaderObj.username || '-')
+          : '-';
+        const uploaderRole = uploaderObj && uploaderObj.role ? String(uploaderObj.role) : '';
+        const uploaderText = uploaderRole ? `${uploaderName} (${uploaderRole})` : uploaderName;
+
+        const deactivateBtn = canDeactivate
+          ? `<button class="danger" onclick="deleteTraining('${item.id}')">🗑️ Deactivate</button>`
+          : '';
+
         tbody.innerHTML += `
           <tr>
             <td>${item.filename}</td>
             <td>${item.source}</td>
+            <td>${uploaderText}</td>
             <td><span class="badge">${item.active ? 'Active' : 'Inactive'}</span></td>
             <td>${new Date(item.createdAt).toLocaleString('id-ID')}</td>
             <td>
               <div class="action-btns">
                 <button type="button" onclick="previewTraining('${item.id}')">👁️ Preview</button>
-                <button class="danger" onclick="deleteTraining('${item.id}')">🗑️ Deactivate</button>
+                ${deactivateBtn}
               </div>
             </td>
           </tr>

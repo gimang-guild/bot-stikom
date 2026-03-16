@@ -7,7 +7,7 @@ const logger = require('../logger');
 // File Parser - extract training data dari berbagai format file
 class FileParser {
   // Parse file berdasarkan extension dan simpan ke database
-  static async parseAndStoreFile(filePath, originalFilename) {
+  static async parseAndStoreFile(filePath, originalFilename, uploadedById = null) {
     try {
       // Check file size first (prevent large files from causing memory issues)
       const stats = fs.statSync(filePath);
@@ -63,7 +63,8 @@ class FileParser {
         data: {
           filename: originalFilename,
           content,
-          source: 'upload'
+          source: 'upload',
+          uploadedById: uploadedById || null
         }
       });
 
@@ -535,7 +536,15 @@ class FileParser {
   static async listTrainingData() {
     try {
       const data = await prisma.trainingData.findMany({
-        select: { id: true, filename: true, active: true, createdAt: true, source: true }
+        select: {
+          id: true,
+          filename: true,
+          active: true,
+          createdAt: true,
+          source: true,
+          uploadedById: true,
+          uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+        }
       });
       return data;
     } catch (err) {

@@ -79,6 +79,8 @@ model TrainingData {
   content   String   // extracted text content
   source    String   // "upload", "url", "manual"
   active    Boolean  @default(true)
+  uploadedById String?
+  uploadedBy   AdminUser? @relation("TrainingDataUploadedBy", fields: [uploadedById], references: [id])
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
@@ -92,6 +94,7 @@ model AdminUser {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
   logs         AdminAuditLog[]
+  uploadedTrainingData TrainingData[] @relation("TrainingDataUploadedBy")
 }
 
 model AdminAuditLog {

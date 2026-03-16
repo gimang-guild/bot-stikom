@@ -30,6 +30,38 @@ function validateRequired(data, fields) {
 module.exports = function (provider) {
   const router = express.Router();
 
+  function isAdminRole(role) {
+    const r = String(role || '').toLowerCase();
+    return r === 'admin' || r === 'superadmin';
+  }
+
+  // RBAC: non-admin roles only have access to Dashboard + Training Data
+  router.use((req, res, next) => {
+    try {
+      if (req.method === 'OPTIONS') return next();
+
+      const role = req.user && req.user.role;
+      if (isAdminRole(role)) return next();
+
+      const path = req.path || '';
+      const method = String(req.method || 'GET').toUpperCase();
+
+      const allowed =
+        (method === 'GET' && path === '/stats') ||
+        (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
+        (method === 'POST' && (path === '/training/upload' || path === '/training/manual' || path === '/training/url'));
+
+      if (allowed) return next();
+
+      return res.status(403).send({
+        error: 'Forbidden: role not allowed for this action',
+        role: role || null
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   router.get('/stats', async (req, res, next) => {
     try {
       const dbUrlRaw = process.env.DATABASE_URL ? String(process.env.DATABASE_URL) : '';
@@ -457,7 +489,11 @@ router.post(
       uploadedPath = req.uploadInfo.path;
 
       // Parse file
-      const result = await FileParser.parseAndStoreFile(uploadedPath, req.uploadInfo.originalname);
+      const result = await FileParser.parseAndStoreFile(
+        uploadedPath,
+        req.uploadInfo.originalname,
+        req.user && req.user.adminId ? req.user.adminId : null
+      );
       
       if (!result.success) {
         // Cleanup file jika parsing gagal
@@ -546,7 +582,8 @@ router.post('/training/manual', async (req, res, next) => {
         filename: title || `manual-${new Date().toISOString()}`,
         content: text.trim(),
         source: source || 'manual',
-        active: true
+        active: true,
+        uploadedById: req.user && req.user.adminId ? req.user.adminId : null
       }
     });
     
@@ -633,7 +670,8 @@ router.post('/training/url', async (req, res, next) => {
           filename: title ? `${title} (${parsed.toString()})` : parsed.toString(),
           content: text.trim(),
           source: 'url',
-          active: true
+          active: true,
+          uploadedById: req.user && req.user.adminId ? req.user.adminId : null
         }
       });
 
@@ -693,7 +731,8 @@ router.post('/training/url', async (req, res, next) => {
             filename: title ? `${title} (${u})` : u,
             content: text.trim(),
             source: 'url',
-            active: true
+            active: true,
+            uploadedById: req.user && req.user.adminId ? req.user.adminId : null
           }
         });
         created.push({ id: training.id, url: u, title });
@@ -779,7 +818,15 @@ router.get('/training/:id/preview', async (req, res, next) => {
     const trainingId = req.params.id;
     const training = await prisma.trainingData.findUnique({
       where: { id: trainingId },
-      select: { id: true, filename: true, content: true, source: true, createdAt: true }
+      select: {
+        id: true,
+        filename: true,
+        content: true,
+        source: true,
+        createdAt: true,
+        uploadedById: true,
+        uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+      }
     });
     if (!training) {
       return res.status(404).send({ error: 'Training data not found' });
@@ -805,6 +852,8 @@ router.get('/training/:id/preview', async (req, res, next) => {
       filename: training.filename,
       source: training.source,
       createdAt: training.createdAt,
+      uploadedById: training.uploadedById || null,
+      uploadedBy: training.uploadedBy || null,
       preview,
       length: totalLength,
       truncated

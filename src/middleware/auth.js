@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 const logger = require('../logger');
+const prisma = require('../db');
 
 // ===== SECURITY CHECK =====
 // Warn jika masih menggunakan default credentials
@@ -122,7 +123,45 @@ function createAuthRoute() {
         return res.status(400).send({ error: 'Username dan password wajib diisi' });
       }
 
-      // Get credentials dari environment
+      // Prefer DB-based login (multi-role) if AdminUser exists.
+      let dbUser = null;
+      try {
+        dbUser = await prisma.adminUser.findUnique({
+          where: { username },
+          select: { id: true, username: true, displayName: true, role: true, passwordHash: true }
+        });
+      } catch (err) {
+        // If DB is not reachable/migrated yet, fall back to env-based auth.
+        logger.warn({ err: err.message }, '[Auth] AdminUser lookup failed; falling back to env auth');
+      }
+
+      if (dbUser) {
+        const passwordValid = await verifyPassword(password, dbUser.passwordHash);
+        if (!passwordValid) {
+          logger.warn({ username }, '[Auth] Failed login attempt: invalid password');
+          return res.status(401).send({ error: 'Username atau password salah' });
+        }
+
+        const identity = {
+          adminId: dbUser.id,
+          username: dbUser.username,
+          displayName: dbUser.displayName,
+          role: dbUser.role
+        };
+
+        const token = generateToken({ ...identity, type: 'access' });
+        const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
+
+        logger.info({ username, role: dbUser.role }, '[Auth] Successful login (db)');
+        return res.send({
+          ok: true,
+          token,
+          refreshToken,
+          expiresIn: process.env.JWT_EXPIRES_IN || '24h'
+        });
+      }
+
+      // Fallback: Get credentials dari environment (legacy single-admin mode)
       const adminUsername = process.env.ADMIN_USERNAME;
       const adminPassword = process.env.ADMIN_PASSWORD;
 
@@ -131,24 +170,16 @@ function createAuthRoute() {
         return res.status(500).send({ error: 'Server configuration error' });
       }
 
-      // Validasi username
       if (username !== adminUsername) {
-        // Intentional: jangan beri tahu apakah username benar atau tidak (timing attack prevention)
         logger.warn({ username }, '[Auth] Failed login attempt: invalid username');
         return res.status(401).send({ error: 'Username atau password salah' });
       }
 
-      // Validasi password - di dev/test gunakan plain text, di production harus di-hash
       let passwordValid = false;
-
       const adminPasswordIsBcryptHash = typeof adminPassword === 'string' && adminPassword.startsWith('$2');
-
       if (adminPasswordIsBcryptHash) {
-        // Ini adalah hash bcrypt
         passwordValid = await verifyPassword(password, adminPassword);
       } else {
-        // Plain text comparison
-        // NOTE: In production, bcrypt hash is strongly recommended.
         if (process.env.NODE_ENV === 'production' && !warnedPlaintextAdminPasswordInProd) {
           warnedPlaintextAdminPasswordInProd = true;
           logger.warn('[Auth] ADMIN_PASSWORD is not bcrypt-hashed in production. Strongly recommended to use a bcrypt hash.');
@@ -161,23 +192,20 @@ function createAuthRoute() {
         return res.status(401).send({ error: 'Username atau password salah' });
       }
 
-      // Generate tokens
-      const token = generateToken({ 
-        username, 
-        role: 'admin',
-        type: 'access'
-      });
-      
-      const refreshToken = generateRefreshToken({ 
-        username, 
-        role: 'admin',
-        type: 'refresh'
-      });
+      const identity = {
+        adminId: null,
+        username,
+        displayName: null,
+        role: 'admin'
+      };
 
-      logger.info({ username }, '[Auth] Successful login');
-      res.send({ 
-        ok: true, 
-        token, 
+      const token = generateToken({ ...identity, type: 'access' });
+      const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
+
+      logger.info({ username }, '[Auth] Successful login (env fallback)');
+      res.send({
+        ok: true,
+        token,
         refreshToken,
         expiresIn: process.env.JWT_EXPIRES_IN || '24h'
       });
@@ -210,8 +238,10 @@ function createAuthRoute() {
         }
 
         // Generate access token baru
-        const newToken = generateToken({ 
-          username: decoded.username, 
+        const newToken = generateToken({
+          adminId: decoded.adminId || null,
+          username: decoded.username,
+          displayName: decoded.displayName || null,
           role: decoded.role,
           type: 'access'
         });
