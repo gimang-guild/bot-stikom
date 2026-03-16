@@ -906,7 +906,9 @@ async function computeEmbedding(text) {
   // If OpenAI key available, use embeddings API
   if (process.env.OPENAI_API_KEY) {
     try {
-      const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+      const timeoutMsRaw = parseInt(process.env.OPENAI_EMBEDDING_TIMEOUT_MS || process.env.OPENAI_TIMEOUT_MS || '20000', 10);
+      const timeoutMs = (Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0) ? timeoutMsRaw : 20000;
+      const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: timeoutMs });
       const resp = await client.embeddings.create({ model: process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small', input: text });
       const embedding = resp.data?.[0]?.embedding || [];
       return embedding;
@@ -2573,7 +2575,10 @@ async function query(question, topK = 3, options = null) {
       };
     }
 
-    const aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, process.env.OPENAI_MODEL || 'gpt-5.2');
+    const ragModel = (process.env.OPENAI_RAG_MODEL || '').toString().trim() || (process.env.OPENAI_MODEL || 'gpt-5.2');
+    const ragTimeoutMsRaw = parseInt(process.env.OPENAI_RAG_TIMEOUT_MS || process.env.OPENAI_TIMEOUT_MS || '20000', 10);
+    const ragTimeoutMs = (Number.isFinite(ragTimeoutMsRaw) && ragTimeoutMsRaw > 0) ? ragTimeoutMsRaw : 20000;
+    const aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, ragModel, { timeoutMs: ragTimeoutMs });
     const aiResult = await aiEngine.getRagAnswer(questionForAnswer, context);
 
     // Tambahkan catatan gelombang jika relevan agar user tahu ada gelombang apa saja

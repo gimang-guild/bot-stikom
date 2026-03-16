@@ -3,10 +3,41 @@ const logger = require('../logger');
 
 // AI Reply Engine menggunakan OpenAI GPT-4 Mini
 class AIReplyEngine {
-  constructor(apiKey, model = 'gpt-4-mini') {
+  constructor(apiKey, model = 'gpt-4-mini', options = {}) {
     this.apiKey = apiKey;
     this.model = model;
-    this.client = new OpenAI({ apiKey });
+
+    const opts = (options && typeof options === 'object') ? options : {};
+    const timeoutMsRaw = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : parseInt(process.env.OPENAI_TIMEOUT_MS || '20000', 10);
+    const timeoutMs = (Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0) ? timeoutMsRaw : 20000;
+
+    // OpenAI Node SDK supports a client-level timeout.
+    this.client = new OpenAI({ apiKey, timeout: timeoutMs });
+
+    this.maxOutputTokens = Number.isFinite(opts.maxOutputTokens)
+      ? opts.maxOutputTokens
+      : parseInt(process.env.OPENAI_MAX_OUTPUT_TOKENS || '400', 10);
+
+    this.temperature = typeof opts.temperature === 'number'
+      ? opts.temperature
+      : Number(process.env.OPENAI_TEMPERATURE || '0.2');
+
+    this.topP = typeof opts.topP === 'number'
+      ? opts.topP
+      : Number(process.env.OPENAI_TOP_P || '0.4');
+
+    this.ragMaxOutputTokens = Number.isFinite(opts.ragMaxOutputTokens)
+      ? opts.ragMaxOutputTokens
+      : parseInt(process.env.OPENAI_RAG_MAX_OUTPUT_TOKENS || '450', 10);
+
+    this.ragTemperature = typeof opts.ragTemperature === 'number'
+      ? opts.ragTemperature
+      : Number(process.env.OPENAI_RAG_TEMPERATURE || '0');
+
+    this.ragTopP = typeof opts.ragTopP === 'number'
+      ? opts.ragTopP
+      : Number(process.env.OPENAI_RAG_TOP_P || '0.15');
+
     this.systemPrompt = this.buildSystemPrompt();
   }
 
@@ -57,9 +88,9 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
             content: userMessage
           }
         ],
-        max_completion_tokens: 500,
-        temperature: 0.7,
-        top_p: 0.9
+        max_completion_tokens: this.maxOutputTokens,
+        temperature: this.temperature,
+        top_p: this.topP
       });
 
       const reply = completion.choices?.[0]?.message?.content || '';
@@ -130,9 +161,9 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt }
         ],
-        max_completion_tokens: 500,
-        temperature: 0,
-        top_p: 0.1
+        max_completion_tokens: this.ragMaxOutputTokens,
+        temperature: this.ragTemperature,
+        top_p: this.ragTopP
       });
 
       const reply = completion.choices?.[0]?.message?.content || '';
@@ -188,7 +219,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
             content: text
           }
         ],
-        max_completion_tokens: 1000
+        max_completion_tokens: Math.max(300, Math.min(1200, this.maxOutputTokens * 2))
       });
 
       const extracted = completion.choices?.[0]?.message?.content || '';
