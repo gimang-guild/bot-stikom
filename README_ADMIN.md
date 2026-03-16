@@ -8,6 +8,10 @@ Panduan singkat untuk admin agar dapat menggunakan fitur-fitur sistem.
 - Response: `{ ok: true, token, refreshToken, expiresIn }`
 - Gunakan header `Authorization: Bearer <token>` untuk semua endpoint `/admin/*`.
 
+Multi-role (akun divisi):
+- Jika tabel `AdminUser` berisi akun, login akan menggunakan database (bcrypt) dan token berisi `adminId/username/displayName/role`.
+- Jika akun `AdminUser` tidak ada / DB belum siap, sistem masih fallback ke mode lama `ADMIN_USERNAME/ADMIN_PASSWORD`.
+
 Catatan password admin (production):
 - Username diambil dari `ADMIN_USERNAME`.
 - Password diambil dari `ADMIN_PASSWORD`.
@@ -40,6 +44,23 @@ Reset/set password admin (di VPS):
 - Setelah upload, sistem memproses file dan men-trigger ingest RAG di background.
 - Query RAG: `POST /admin/rag/query` Body: `{ "question": "...", "topK": 3 }` (butuh token)
 - Manual ingest existing training: `POST /admin/rag/ingest/:id`.
+
+## Membuat Akun Admin Divisi (Multi Role)
+
+Disarankan membuat akun per divisi, mis: `akademik`, `keuangan`, `kemahasiswaan`, dll.
+
+Membuat akun baru:
+- `node scripts/createAdminUser.js --username akademik --password "StrongPass!" --role akademik --displayName "Tim Akademik"`
+
+Mengubah password/role/displayName akun yang sudah ada:
+- `node scripts/createAdminUser.js --username akademik --password "NewStrongPass!" --role akademik --displayName "Tim Akademik" --update`
+
+Melihat daftar akun:
+- `node scripts/listAdminUsers.js`
+
+Catatan akses:
+- Role `admin`/`superadmin` = akses penuh.
+- Role selain itu = dibatasi hanya Dashboard + Training Data (server-side dan UI).
 
 4) Broadcast Management
 - Create: `POST /admin/broadcast` Body: `{ title, body, scheduledAt?, recipientList? }`.

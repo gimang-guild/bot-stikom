@@ -1712,6 +1712,28 @@
       }
     }
 
+    async function readJsonOrTextResponse(res) {
+      try {
+        const contentType = (res.headers && res.headers.get && res.headers.get('content-type'))
+          ? String(res.headers.get('content-type') || '')
+          : '';
+
+        const raw = await res.text();
+        const looksJson = contentType.includes('application/json') || raw.trim().startsWith('{') || raw.trim().startsWith('[');
+        if (looksJson) {
+          try {
+            return { ok: true, data: JSON.parse(raw) };
+          } catch (e) {
+            return { ok: false, data: null, raw };
+          }
+        }
+
+        return { ok: false, data: null, raw };
+      } catch (e) {
+        return { ok: false, data: null, raw: '' };
+      }
+    }
+
     function isAdminRole(role) {
       const r = String(role || '').toLowerCase();
       return r === 'admin' || r === 'superadmin';
@@ -2853,20 +2875,35 @@
         console.log('[Training] Response status:', res.status);
         console.log('[Training] Response headers:', res.headers);
         
-        const data = await res.json();
+        const parsed = await readJsonOrTextResponse(res);
+        const data = parsed.ok ? parsed.data : null;
         console.log('[Training] Response data:', data);
         
         if (res.ok) {
+          if (!data) {
+            showAlert('✅ Upload berhasil, tapi response tidak terbaca (non-JSON).', 'success');
+            fileInput.value = '';
+            e.target.reset();
+            await loadTraining();
+            return;
+          }
           console.log('[Training] File uploaded successfully:', data.trainingDataId);
           showAlert('✅ Training data berhasil diupload!', 'success');
           fileInput.value = '';  // Clear file input
           e.target.reset();
           await loadTraining();
         } else {
-          console.error('[Training] Server error:', data);
+          console.error('[Training] Server error:', data || parsed.raw);
           
           // Build error message dengan suggestions
-          let message = `❌ Error: ${data.error || 'Unknown error'}`;
+          let message = `❌ Upload gagal (HTTP ${res.status})`;
+
+          if (data && (data.error || data.message)) {
+            message += `\n${data.error || data.message}`;
+          } else if (parsed.raw) {
+            const snippet = String(parsed.raw).trim().slice(0, 600);
+            message += `\n\nServer/Proxy Response:\n${snippet}`;
+          }
           
           if (data.suggestions && data.suggestions.length > 0) {
             message += '\n\n💡 Solusi:\n' + data.suggestions.map(s => '• ' + s).join('\n');
@@ -2990,16 +3027,19 @@
             headers: { 'Authorization': `Bearer ${token}` },
             body: formData
           });
-          
-          const data = await res.json();
+          const parsed = await readJsonOrTextResponse(res);
+          const data = parsed.ok ? parsed.data : null;
           
           if (res.ok) {
             console.log(`[Bulk Upload] ✅ ${file.name}`);
             results.push({ file: file.name, status: 'success' });
             uploaded++;
           } else {
-            console.warn(`[Bulk Upload] ⚠️ ${file.name}: ${data.error}`);
-            results.push({ file: file.name, status: 'failed', error: data.error });
+            const errMsg = data && (data.error || data.message)
+              ? String(data.error || data.message)
+              : (parsed.raw ? String(parsed.raw).trim().slice(0, 240) : `HTTP ${res.status}`);
+            console.warn(`[Bulk Upload] ⚠️ ${file.name}: ${errMsg}`);
+            results.push({ file: file.name, status: 'failed', error: errMsg });
             failed++;
           }
         } catch (err) {
