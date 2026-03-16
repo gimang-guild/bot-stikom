@@ -2080,7 +2080,7 @@ module.exports = function (provider) {
     }
   }
 
-  async function sendBotMessage(chatId, text) {
+  async function sendBotMessageRaw(chatId, text) {
     const outboundText = sanitizeWhatsappText(text);
     if (OUTBOUND_TEXT_WINDOW_MS > 0) {
       const nowMs = Date.now();
@@ -2183,6 +2183,50 @@ module.exports = function (provider) {
       if (lastInboundTsByChat.size > 20000) lastInboundTsByChat.clear();
     }
 
+    // === Reply deadline (anti-lama menunggu) ===
+    // If no outbound message is sent within BOT_REPLY_TIMEOUT_MS, send a fast fallback.
+    // Timer is enabled only after we confirm we're in BOT mode.
+    const sendBotMessageOriginal = sendBotMessageRaw;
+    const replyTimeoutMsRaw = parseInt(process.env.BOT_REPLY_TIMEOUT_MS || '3000', 10);
+    const replyTimeoutMs = (Number.isFinite(replyTimeoutMsRaw) && replyTimeoutMsRaw > 0) ? replyTimeoutMsRaw : 3000;
+    const timeoutFallbackMessage = (process.env.BOT_REPLY_TIMEOUT_MESSAGE || '').toString().trim() ||
+      'Maaf, balasan sedang lambat. Silakan ketik ulang pertanyaan Anda atau ketik "MENU".';
+
+    const fireTimeoutAfterMs = Math.max(250, replyTimeoutMs - 300);
+    let replyDeadlineTimer = null;
+    let outboundSent = false;
+    let timedOut = false;
+
+    const clearReplyDeadline = () => {
+      if (replyDeadlineTimer) {
+        clearTimeout(replyDeadlineTimer);
+        replyDeadlineTimer = null;
+      }
+    };
+
+    const startReplyDeadline = () => {
+      if (replyDeadlineTimer || outboundSent || timedOut) return;
+      replyDeadlineTimer = setTimeout(async () => {
+        try {
+          if (outboundSent || timedOut) return;
+          timedOut = true;
+          await sendBotMessageOriginal(chatId, timeoutFallbackMessage);
+        } catch (e) {
+          logger.error({ err: e && e.message ? e.message : String(e) }, '[ProviderRoute] reply deadline fallback failed');
+        }
+      }, fireTimeoutAfterMs);
+    };
+
+    // Request-scoped wrapper: once timed out, suppress any late replies.
+    let sendBotMessage = async (toChatId, messageText) => {
+      if (timedOut) return;
+      await sendBotMessageOriginal(toChatId, messageText);
+      if (!outboundSent) {
+        outboundSent = true;
+        clearReplyDeadline();
+      }
+    };
+
     // Safety net: never let an unhandled runtime/DB error make the bot go silent.
     // If anything below throws, send a brief apology + recovery instruction.
     try {
@@ -2246,6 +2290,9 @@ module.exports = function (provider) {
 
       return res.send({ ok: true, info: 'In human mode' });
     }
+
+    // BOT mode confirmed: enforce reply deadline from this point.
+    startReplyDeadline();
 
     // Out-of-scope/technical question guard
     if (isOutOfScopeTechnicalQuestion(text)) {
@@ -4681,6 +4728,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // swallow; sendBotMessage already logs send failures
       }
       return res.status(200).send({ ok: true, source: 'unhandled_error' });
+    } finally {
+      clearReplyDeadline();
     }
   });
 
