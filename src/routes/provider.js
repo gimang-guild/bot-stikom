@@ -1230,6 +1230,112 @@ module.exports = function (provider) {
     return Number.isFinite(n) ? n : null;
   }
 
+  function countRupiahMentions(text) {
+    const t = String(text || '');
+    const m = t.match(/\brp\s*[0-9][0-9.]{0,20}\b/gi);
+    return m ? m.length : 0;
+  }
+
+  function maybeAppendCostDetailOffer(userText, answerText) {
+    const u = String(userText || '').trim();
+    const a = String(answerText || '').trim();
+    if (!u || !a) return a;
+
+    const ul = u.toLowerCase();
+    const al = a.toLowerCase();
+
+    // User asks a basic registration fee, and the bot answers a single-number short reply.
+    const userAsksPendaftaran = /(biaya\s+pendaftaran|uang\s+pendaftaran|biaya\s+daftar|registrasi\b|daftar\b)/i.test(u);
+    if (!userAsksPendaftaran) return a;
+
+    const answerMentionsPendaftaran = /(biaya\s+pendaftaran|pendaftaran)/i.test(a);
+    if (!answerMentionsPendaftaran) return a;
+    if (!/\brp\s*[0-9]/i.test(a)) return a;
+
+    // Don't append if it's already a breakdown or already asks a follow-up.
+    if (/\n\s*[-•]\s+/.test(a)) return a;
+    if (/\?\s*$/.test(a)) return a;
+    if (/(rincian|detail|lengkap|komponen|dpp|semester|cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/i.test(a)) return a;
+
+    // Keep conservative: only when there is exactly 1 Rupiah mention.
+    if (countRupiahMentions(a) !== 1) return a;
+
+    return (
+      a +
+      '\n\nApakah ingin detail rincian biayanya? (DPP, biaya per semester, atribut, dan skema cicilan/pembayaran)'
+    );
+  }
+
+  function extractBulletsFromText(text) {
+    const t = String(text || '');
+    if (!t.trim()) return [];
+    const lines = t.replace(/\r\n/g, '\n').split('\n');
+    const bullets = [];
+    for (const line of lines) {
+      const raw = String(line || '').trim();
+      if (!raw) continue;
+      if (!/^[-•]\s+/.test(raw)) continue;
+      bullets.push(raw.replace(/^[-•]\s+/, ''));
+    }
+    return bullets;
+  }
+
+  function analyzeCostBullets(botText) {
+    const bullets = extractBulletsFromText(botText);
+    if (bullets.length < 4) return null;
+
+    const base = computeInitialEntryTotalFromBotCostBullets(botText);
+    if (!base || !base.items || base.items.length < 4) return null;
+
+    const extraBullets = bullets.slice(4);
+    const perSemester = [];
+    const pengalamanIndustri = [];
+    const otherOneTime = [];
+
+    for (const b of extraBullets) {
+      const amt = parseRupiahFromText(b);
+      if (amt === null) continue;
+      const label = (b.split(':')[0] || '').trim() || b.trim();
+
+      if (/(per\s*semester|\/\s*semester)/i.test(b)) {
+        perSemester.push({ label, amount: amt, raw: b });
+      } else if (/pengalaman\s+industri/i.test(b)) {
+        pengalamanIndustri.push({ label, amount: amt, raw: b });
+      } else {
+        otherOneTime.push({ label, amount: amt, raw: b });
+      }
+    }
+
+    return { base, perSemester, pengalamanIndustri, otherOneTime };
+  }
+
+  async function findLastBotCostBreakdownText(chatId, sessionData) {
+    // Prefer session-stored messages if present.
+    try {
+      const fromSession = findLastInitialEntryCostBreakdownFromSessionData(sessionData);
+      if (fromSession && fromSession.text) return String(fromSession.text);
+    } catch (e) {
+      // ignore
+    }
+
+    // Fallback: scan persisted chat log.
+    try {
+      const prior = await getChatMessages(chatId);
+      if (!Array.isArray(prior) || prior.length === 0) return null;
+      for (let i = prior.length - 1; i >= 0; i--) {
+        const m = prior[i];
+        if (!m || m.direction !== 'bot') continue;
+        const msg = String(m.message || '').trim();
+        if (!msg) continue;
+        const base = computeInitialEntryTotalFromBotCostBullets(msg);
+        if (base && base.items && base.items.length === 4) return msg;
+      }
+      return null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function parseGelombang(text) {
     const t = String(text || '').toLowerCase();
     if (!t.trim()) return null;
@@ -2197,9 +2303,12 @@ module.exports = function (provider) {
     const replyTimeoutIsHard = replyTimeoutBehavior === 'hard';
 
     const timeoutFallbackMessage = (process.env.BOT_REPLY_TIMEOUT_MESSAGE || '').toString().trim() ||
-      'Sebentar ya kak, saya sedang memproses pertanyaan Anda. Mohon tunggu sebentar…\n\nJika ingin lihat menu, balas: MENU';
+      'Baik kak, saya cek dulu ya.';
 
-    const fireTimeoutAfterMs = Math.max(250, replyTimeoutMs - 300);
+    // Trigger fallback at (or after) the configured timeout.
+    // Firing early often caused an awkward double-message when the real answer
+    // arrived shortly after.
+    const fireTimeoutAfterMs = Math.max(250, replyTimeoutMs);
     let replyDeadlineTimer = null;
     let outboundSent = false;
     let timeoutFired = false;
@@ -2786,6 +2895,92 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Pending total-cost handler failed');
+    }
+
+    // Deterministic total-payment computation:
+    // If user asks "hitung total pembayaran" and we recently sent a cost breakdown with bullets,
+    // compute the initial-entry total (butir 1–4) and show additional components separately.
+    try {
+      if (isTotalCostRequest(text)) {
+        const costText = await findLastBotCostBreakdownText(chatId, sessionData);
+        const analysis = costText ? analyzeCostBullets(costText) : null;
+        if (analysis && analysis.base && analysis.base.items && analysis.base.items.length === 4) {
+          const ctxProgram = extractProgramHint(costText) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+
+          // If there are explicit pendaftaran discounts by gelombang in recent history,
+          // we should ask which gelombang to apply before computing the final payable total.
+          const discounts = extractPendaftaranDiscountsByGelombangFromSessionData(sessionData);
+          const hasDiscounts = discounts && typeof discounts === 'object' && Object.keys(discounts).length > 0;
+          const gelFromText = parseGelombang(text);
+          if (hasDiscounts && !gelFromText) {
+            try {
+              const currentState = session ? session.state : 'root';
+              const newData = {
+                ...(sessionData || {}),
+                pendingTotalCost: { type: 'breakdown_total', program: ctxProgram || null, ts: new Date().toISOString() }
+              };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingTotalCost (discount gelombang)');
+            }
+
+            await sendBotMessage(
+              chatId,
+              'Siap, kak. Untuk menghitung totalnya (termasuk potongan biaya pendaftaran), kakak masuk gelombang yang mana?\n' +
+                'Balas: Khusus / I / II / III / IV (atau tulis: "gelombang 1", dll).'
+            );
+            return res.send({ ok: true, source: 'deterministic_total_payment_need_gelombang', program: ctxProgram || null });
+          }
+          const header = ctxProgram
+            ? `Berikut perhitungan total pembayaran berdasarkan rincian terakhir untuk ${ctxProgram}:`
+            : 'Berikut perhitungan total pembayaran berdasarkan rincian terakhir:';
+
+          const lines = [
+            header,
+            ...analysis.base.items.map(it => `- ${it.label}: ${formatRupiah(it.amount)}`),
+            `Total biaya awal masuk (butir 1–4): ${formatRupiah(analysis.base.total)}`
+          ];
+
+          const perSemSum = Array.isArray(analysis.perSemester)
+            ? analysis.perSemester.reduce((acc, x) => acc + (x && x.amount ? x.amount : 0), 0)
+            : 0;
+          if (perSemSum > 0) {
+            lines.push('', `Biaya per semester: ${formatRupiah(perSemSum)} / semester.`);
+          }
+
+          if (Array.isArray(analysis.pengalamanIndustri) && analysis.pengalamanIndustri.length) {
+            lines.push('', 'Biaya pengalaman industri (pilih salah satu jika berlaku):');
+            for (const x of analysis.pengalamanIndustri) {
+              lines.push(`- ${x.raw}`);
+            }
+          }
+
+          const otherSum = Array.isArray(analysis.otherOneTime)
+            ? analysis.otherOneTime.reduce((acc, x) => acc + (x && x.amount ? x.amount : 0), 0)
+            : 0;
+          if (otherSum > 0) {
+            lines.push('', 'Komponen lain (sekali bayar, di luar butir 1–4):');
+            for (const x of analysis.otherOneTime) {
+              lines.push(`- ${x.raw}`);
+            }
+            lines.push(`Subtotal komponen lain: ${formatRupiah(otherSum)}`);
+          }
+
+          lines.push(
+            '',
+            'Kalau kakak sebutkan (1) opsi pengalaman industri (Lokal/Nasional/Internasional) dan (2) mau hitung sampai berapa semester, saya bisa jumlahkan total keseluruhan.'
+          );
+
+          await sendBotMessage(chatId, lines.join('\n'));
+          return res.send({ ok: true, source: 'deterministic_total_payment_from_breakdown', program: ctxProgram || null });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Deterministic total-payment handler failed');
     }
 
     // Pending menu 3 (Biaya Pendidikan & Skema Pembayaran):
@@ -4525,7 +4720,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const feeBasics = extractFeeBasicsFromBundledIndex();
             const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics);
             if (fast) {
-              await sendBotMessage(chatId, fast);
+              await sendBotMessage(chatId, maybeAppendCostDetailOffer(text, fast));
               return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice });
             }
           }
@@ -4551,7 +4746,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             logger.warn({ err: e.message }, '[Provider] Web fallback after RAG failed');
           }
 
-          await sendBotMessage(chatId, ragResult.answer);
+          await sendBotMessage(chatId, maybeAppendCostDetailOffer(text, ragResult.answer));
 
           // If the answer is a wave clarification prompt (e.g. "Anda ingin informasi apa untuk gelombang 2 B?"),
           // persist the wave so follow-ups like "jadwal pendaftaran" won't ask wave again.

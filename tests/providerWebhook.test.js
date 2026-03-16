@@ -851,6 +851,76 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('short pendaftaran answer appends offer for detailed breakdown', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = 'user-fee-offer';
+
+    prisma.session.findUnique.mockResolvedValueOnce({ chatId, state: 'root', data: { lastProgramHint: 'Teknologi Informasi' } });
+    prisma.chat.findUnique.mockResolvedValueOnce({ chatId, status: 'BOT', lastSeenAt: new Date().toISOString() });
+    prisma.chat.upsert.mockResolvedValueOnce({ chatId, lastSeenAt: new Date().toISOString() });
+
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Untuk Prodi Teknologi Informasi, biaya pendaftaran: Rp 500.000 (dibayar saat daftar).'
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya pendaftaran prodi TI?' })
+      .expect(200);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toContain('biaya pendaftaran');
+    expect(sentText.toLowerCase()).toContain('apakah ingin detail rincian biayanya');
+  });
+
+  test('total pembayaran request computes from last bot breakdown (butir 1–4 + extras)', async () => {
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = 'user-total-breakdown';
+
+    prisma.chat.findUnique.mockResolvedValueOnce({ chatId, status: 'BOT', lastSeenAt: new Date().toISOString() });
+    prisma.chat.upsert.mockResolvedValueOnce({ chatId, lastSeenAt: new Date().toISOString() });
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId,
+      state: 'root',
+      data: {
+        lastProgramHint: 'Teknologi Informasi',
+        messages: [
+          { direction: 'user', message: 'rincian biaya TI', at: new Date(Date.now() - 20000).toISOString() },
+          {
+            direction: 'bot',
+            message:
+              'Berikut rangkuman rincian biaya untuk Kelas Reguler — Program Studi Teknologi Informasi:\n\n' +
+              '- Pendaftaran: Rp 500.000\n' +
+              '- Dana Pendidikan Pokok: Rp 14.000.000\n' +
+              '- Jas Almamater, Topi: Rp 750.000\n' +
+              '- Kaos, Tas, GMTI: Rp 750.000\n' +
+              '- Biaya Pendidikan Per Semester: Rp 6.500.000\n' +
+              '- Biaya Pengalaman Industri (Lokal): Rp 1.500.000',
+            at: new Date(Date.now() - 15000).toISOString()
+          }
+        ]
+      }
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'bisa hitungkan total pembayarannya?' })
+      .expect(200);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('Total biaya awal masuk');
+    // 500.000 + 14.000.000 + 750.000 + 750.000 = 16.000.000
+    expect(sentText).toContain('Rp 16.000.000');
+    expect(sentText.toLowerCase()).toContain('biaya per semester');
+    expect(sentText.toLowerCase()).toContain('pengalaman industri');
+  });
+
   test('registration intent asks degree (S1 vs S2)', async () => {
     const chatLog = require('../src/engine/chatLog');
     chatLog.getChatMessages.mockResolvedValueOnce([
@@ -1418,9 +1488,12 @@ describe('Provider webhook', () => {
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
 
-    expect(rag.query).toHaveBeenCalled();
-    const calledWith = rag.query.mock.calls.map((c) => String(c[0] || '')).join('\n');
-    expect(calledWith).toContain('Program Studi: Bisnis Digital');
+    // New behavior: compute deterministically from the last bot breakdown (no RAG call needed).
+    expect(rag.query).not.toHaveBeenCalled();
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('Bisnis Digital');
+    expect(sentText).toContain('Total biaya awal masuk');
+    expect(sentText).toContain('Rp 16.000.000');
   });
 
   test('anchors follow-up to session lastProgramHint when lastBot has no program name', async () => {
