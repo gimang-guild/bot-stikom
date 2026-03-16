@@ -2189,13 +2189,20 @@ module.exports = function (provider) {
     const sendBotMessageOriginal = sendBotMessageRaw;
     const replyTimeoutMsRaw = parseInt(process.env.BOT_REPLY_TIMEOUT_MS || '3000', 10);
     const replyTimeoutMs = (Number.isFinite(replyTimeoutMsRaw) && replyTimeoutMsRaw > 0) ? replyTimeoutMsRaw : 3000;
+
+    // Behavior:
+    // - soft (default): send a quick "processing" message after timeout, then still allow the real answer to be sent.
+    // - hard: after timeout message, suppress late replies for this inbound webhook to avoid double messages.
+    const replyTimeoutBehavior = (process.env.BOT_REPLY_TIMEOUT_BEHAVIOR || 'soft').toString().trim().toLowerCase();
+    const replyTimeoutIsHard = replyTimeoutBehavior === 'hard';
+
     const timeoutFallbackMessage = (process.env.BOT_REPLY_TIMEOUT_MESSAGE || '').toString().trim() ||
-      'Maaf, balasan sedang lambat. Silakan ketik ulang pertanyaan Anda atau ketik "MENU".';
+      'Sebentar ya kak, saya sedang memproses pertanyaan Anda. Mohon tunggu sebentar…\n\nJika ingin lihat menu, balas: MENU';
 
     const fireTimeoutAfterMs = Math.max(250, replyTimeoutMs - 300);
     let replyDeadlineTimer = null;
     let outboundSent = false;
-    let timedOut = false;
+    let timeoutFired = false;
 
     const clearReplyDeadline = () => {
       if (replyDeadlineTimer) {
@@ -2205,11 +2212,15 @@ module.exports = function (provider) {
     };
 
     const startReplyDeadline = () => {
-      if (replyDeadlineTimer || outboundSent || timedOut) return;
+      if (replyDeadlineTimer || outboundSent || timeoutFired) return;
       replyDeadlineTimer = setTimeout(async () => {
         try {
-          if (outboundSent || timedOut) return;
-          timedOut = true;
+          // Mark timer consumed immediately.
+          replyDeadlineTimer = null;
+
+          if (outboundSent || timeoutFired) return;
+          timeoutFired = true;
+          outboundSent = true;
           await sendBotMessageOriginal(chatId, timeoutFallbackMessage);
         } catch (e) {
           logger.error({ err: e && e.message ? e.message : String(e) }, '[ProviderRoute] reply deadline fallback failed');
@@ -2217,9 +2228,10 @@ module.exports = function (provider) {
       }, fireTimeoutAfterMs);
     };
 
-    // Request-scoped wrapper: once timed out, suppress any late replies.
+    // Request-scoped wrapper.
+    // In hard mode, once timed out, suppress any late replies.
     let sendBotMessage = async (toChatId, messageText) => {
-      if (timedOut) return;
+      if (replyTimeoutIsHard && timeoutFired) return;
       await sendBotMessageOriginal(toChatId, messageText);
       if (!outboundSent) {
         outboundSent = true;
