@@ -3610,6 +3610,45 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             logger.warn({ err: e.message }, '[Provider] Failed to persist numeric menu selection');
           }
 
+          // Menu 2 (Program Studi): answer deterministically (avoid slow RAG call).
+          // This menu is frequently used and the core content is stable.
+          if (effectiveSelection === 2) {
+            let answer = null;
+            try {
+              if (HAS_BUNDLED_RAG_INDEX) {
+                const programs = extractProgramListFromBundledIndex();
+                if (programs && programs.length) {
+                  const dualDegreeLines = extractDualDegreeListFromBundledIndex();
+                  const footer =
+                    'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+                  const msg = buildProgramListMessage(programs, footer, dualDegreeLines);
+                  // Some indices may not include the core S1 list; avoid sending an incomplete menu answer.
+                  const hasCoreS1 = msg && /(Sistem\s+Informasi|Teknologi\s+Informasi|Bisnis\s+Digital|Sistem\s+Komputer)/i.test(msg);
+                  if (msg && hasCoreS1 && !/\(tidak\s+terdeteksi\)/i.test(msg)) answer = msg;
+                }
+              }
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Deterministic program list failed');
+            }
+
+            if (!answer) {
+              const footer =
+                'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+              answer = buildProgramListMessage(
+                [
+                  'Sistem Informasi (SI)',
+                  'Teknologi Informasi (TI)',
+                  'Bisnis Digital (BD)',
+                  'Sistem Komputer (SK)'
+                ],
+                footer
+              );
+            }
+
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'numeric_menu', selection, label: welcomeLabel || menu.label, fast: true });
+          }
+
           // Menu 3 (Biaya Pendidikan & Skema Pembayaran): always ask for prodi first.
           // This avoids generic replies and yields more accurate RAG queries.
           if (effectiveSelection === 3) {

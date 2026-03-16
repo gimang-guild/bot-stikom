@@ -1710,6 +1710,55 @@ describe('Provider webhook', () => {
     expect(upserts.some((d) => d && d.pendingMenuCost && d.pendingMenuCost.ts)).toBe(true);
   });
 
+  test('menu 2 (Program Studi): responds fast without calling RAG', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const nowIso = new Date().toISOString();
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-prodi-menu',
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        numericMenuShownAt: nowIso,
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Silakan pilih informasi berikut:\n' +
+              '1) Informasi Penerimaan Mahasiswa Baru (PMB)\n' +
+              '2) Program Studi & Akreditasi\n' +
+              '3) Biaya Pendidikan & Skema Pembayaran\n' +
+              '4) Beasiswa\n' +
+              '5) Lokasi Kampus\n' +
+              '6) Konsultasi Admin\n\n' +
+              'Silakan ketik angka yang diinginkan.',
+            at: nowIso
+          }
+        ]
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-prodi-menu', text: '2' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('numeric_menu');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    const msg = String(provider.sendMessage.mock.calls[0][1] || '');
+    expect(msg).toMatch(/Program studi/i);
+    expect(msg).toMatch(/Sistem Informasi/i);
+    expect(msg).toMatch(/Teknologi Informasi/i);
+    expect(msg).toMatch(/Bisnis Digital/i);
+    expect(msg).toMatch(/Sistem Komputer/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
   test('menu 3 follow-up: program reply triggers anchored RAG answer and clears pendingMenuCost', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
