@@ -1505,11 +1505,21 @@
       <p style="margin-bottom: 16px; color: #666;">Lihat riwayat chat user dengan bot dan ringkasan pertanyaan yang paling sering ditanyakan.</p>
 
       <div style="display:flex; gap:10px; align-items:center; margin-bottom:12px;">
-        <input type="text" id="historyChatId" placeholder="Masukkan chatId (contoh: 628123456789)" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid #e5e7eb; font-size:0.9em;" />
+        <input type="text" id="historyChatId" placeholder="Atau masukkan chatId manual (contoh: 628123456789)" style="flex:1; padding:8px 10px; border-radius:8px; border:1px solid #e5e7eb; font-size:0.9em;" />
         <button type="button" style="padding:8px 12px; font-size:0.9em;" onclick="loadChatHistory()">🔎 Lihat Histori</button>
       </div>
 
-      <div style="display:grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items:flex-start;">
+      <div style="display:grid; grid-template-columns: 260px minmax(0, 1fr) 320px; gap: 16px; align-items:flex-start;">
+        <div style="background:#f9fafb; border:1px solid #e5e7eb; border-radius:10px; padding:10px; max-height:560px; overflow-y:auto;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong>Daftar Chat</strong>
+            <button type="button" style="padding:4px 10px; font-size:0.8em;" onclick="loadHistoryChats()">🔄</button>
+          </div>
+          <div id="historyChatList" style="font-size:0.9em; color:#374151;">
+            <div style="color:#9ca3af; font-size:0.85em;">Belum ada data.</div>
+          </div>
+        </div>
+
         <div style="background:#ffffff; border:1px solid #e5e7eb; border-radius:10px; padding:12px; display:flex; flex-direction:column; max-height:560px;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
             <div>
@@ -1827,6 +1837,7 @@
 
     function initHistoryTab() {
       setupScrollToBottom('historyMessages', 'historyScrollBottomBtn');
+      loadHistoryChats();
     }
 
     // ============ LOGIN FUNCTIONS ============
@@ -3747,6 +3758,12 @@
     async function loadChatHistory() {
       const input = document.getElementById('historyChatId');
       const chatId = (input?.value || '').trim();
+      return loadChatHistoryById(chatId);
+    }
+
+    let currentHistoryChatId = null;
+
+    async function loadChatHistoryById(chatId) {
       const box = document.getElementById('historyMessages');
       const header = document.getElementById('historyHeader');
       const sub = document.getElementById('historySubheader');
@@ -3774,6 +3791,9 @@
         }
 
         const messages = await res.json();
+
+        currentHistoryChatId = chatId;
+        highlightHistoryChatSelection(chatId);
 
         if (header) header.textContent = `Chat ID: ${chatId}`;
         if (sub) sub.textContent = `Total pesan tersimpan: ${Array.isArray(messages) ? messages.length : 0}`;
@@ -3831,6 +3851,88 @@
       } catch (err) {
         console.error('[History] Exception:', err);
         showAlert(`❌ Error load histori: ${err.message}`, 'error');
+      }
+    }
+
+    function highlightHistoryChatSelection(chatId) {
+      const container = document.getElementById('historyChatList');
+      if (!container) return;
+      Array.from(container.children).forEach(child => {
+        child.style.background = 'transparent';
+        child.style.borderColor = 'transparent';
+      });
+      // Actual highlighting is handled during render.
+    }
+
+    async function loadHistoryChats() {
+      try {
+        const container = document.getElementById('historyChatList');
+        if (!container) return;
+        container.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Loading...</div>';
+
+        const res = await fetch(`${API_BASE}/admin/chats?limit=500`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          container.innerHTML = `<div style="color:#ef4444; font-size:0.85em;">Gagal load daftar chat: ${err.error || res.status}</div>`;
+          return;
+        }
+
+        const chats = await res.json();
+        container.innerHTML = '';
+
+        if (!Array.isArray(chats) || chats.length === 0) {
+          container.innerHTML = '<div style="color:#9ca3af; font-size:0.85em;">Belum ada histori chat.</div>';
+          return;
+        }
+
+        chats.forEach(chat => {
+          const last = chat.lastMessage || {};
+          const lastText = (last.message || '').length > 40
+            ? last.message.substring(0, 40) + '...'
+            : (last.message || '');
+          const lastAt = last.at ? new Date(last.at).toLocaleString('id-ID') : (chat.updatedAt ? new Date(chat.updatedAt).toLocaleString('id-ID') : '');
+
+          const div = document.createElement('div');
+          div.style.padding = '6px 8px';
+          div.style.borderRadius = '6px';
+          div.style.cursor = 'pointer';
+          div.style.marginBottom = '4px';
+          div.style.border = '1px solid transparent';
+          div.style.background = chat.chatId === currentHistoryChatId ? '#e0f2fe' : 'transparent';
+
+          div.onmouseover = () => {
+            if (chat.chatId !== currentHistoryChatId) {
+              div.style.background = '#f3f4ff';
+              div.style.borderColor = '#e5e7eb';
+            }
+          };
+          div.onmouseout = () => {
+            if (chat.chatId !== currentHistoryChatId) {
+              div.style.background = 'transparent';
+              div.style.borderColor = 'transparent';
+            }
+          };
+
+          div.onclick = () => {
+            const input = document.getElementById('historyChatId');
+            if (input) input.value = chat.chatId;
+            loadChatHistoryById(chat.chatId);
+          };
+
+          div.innerHTML = `
+            <div style="font-weight:500; font-size:0.9em;">${chat.chatId}</div>
+            <div style="font-size:0.78em; color:#6b7280;">${lastText || '<em>(belum ada log)</em>'}</div>
+            <div style="font-size:0.75em; color:#9ca3af; margin-top:2px;">${lastAt}</div>
+          `;
+
+          container.appendChild(div);
+        });
+      } catch (err) {
+        console.error('[History] Load chats exception:', err);
+        showAlert(`❌ Error load daftar chat: ${err.message}`, 'error');
       }
     }
 

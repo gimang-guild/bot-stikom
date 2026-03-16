@@ -891,6 +891,55 @@ router.post('/upload', upload.single('file'), async (req, res, next) => {
 
   // ============ DATA ERASURE / PRIVACY ============
 
+  // List chats that have history (sessions) so admin can browse without knowing chatId.
+  // Returns most recently active first.
+  router.get('/chats', async (req, res, next) => {
+    try {
+      const limitRaw = (req.query.limit || '').toString().trim();
+      const limit = Math.min(Math.max(parseInt(limitRaw || '200', 10) || 200, 1), 1000);
+
+      const sessions = await prisma.session.findMany({
+        orderBy: { updatedAt: 'desc' },
+        take: limit,
+        select: { chatId: true, updatedAt: true, data: true }
+      });
+
+      if (!sessions || sessions.length === 0) {
+        return res.send([]);
+      }
+
+      const chatIds = sessions.map(s => s.chatId);
+      const chats = await prisma.chat.findMany({
+        where: { chatId: { in: chatIds } },
+        select: { chatId: true, status: true, lastSeenAt: true, optIn: true }
+      }).catch(() => []);
+
+      const chatMap = new Map();
+      (chats || []).forEach(c => chatMap.set(c.chatId, c));
+
+      const result = sessions.map(s => {
+        const data = s && s.data ? s.data : {};
+        const messages = Array.isArray(data.messages) ? data.messages : [];
+        const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+        const chat = chatMap.get(s.chatId);
+
+        return {
+          chatId: s.chatId,
+          updatedAt: s.updatedAt,
+          status: chat ? chat.status : 'UNKNOWN',
+          lastSeenAt: chat ? chat.lastSeenAt : null,
+          optIn: chat ? chat.optIn : null,
+          lastMessage
+        };
+      });
+
+      res.send(result);
+    } catch (err) {
+      console.error('[GET /admin/chats] Error:', err.message);
+      next(err);
+    }
+  });
+
   // Delete all data related to a chatId (chat, session, messages-in-session)
   router.delete('/chats/:chatId', async (req, res, next) => {
     try {
