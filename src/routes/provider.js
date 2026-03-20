@@ -2311,7 +2311,9 @@ module.exports = function (provider) {
     const fireTimeoutAfterMs = Math.max(250, replyTimeoutMs);
     let replyDeadlineTimer = null;
     let outboundSent = false;
+    let outboundStarted = false;
     let timeoutFired = false;
+    let timeoutSendPromise = null;
 
     const clearReplyDeadline = () => {
       if (replyDeadlineTimer) {
@@ -2327,10 +2329,11 @@ module.exports = function (provider) {
           // Mark timer consumed immediately.
           replyDeadlineTimer = null;
 
-          if (outboundSent || timeoutFired) return;
+          if (outboundStarted || outboundSent || timeoutFired) return;
           timeoutFired = true;
           outboundSent = true;
-          await sendBotMessageOriginal(chatId, timeoutFallbackMessage);
+          timeoutSendPromise = sendBotMessageOriginal(chatId, timeoutFallbackMessage);
+          await timeoutSendPromise;
         } catch (e) {
           logger.error({ err: e && e.message ? e.message : String(e) }, '[ProviderRoute] reply deadline fallback failed');
         }
@@ -2341,6 +2344,22 @@ module.exports = function (provider) {
     // In hard mode, once timed out, suppress any late replies.
     let sendBotMessage = async (toChatId, messageText) => {
       if (replyTimeoutIsHard && timeoutFired) return;
+
+      // As soon as we start sending the real reply, cancel the deadline so the
+      // timeout message can't fire after the answer.
+      outboundStarted = true;
+      clearReplyDeadline();
+
+      // If the timeout fallback already fired, ensure ordering so the fallback
+      // never appears after the real answer.
+      if (timeoutSendPromise) {
+        try {
+          await timeoutSendPromise;
+        } catch (e) {
+          // ignore; we still attempt to send the real reply
+        }
+      }
+
       await sendBotMessageOriginal(toChatId, messageText);
       if (!outboundSent) {
         outboundSent = true;
