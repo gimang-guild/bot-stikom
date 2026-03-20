@@ -289,6 +289,16 @@
       transform: translateY(-0.5px);
     }
 
+    input[type="file"] {
+      width: 100%;
+      padding: 9px 11px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      background-color: rgba(249, 250, 251, 0.95);
+      color: #111827;
+      cursor: pointer;
+    }
+
     textarea {
       resize: vertical;
       min-height: 110px;
@@ -1223,7 +1233,6 @@
             <div class="form-group">
               <label for="trainingFile" onclick="openFilePicker('trainingFile')" style="cursor: pointer;">📂 Pilih 1 File untuk Training</label>
               <input type="file" id="trainingFile" accept=".pdf,.docx,.xls,.xlsx,.csv,.txt,.jpg,.jpeg,.png,.gif,.webp" required>
-              <button type="button" style="margin-top: 8px;" onclick="openFilePicker('trainingFile')">📂 Pilih File</button>
               <small style="color: #999;">Single file - pilih satu file</small>
             </div>
             <button type="submit">📤 Upload Single</button>
@@ -1243,7 +1252,6 @@
             <div class="form-group">
               <label for="bulkTrainingFiles" onclick="openFilePicker('bulkTrainingFiles')" style="cursor: pointer;">📂 Upload Multiple Files Sekaligus</label>
               <input type="file" id="bulkTrainingFiles" accept=".pdf,.docx,.xls,.xlsx,.csv,.txt,.jpg,.jpeg,.png,.gif,.webp" multiple required>
-              <button type="button" style="margin-top: 8px;" onclick="openFilePicker('bulkTrainingFiles')">📂 Pilih Files</button>
               <small style="color: #999;"><strong>Multiple files:</strong> Pilih banyak file dengan Ctrl+Click atau Shift+Click. Max 10 files per batch.</small>
             </div>
             <button type="submit">📤 Upload Bulk (Multiple Files)</button>
