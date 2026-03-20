@@ -816,18 +816,38 @@ router.get('/training', async (req, res, next) => {
 router.get('/training/:id/preview', async (req, res, next) => {
   try {
     const trainingId = req.params.id;
-    const training = await prisma.trainingData.findUnique({
-      where: { id: trainingId },
-      select: {
-        id: true,
-        filename: true,
-        content: true,
-        source: true,
-        createdAt: true,
-        uploadedById: true,
-        uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+    let training;
+    try {
+      training = await prisma.trainingData.findUnique({
+        where: { id: trainingId },
+        select: {
+          id: true,
+          filename: true,
+          content: true,
+          source: true,
+          createdAt: true,
+          uploadedById: true,
+          uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+        }
+      });
+    } catch (e) {
+      // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
+      const msg = (e && e.message) ? String(e.message) : '';
+      if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy'))) {
+        training = await prisma.trainingData.findUnique({
+          where: { id: trainingId },
+          select: {
+            id: true,
+            filename: true,
+            content: true,
+            source: true,
+            createdAt: true
+          }
+        });
+      } else {
+        throw e;
       }
-    });
+    }
     if (!training) {
       return res.status(404).send({ error: 'Training data not found' });
     }

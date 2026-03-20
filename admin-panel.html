@@ -1822,6 +1822,7 @@
       let title = 'Info';
       if (type === 'success') title = 'Berhasil';
       else if (type === 'error') title = 'Error';
+      else if (type === 'warning') title = 'Peringatan';
 
       titleEl.textContent = title;
       bodyEl.textContent = message;
@@ -2942,6 +2943,14 @@
           // Build error message dengan suggestions
           let message = `❌ Upload gagal (HTTP ${res.status})`;
 
+          if (res.status === 413) {
+            message += `\n\nFile terlalu besar untuk diterima server/proxy (413 Payload Too Large).`;
+            message += `\n💡 Solusi: kecilkan file atau naikkan limit upload di Nginx (client_max_body_size).`;
+          } else if (res.status === 502 || res.status === 504) {
+            message += `\n\nServer/proxy timeout atau gateway error.`;
+            message += `\n💡 Solusi: cek log PM2/Nginx, naikkan timeout proxy, atau coba file lebih kecil.`;
+          }
+
           if (data && (data.error || data.message)) {
             message += `\n${data.error || data.message}`;
           } else if (parsed.raw) {
@@ -3098,6 +3107,12 @@
             let errMsg = data && (data.error || data.message)
               ? String(data.error || data.message)
               : (parsed.raw ? String(parsed.raw).trim().slice(0, 240) : `HTTP ${res.status}`);
+
+            if (res.status === 413) {
+              errMsg = `413 Payload Too Large (limit proxy/server). Kecilkan file atau naikkan client_max_body_size.`;
+            } else if (res.status === 502 || res.status === 504) {
+              errMsg = `${res.status} Gateway/Timeout. Cek log PM2/Nginx atau coba file lebih kecil.`;
+            }
 
             if (data && Array.isArray(data.suggestions) && data.suggestions.length > 0) {
               errMsg += ` | Solusi: ${String(data.suggestions[0]).replace(/^•\s*/, '')}`;

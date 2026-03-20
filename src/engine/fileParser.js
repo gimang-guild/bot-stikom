@@ -59,14 +59,32 @@ class FileParser {
       }
 
       // Simpan ke database
-      const training = await prisma.trainingData.create({
-        data: {
-          filename: originalFilename,
-          content,
-          source: 'upload',
-          uploadedById: uploadedById || null
+      let training;
+      try {
+        training = await prisma.trainingData.create({
+          data: {
+            filename: originalFilename,
+            content,
+            source: 'upload',
+            uploadedById: uploadedById || null
+          }
+        });
+      } catch (e) {
+        // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
+        const msg = (e && e.message) ? String(e.message) : '';
+        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy'))) {
+          logger.warn({ err: msg }, '[FileParser] uploadedBy fields not available; creating training without uploader');
+          training = await prisma.trainingData.create({
+            data: {
+              filename: originalFilename,
+              content,
+              source: 'upload'
+            }
+          });
+        } else {
+          throw e;
         }
-      });
+      }
 
       logger.info({ trainingId: training.id }, '[FileParser] File parsed and stored');
       return { success: true, trainingDataId: training.id, content };
@@ -535,18 +553,37 @@ class FileParser {
   // List all training data
   static async listTrainingData() {
     try {
-      const data = await prisma.trainingData.findMany({
-        select: {
-          id: true,
-          filename: true,
-          active: true,
-          createdAt: true,
-          source: true,
-          uploadedById: true,
-          uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+      try {
+        const data = await prisma.trainingData.findMany({
+          select: {
+            id: true,
+            filename: true,
+            active: true,
+            createdAt: true,
+            source: true,
+            uploadedById: true,
+            uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+          }
+        });
+        return data;
+      } catch (e) {
+        // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
+        const msg = (e && e.message) ? String(e.message) : '';
+        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy'))) {
+          logger.warn({ err: msg }, '[FileParser] uploadedBy fields not available; listing training without uploader');
+          const data = await prisma.trainingData.findMany({
+            select: {
+              id: true,
+              filename: true,
+              active: true,
+              createdAt: true,
+              source: true
+            }
+          });
+          return data;
         }
-      });
-      return data;
+        throw e;
+      }
     } catch (err) {
       console.error('[FileParser] listTrainingData error:', err.message);
       return [];
