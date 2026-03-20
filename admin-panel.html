@@ -1968,11 +1968,11 @@
           <form onsubmit="handleLogin(event)">
             <div class="form-group">
               <label for="loginUsername">Username</label>
-              <input type="text" id="loginUsername" value="admin" required>
+              <input type="text" id="loginUsername" placeholder="Masukkan username" autocomplete="username" required>
             </div>
             <div class="form-group">
               <label for="loginPassword">Password</label>
-              <input type="password" id="loginPassword" value="admin123" required>
+              <input type="password" id="loginPassword" placeholder="Masukkan password" autocomplete="current-password" required>
             </div>
             <button type="submit">Login</button>
           </form>
@@ -2002,7 +2002,20 @@
         console.log('[Login] Response status:', res.status);
         
         if (res.ok) {
-          const data = await res.json();
+          const parsed = await readJsonOrTextResponse(res);
+          const data = parsed.ok ? parsed.data : null;
+
+          if (!data || !data.token) {
+            const snippet = parsed.raw ? String(parsed.raw).trim().slice(0, 600) : '';
+            console.error('[Login] Unexpected OK response (non-JSON or missing token):', snippet);
+            showAlert(
+              `❌ Login gagal: response server tidak valid.\n\nAPI_BASE: ${API_BASE}` +
+              (snippet ? `\n\nServer/Proxy Response:\n${snippet}` : ''),
+              'error'
+            );
+            return;
+          }
+
           token = data.token;
           localStorage.setItem('admin_token', token);
           console.log('[Login] Token stored successfully');
@@ -2031,15 +2044,22 @@
           console.error('[Login] Error:', { status: res.status, errPayload, errMessage });
 
           if (res.status === 401) {
-            showAlert('❌ Username atau password salah', 'error');
+            showAlert(
+              '❌ Username atau password salah.\n\nCatatan: default "admin/admin123" biasanya tidak berlaku — cek nilai `ADMIN_USERNAME`/`ADMIN_PASSWORD` (atau akun `AdminUser`) di server.',
+              'error'
+            );
           } else {
             const detail = errMessage ? `: ${errMessage}` : '';
-            showAlert(`❌ Login gagal (${res.status})${detail}`, 'error');
+            showAlert(`❌ Login gagal (${res.status})${detail}\n\nAPI_BASE: ${API_BASE}`, 'error');
           }
         }
       } catch (err) {
         console.error('[Login] Exception:', err);
-        showAlert(`❌ Error: ${err.message}`, 'error');
+        const msg = (err && err.message) ? String(err.message) : String(err);
+        const extra = (msg.toLowerCase().includes('fetch') || msg.toLowerCase().includes('network'))
+          ? `\n\nTidak bisa menghubungi API. Pastikan server berjalan dan admin panel dibuka dari URL server (http/https), bukan dari file lokal.\nAPI_BASE: ${API_BASE}`
+          : `\n\nAPI_BASE: ${API_BASE}`;
+        showAlert(`❌ Error: ${msg}${extra}`, 'error');
       }
     }
 
