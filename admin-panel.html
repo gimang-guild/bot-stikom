@@ -3313,85 +3313,185 @@
     // ANALYTICS
     async function loadAnalytics() {
       try {
+        const setMetricText = (id, value) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          el.textContent = (value === null || typeof value === 'undefined' || value === '') ? '—' : String(value);
+        };
+
+        const toIntOrNull = (v) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? Math.trunc(n) : null;
+        };
+
+        const toNumberOrNull = (v) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? n : null;
+        };
+
+        const formatMaybeNumber = (v, digits = 0) => {
+          const n = toNumberOrNull(v);
+          if (n === null) return '—';
+          return digits > 0 ? n.toFixed(digits) : String(Math.trunc(n));
+        };
+
+        const formatMaybePercent = (v, digits = 0) => {
+          const n = toNumberOrNull(v);
+          if (n === null) return '—';
+          return `${digits > 0 ? n.toFixed(digits) : String(Math.trunc(n))}%`;
+        };
+
+        const renderRestricted = () => {
+          const retentionChart = document.getElementById('retentionChart');
+          if (retentionChart) retentionChart.innerHTML = '<p>Akses dibatasi untuk role ini.</p>';
+
+          const topicsChart = document.getElementById('topicsChart');
+          if (topicsChart) topicsChart.innerHTML = '<p>Akses dibatasi untuk role ini.</p>';
+
+          const heatmapChart = document.getElementById('heatmapChart');
+          if (heatmapChart) {
+            heatmapChart.outerHTML = '<div id="heatmapChart" style="margin-top: 20px;"><p>Akses dibatasi untuk role ini.</p></div>';
+          }
+        };
+
+        const fetchJsonSafe = async (url) => {
+          const res = await fetch(url, { headers: { 'Authorization': `Bearer ${token}` } });
+          const raw = await res.text();
+          let data = null;
+          try {
+            data = raw ? JSON.parse(raw) : null;
+          } catch {
+            data = null;
+          }
+          return { res, data, raw };
+        };
+
+        const restrictedRole = !!(currentUser && !isAdminRole(currentUser.role));
+
+        // For non-admin roles, analytics endpoints are blocked (403). Fall back to /admin/stats.
+        if (restrictedRole) {
+          const { res, data } = await fetchJsonSafe(`${API_BASE}/admin/stats`);
+
+          const chats = data && data.counts ? toIntOrNull(data.counts.chats) : null;
+          const sessions = data && data.counts ? toIntOrNull(data.counts.sessions) : null;
+          const avgSessions = (chats && sessions && chats > 0) ? (sessions / chats) : null;
+
+          setMetricText('metricTotalUsers', chats !== null ? chats : '—');
+          setMetricText('metricActiveLastWeek', sessions !== null ? sessions : '—');
+          setMetricText('metricAvgSessions', avgSessions !== null ? formatMaybeNumber(avgSessions, 2) : '—');
+          setMetricText('metricHandoverRate', '—');
+
+          renderRestricted();
+
+          if (!res.ok) {
+            showAlert('⚠️ Dashboard terbatas: gagal memuat /admin/stats.', 'error');
+          }
+          return;
+        }
+
         // Load engagement summary
-        const engRes = await fetch(`${API_BASE}/admin/analytics/engagement`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        const engagement = await engRes.json();
-        document.getElementById('metricTotalUsers').textContent = engagement.totalUsers;
-        document.getElementById('metricActiveLastWeek').textContent = engagement.activeLastWeek;
-        document.getElementById('metricAvgSessions').textContent = engagement.avgSessionsPerUser;
+        const eng = await fetchJsonSafe(`${API_BASE}/admin/analytics/engagement`);
+        if (!eng.res.ok || !eng.data || typeof eng.data !== 'object') {
+          setMetricText('metricTotalUsers', '—');
+          setMetricText('metricActiveLastWeek', '—');
+          setMetricText('metricAvgSessions', '—');
+        } else {
+          setMetricText('metricTotalUsers', formatMaybeNumber(eng.data.totalUsers));
+          setMetricText('metricActiveLastWeek', formatMaybeNumber(eng.data.activeLastWeek));
+          setMetricText('metricAvgSessions', formatMaybeNumber(eng.data.avgSessionsPerUser, 2));
+        }
 
         // Load handover rate
-        const handoverRes = await fetch(`${API_BASE}/admin/analytics/handover`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        const handover = await handoverRes.json();
-        document.getElementById('metricHandoverRate').textContent = handover.handoverRate + '%';
+        const hand = await fetchJsonSafe(`${API_BASE}/admin/analytics/handover`);
+        if (!hand.res.ok || !hand.data || typeof hand.data !== 'object') {
+          setMetricText('metricHandoverRate', '—');
+        } else {
+          setMetricText('metricHandoverRate', formatMaybePercent(hand.data.handoverRate));
+        }
 
         // Load retention rate
-        const retentionRes = await fetch(`${API_BASE}/admin/analytics/retention`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        const retention = await retentionRes.json();
+        const retentionResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/retention`);
         const retentionChart = document.getElementById('retentionChart');
-        retentionChart.innerHTML = '';
-        Object.entries(retention).forEach(([key, data]) => {
-          const day = key.replace('day_', '');
-          retentionChart.innerHTML += `
-            <div style="background: #f8f9fa; padding: 15px; border-radius: 8px;">
-              <div style="font-weight: bold; margin-bottom: 10px;">Day ${day}</div>
-              <div>Total Users: ${data.totalUsers}</div>
-              <div>Active: ${data.activeUsers}</div>
-              <div style="font-size: 1.5em; font-weight: bold; color: #667eea;">${data.retentionRate}%</div>
-            </div>
-          `;
-        });
+        if (retentionChart) {
+          retentionChart.innerHTML = '';
+          const retention = retentionResp.data;
+          if (!retentionResp.res.ok || !retention || typeof retention !== 'object') {
+            retentionChart.innerHTML = '<p>Belum ada data</p>';
+          } else {
+            Object.entries(retention).forEach(([key, data]) => {
+              const day = String(key || '').replace('day_', '');
+              const totalUsers = data ? formatMaybeNumber(data.totalUsers) : '—';
+              const activeUsers = data ? formatMaybeNumber(data.activeUsers) : '—';
+              const rate = data ? formatMaybePercent(data.retentionRate) : '—';
+              retentionChart.innerHTML += `
+                <div style="background: #f8f9fa; padding: 15px; border-radius: 8px;">
+                  <div style="font-weight: bold; margin-bottom: 10px;">Day ${day}</div>
+                  <div>Total Users: ${totalUsers}</div>
+                  <div>Active: ${activeUsers}</div>
+                  <div style="font-size: 1.5em; font-weight: bold; color: #667eea;">${rate}</div>
+                </div>
+              `;
+            });
+          }
+        }
 
         // Load popular topics
-        const topicsRes = await fetch(`${API_BASE}/admin/analytics/topics`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        const topics = await topicsRes.json();
+        const topicsResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/topics`);
         const topicsChart = document.getElementById('topicsChart');
-        topicsChart.innerHTML = '';
-        if (topics.length > 0) {
-          topics.forEach(t => {
-            topicsChart.innerHTML += `
-              <div style="margin-bottom: 15px;">
-                <div style="display: flex; justify-content: space-between; margin-bottom: 5px;">
-                  <span>${t.topic}</span>
-                  <span style="font-weight: bold;">${t.count}</span>
+        if (topicsChart) {
+          topicsChart.innerHTML = '';
+          const topics = Array.isArray(topicsResp.data) ? topicsResp.data : [];
+          if (!topicsResp.res.ok) {
+            topicsChart.innerHTML = '<p>Belum ada data</p>';
+          } else if (topics.length > 0) {
+            topics.forEach((t, idx) => {
+              const firstCount = topics[0] && topics[0].count ? Number(topics[0].count) : 0;
+              const count = t && typeof t.count !== 'undefined' ? Number(t.count) : 0;
+              const topic = t && typeof t.topic !== 'undefined' ? String(t.topic) : `Topic ${idx + 1}`;
+              const pct = (firstCount > 0 && Number.isFinite(count)) ? Math.min(100, (count / firstCount) * 100) : 0;
+              topicsChart.innerHTML += `
+                <div style="margin-bottom: 15px;">
+                  <div style="display: flex; justify-content: space-between; margin-bottom: 5px;">
+                    <span>${topic}</span>
+                    <span style="font-weight: bold;">${formatMaybeNumber(count)}</span>
+                  </div>
+                  <div style="background: #e8f0fe; height: 20px; border-radius: 4px; overflow: hidden;">
+                    <div style="background: #667eea; height: 100%; width: ${pct}%;"></div>
+                  </div>
                 </div>
-                <div style="background: #e8f0fe; height: 20px; border-radius: 4px; overflow: hidden;">
-                  <div style="background: #667eea; height: 100%; width: ${Math.min(100, (t.count / topics[0].count) * 100)}%;"></div>
-                </div>
-              </div>
-            `;
-          });
-        } else {
-          topicsChart.innerHTML = '<p>Belum ada data</p>';
+              `;
+            });
+          } else {
+            topicsChart.innerHTML = '<p>Belum ada data</p>';
+          }
         }
 
         // Load heatmap
-        const heatmapRes = await fetch(`${API_BASE}/admin/analytics/heatmap`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        const heatmap = await heatmapRes.json();
-        // Simple bar chart
-        const maxCount = Math.max(...Object.values(heatmap || {}), 0);
-        let heatmapHTML = '<div style="display: flex; gap: 2px; align-items: flex-end; height: 200px;">';
-        for (let hour = 0; hour < 24; hour++) {
-          const count = heatmap[hour] || 0;
-          const height = maxCount > 0 ? (count / maxCount) * 100 : 0;
-          heatmapHTML += `<div style="flex: 1; background: linear-gradient(to top, #667eea, #764ba2); height: ${height}%; position: relative; min-height: 2px;" title="${hour}:00 - ${count} users"></div>`;
-        }
-        heatmapHTML += '</div>';
+        const heatmapResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/heatmap`);
+        const heatmap = (heatmapResp.data && typeof heatmapResp.data === 'object') ? heatmapResp.data : null;
         const heatmapChart = document.getElementById('heatmapChart');
         if (heatmapChart) {
-          // Ganti elemen menjadi div namun pertahankan id yang sama supaya
-          // pemanggilan berikutnya tetap menemukan elemen ini.
-          heatmapChart.outerHTML = `<div id="heatmapChart" style="margin-top: 20px;">${heatmapHTML}</div>`;
+          if (!heatmapResp.res.ok || !heatmap) {
+            heatmapChart.outerHTML = '<div id="heatmapChart" style="margin-top: 20px;"><p>Belum ada data</p></div>';
+          } else {
+            const maxCount = Math.max(...Object.values(heatmap || {}).map(v => Number(v) || 0), 0);
+            let heatmapHTML = '<div style="display: flex; gap: 2px; align-items: flex-end; height: 200px;">';
+            for (let hour = 0; hour < 24; hour++) {
+              const count = Number(heatmap[hour]) || 0;
+              const height = maxCount > 0 ? (count / maxCount) * 100 : 0;
+              heatmapHTML += `<div style="flex: 1; background: linear-gradient(to top, #667eea, #764ba2); height: ${height}%; position: relative; min-height: 2px;" title="${hour}:00 - ${count} users"></div>`;
+            }
+            heatmapHTML += '</div>';
+            // Ganti elemen menjadi div namun pertahankan id yang sama supaya
+            // pemanggilan berikutnya tetap menemukan elemen ini.
+            heatmapChart.outerHTML = `<div id="heatmapChart" style="margin-top: 20px;">${heatmapHTML}</div>`;
+          }
+        }
+
+        // If any endpoint was forbidden/failed, notify once.
+        const hadError = [eng, hand, retentionResp, topicsResp, heatmapResp].some(r => !r.res.ok);
+        if (hadError) {
+          showAlert('⚠️ Sebagian analytics gagal dimuat. Cek permission / server logs.', 'error');
         }
       } catch (err) {
         console.error('Error loading analytics:', err);
@@ -3404,6 +3504,11 @@
         const res = await fetch(`${API_BASE}/admin/analytics/export/csv`, {
           headers: { 'Authorization': `Bearer ${token}` }
         });
+        if (!res.ok) {
+          const msg = await res.text().catch(() => '');
+          showAlert(`⛔ Tidak bisa export CSV (HTTP ${res.status}). ${msg ? msg.slice(0, 120) : ''}`, 'error');
+          return;
+        }
         const csv = await res.text();
         
         // Download CSV
