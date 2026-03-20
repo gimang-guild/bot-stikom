@@ -30,6 +30,18 @@ function validateRequired(data, fields) {
 module.exports = function (provider) {
   const router = express.Router();
 
+  async function resolveUploaderId(req) {
+    try {
+      if (req && req.user && req.user.adminId) return req.user.adminId;
+      const username = req && req.user && req.user.username ? String(req.user.username).trim() : '';
+      if (!username) return null;
+      const u = await prisma.adminUser.findUnique({ where: { username }, select: { id: true } }).catch(() => null);
+      return u ? u.id : null;
+    } catch {
+      return null;
+    }
+  }
+
   function isAdminRole(role) {
     const r = String(role || '').toLowerCase();
     return r === 'admin' || r === 'superadmin';
@@ -577,13 +589,14 @@ router.post('/training/manual', async (req, res, next) => {
     }
     
     // Create training data dari manual text
+    const uploaderId = await resolveUploaderId(req);
     const training = await prisma.trainingData.create({
       data: {
         filename: title || `manual-${new Date().toISOString()}`,
         content: text.trim(),
         source: source || 'manual',
         active: true,
-        uploadedById: req.user && req.user.adminId ? req.user.adminId : null
+        uploadedById: uploaderId
       }
     });
     
@@ -651,6 +664,7 @@ router.post('/training/url', async (req, res, next) => {
     const isSitemapMode = requestedMode === 'sitemap' || String(parsed.pathname || '').toLowerCase().includes('sitemap');
 
     const created = [];
+    const uploaderId = await resolveUploaderId(req);
     const maxPagesSafe = Math.min(
       parseInt(maxPages || process.env.URL_INGEST_MAX_PAGES || '5', 10) || 5,
       parseInt(process.env.URL_INGEST_MAX_PAGES_HARD || '25', 10)
@@ -671,7 +685,7 @@ router.post('/training/url', async (req, res, next) => {
           content: text.trim(),
           source: 'url',
           active: true,
-          uploadedById: req.user && req.user.adminId ? req.user.adminId : null
+          uploadedById: uploaderId
         }
       });
 
@@ -732,7 +746,7 @@ router.post('/training/url', async (req, res, next) => {
             content: text.trim(),
             source: 'url',
             active: true,
-            uploadedById: req.user && req.user.adminId ? req.user.adminId : null
+            uploadedById: uploaderId
           }
         });
         created.push({ id: training.id, url: u, title });
