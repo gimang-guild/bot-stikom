@@ -1838,10 +1838,19 @@
 
       modal.classList.add('active');
 
-      if (alertModalTimeout) clearTimeout(alertModalTimeout);
-      alertModalTimeout = setTimeout(() => {
-        modal.classList.remove('active');
-      }, 4500);
+      if (alertModalTimeout) {
+        clearTimeout(alertModalTimeout);
+        alertModalTimeout = null;
+      }
+
+      // For error/warning, keep visible until user closes (X)
+      const t = String(type || 'info').toLowerCase();
+      const shouldAutoDismiss = !(t === 'error' || t === 'warning');
+      if (shouldAutoDismiss) {
+        alertModalTimeout = setTimeout(() => {
+          modal.classList.remove('active');
+        }, 4500);
+      }
     }
 
     function closeAlertModal() {
@@ -2877,17 +2886,16 @@
 
       console.log('[Training] Selected file:', file.name, 'Type:', file.type, 'Size:', file.size);
 
-      // Validate file size (15MB - sesuai default MAX_FILE_SIZE)
-      const maxSize = 15 * 1024 * 1024; // 15MB
+      const maxSize = await getServerMaxUploadBytes();
       if (file.size > maxSize) {
         console.warn('[Training] File too large:', file.size, 'bytes');
-        showAlert(`❌ Ukuran file maksimal 15MB (file Anda: ${(file.size / 1024 / 1024).toFixed(2)}MB). Silakan compress atau split file.`, 'error');
+        showAlert(`❌ Ukuran file maksimal ${(maxSize / 1024 / 1024).toFixed(2)}MB (file Anda: ${(file.size / 1024 / 1024).toFixed(2)}MB). Silakan compress atau split file.`, 'error');
         return;
       }
 
       // Validate file type
       const fileExt = file.name.split('.').pop().toLowerCase();
-      const validExtensions = ['txt', 'pdf', 'csv', 'docx', 'doc', 'xls', 'xlsx', 'jpg', 'jpeg', 'png', 'gif', 'webp'];
+      const validExtensions = ['txt', 'pdf', 'csv', 'docx', 'xls', 'xlsx', 'jpg', 'jpeg', 'png', 'gif', 'webp'];
       
       if (!validExtensions.includes(fileExt)) {
         console.warn('[Training] Invalid file extension:', fileExt);
@@ -3034,6 +3042,22 @@
         showAlert('❌ Maksimal 10 files per batch. Silakan split jadi beberapa batch.', 'error');
         return;
       }
+
+      const maxSize = await getServerMaxUploadBytes();
+      const validExtensions = ['txt', 'pdf', 'csv', 'docx', 'xls', 'xlsx', 'jpg', 'jpeg', 'png', 'gif', 'webp'];
+
+      // Pre-validate all files before uploading
+      for (const file of files) {
+        const fileExt = String(file.name || '').split('.').pop().toLowerCase();
+        if (!validExtensions.includes(fileExt)) {
+          showAlert(`❌ File type tidak didukung: ${file.name}\nGunakan: ${validExtensions.join(', ')}`, 'error');
+          return;
+        }
+        if (file.size > maxSize) {
+          showAlert(`❌ File terlalu besar: ${file.name}\nMaks ${(maxSize / 1024 / 1024).toFixed(2)}MB, file Anda ${(file.size / 1024 / 1024).toFixed(2)}MB`, 'error');
+          return;
+        }
+      }
       
       console.log('[Bulk Upload] Starting upload for', files.length, 'files');
       
@@ -3071,9 +3095,13 @@
             results.push({ file: file.name, status: 'success' });
             uploaded++;
           } else {
-            const errMsg = data && (data.error || data.message)
+            let errMsg = data && (data.error || data.message)
               ? String(data.error || data.message)
               : (parsed.raw ? String(parsed.raw).trim().slice(0, 240) : `HTTP ${res.status}`);
+
+            if (data && Array.isArray(data.suggestions) && data.suggestions.length > 0) {
+              errMsg += ` | Solusi: ${String(data.suggestions[0]).replace(/^•\s*/, '')}`;
+            }
             console.warn(`[Bulk Upload] ⚠️ ${file.name}: ${errMsg}`);
             results.push({ file: file.name, status: 'failed', error: errMsg });
             failed++;
@@ -3111,6 +3139,31 @@
       fileInput.value = '';
       e.target.reset();
       await loadTraining();
+    }
+
+    // Cache server upload max size (from /admin/stats)
+    let _cachedMaxUploadBytes = null;
+    async function getServerMaxUploadBytes() {
+      if (_cachedMaxUploadBytes && Number.isFinite(_cachedMaxUploadBytes)) return _cachedMaxUploadBytes;
+
+      // Fallback default (same as backend default) if stats can't be fetched
+      const fallback = 15 * 1024 * 1024;
+      try {
+        if (!token) return fallback;
+        const res = await fetch(`${API_BASE}/admin/stats`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const parsed = await readJsonOrTextResponse(res);
+        const data = parsed.ok ? parsed.data : null;
+        const maxBytes = data && data.upload ? Number(data.upload.maxFileSizeBytes) : NaN;
+        if (Number.isFinite(maxBytes) && maxBytes > 0) {
+          _cachedMaxUploadBytes = maxBytes;
+          return maxBytes;
+        }
+        return fallback;
+      } catch (e) {
+        return fallback;
+      }
     }
 
     async function deleteTraining(id) {
