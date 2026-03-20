@@ -7,8 +7,30 @@ dotenv.config({
 });
 
 const prisma = require('../src/db');
+const crypto = require('crypto');
 
 async function main() {
+  const dbUrlRaw = process.env.DATABASE_URL ? String(process.env.DATABASE_URL) : '';
+  const databaseUrlPresent = !!dbUrlRaw;
+  const databaseUrlHash = dbUrlRaw
+    ? crypto.createHash('sha256').update(dbUrlRaw).digest('hex').slice(0, 12)
+    : null;
+
+  let database = null;
+  if (dbUrlRaw) {
+    try {
+      const u = new URL(dbUrlRaw);
+      database = {
+        protocol: (u.protocol || '').replace(':', ''),
+        host: u.hostname || null,
+        port: u.port ? Number(u.port) : null,
+        database: u.pathname ? u.pathname.replace(/^\//, '') : null
+      };
+    } catch {
+      database = { protocol: null, host: null, port: null, database: null };
+    }
+  }
+
   const tables = await prisma.$queryRawUnsafe(
     "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name"
   );
@@ -30,6 +52,9 @@ async function main() {
   console.log(
     JSON.stringify(
       {
+        databaseUrlPresent,
+        databaseUrlHash,
+        database,
         tableCount: tables.length,
         tableNames,
         has_prisma_migrations: hasPrismaMigrations,
