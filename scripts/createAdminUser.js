@@ -8,6 +8,14 @@ Notes:
 - By default, script fails if user already exists unless --update is provided.
 */
 
+// Load env vars (DATABASE_URL, etc.) the same way as the server.
+const dotenv = require('dotenv');
+dotenv.config({
+  path:
+    process.env.DOTENV_CONFIG_PATH ||
+    ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env')
+});
+
 const bcrypt = require('bcrypt');
 const prisma = require('../src/db');
 

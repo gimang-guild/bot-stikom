@@ -420,6 +420,11 @@
       backdrop-filter: blur(8px);
     }
 
+    /* Keep the alert modal above any other modal (e.g., login). */
+    #alertModal {
+      z-index: 2000;
+    }
+
     .modal.active {
       display: flex;
       align-items: center;
@@ -1820,6 +1825,17 @@
 
       titleEl.textContent = title;
       bodyEl.textContent = message;
+
+      // Ensure alert is above login modal even if login was appended later.
+      try {
+        if (modal.parentNode && modal.parentNode === document.body) {
+          document.body.appendChild(modal);
+        }
+        modal.style.zIndex = '2000';
+      } catch (_) {
+        // ignore
+      }
+
       modal.classList.add('active');
 
       if (alertModalTimeout) clearTimeout(alertModalTimeout);
