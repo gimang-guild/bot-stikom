@@ -1221,8 +1221,9 @@
           </p>
           <form onsubmit="uploadTraining(event)">
             <div class="form-group">
-              <label for="trainingFile">📂 Pilih 1 File untuk Training</label>
+              <label for="trainingFile" onclick="openFilePicker('trainingFile')" style="cursor: pointer;">📂 Pilih 1 File untuk Training</label>
               <input type="file" id="trainingFile" accept=".pdf,.docx,.xls,.xlsx,.csv,.txt,.jpg,.jpeg,.png,.gif,.webp" required>
+              <button type="button" style="margin-top: 8px;" onclick="openFilePicker('trainingFile')">📂 Pilih File</button>
               <small style="color: #999;">Single file - pilih satu file</small>
             </div>
             <button type="submit">📤 Upload Single</button>
@@ -1240,8 +1241,9 @@
           </p>
           <form onsubmit="uploadBulkTraining(event)">
             <div class="form-group">
-              <label for="bulkTrainingFiles">📂 Upload Multiple Files Sekaligus</label>
+              <label for="bulkTrainingFiles" onclick="openFilePicker('bulkTrainingFiles')" style="cursor: pointer;">📂 Upload Multiple Files Sekaligus</label>
               <input type="file" id="bulkTrainingFiles" accept=".pdf,.docx,.xls,.xlsx,.csv,.txt,.jpg,.jpeg,.png,.gif,.webp" multiple required>
+              <button type="button" style="margin-top: 8px;" onclick="openFilePicker('bulkTrainingFiles')">📂 Pilih Files</button>
               <small style="color: #999;"><strong>Multiple files:</strong> Pilih banyak file dengan Ctrl+Click atau Shift+Click. Max 10 files per batch.</small>
             </div>
             <button type="submit">📤 Upload Bulk (Multiple Files)</button>
@@ -1866,6 +1868,26 @@
     function closeModal(modalId) {
       const modal = document.getElementById(modalId);
       if (modal) modal.classList.remove('active');
+    }
+
+    // Robust file picker helper (some browsers/overlays can block default file input UI)
+    function openFilePicker(inputId) {
+      try {
+        const el = document.getElementById(inputId);
+        if (!el) return;
+
+        // showPicker is supported in some Chromium browsers
+        if (typeof el.showPicker === 'function') {
+          el.showPicker();
+          return;
+        }
+
+        // Fallback
+        el.click();
+      } catch (err) {
+        console.warn('[FilePicker] Failed to open picker:', err && err.message ? err.message : err);
+        showAlert('❌ Browser tidak bisa membuka file picker. Coba refresh (Ctrl+F5) atau coba browser lain (Chrome).', 'error');
+      }
     }
 
     // Real-time date & time for analytics header
