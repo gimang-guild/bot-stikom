@@ -1365,6 +1365,11 @@
               <div id="topicsChart"></div>
             </div>
 
+            <div class="dashboard-card">
+              <div class="dashboard-card-title">❓ Pertanyaan Paling Sering (Global)</div>
+              <div id="globalQuestionsRecap"></div>
+            </div>
+
             <div class="dashboard-card" style="background:#f0fdfa;">
               <div class="dashboard-card-title">📖 Cara Membaca Dashboard</div>
               <p style="margin-bottom: 8px; font-size: 0.9em; color:#4b5563;">Gunakan panel ini untuk memantau kesehatan bot dan perilaku user.</p>
@@ -3446,6 +3451,9 @@
           const topicsChart = document.getElementById('topicsChart');
           if (topicsChart) topicsChart.innerHTML = '<p>Akses dibatasi untuk role ini.</p>';
 
+          const globalQuestionsRecap = document.getElementById('globalQuestionsRecap');
+          if (globalQuestionsRecap) globalQuestionsRecap.innerHTML = '<p>Akses dibatasi untuk role ini.</p>';
+
           const heatmapChart = document.getElementById('heatmapChart');
           if (heatmapChart) {
             heatmapChart.outerHTML = '<div id="heatmapChart" style="margin-top: 20px;"><p>Akses dibatasi untuk role ini.</p></div>';
@@ -3463,6 +3471,11 @@
           }
           return { res, data, raw };
         };
+
+        const escapeHtml = (s) => String(s || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
 
         const restrictedRole = !!(currentUser && !isAdminRole(currentUser.role));
 
@@ -3564,6 +3577,34 @@
           }
         }
 
+        // Load global frequent-questions recap
+        const globalRecapResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/questions-recap?top=12&sessions=5000`);
+        const globalQuestionsRecap = document.getElementById('globalQuestionsRecap');
+        if (globalQuestionsRecap) {
+          globalQuestionsRecap.innerHTML = '';
+          const recap = globalRecapResp && globalRecapResp.data && typeof globalRecapResp.data === 'object' ? globalRecapResp.data : null;
+          const top = recap && Array.isArray(recap.top) ? recap.top : [];
+
+          if (!globalRecapResp.res.ok || !recap) {
+            globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+          } else if (!top.length) {
+            globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+          } else {
+            const sessionsScanned = typeof recap.sessionsScanned !== 'undefined' ? formatMaybeNumber(recap.sessionsScanned) : '—';
+            const included = typeof recap.includedUserMessages !== 'undefined' ? formatMaybeNumber(recap.includedUserMessages) : '—';
+
+            let html = `<div style="color:#6b7280; font-size:0.85em; margin-bottom:8px;">Sessions discan: ${sessionsScanned} · Pesan user dihitung: ${included}</div>`;
+            html += '<ol style="padding-left:18px; margin:0;">';
+            top.forEach((row) => {
+              const q = escapeHtml(row && typeof row.question !== 'undefined' ? String(row.question) : '');
+              const c = row && typeof row.count !== 'undefined' ? formatMaybeNumber(row.count) : '—';
+              html += `<li style="margin-bottom:10px;"><div style="font-weight:600;">${q}</div><div style="color:#6b7280; font-size:0.85em;">Ditanyakan: ${c}x</div></li>`;
+            });
+            html += '</ol>';
+            globalQuestionsRecap.innerHTML = html;
+          }
+        }
+
         // Load heatmap
         const heatmapResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/heatmap`);
         const heatmap = (heatmapResp.data && typeof heatmapResp.data === 'object') ? heatmapResp.data : null;
@@ -3587,7 +3628,7 @@
         }
 
         // If any endpoint was forbidden/failed, notify once.
-        const hadError = [eng, hand, retentionResp, topicsResp, heatmapResp].some(r => !r.res.ok);
+        const hadError = [eng, hand, retentionResp, topicsResp, globalRecapResp, heatmapResp].some(r => !r.res.ok);
         if (hadError) {
           showAlert('⚠️ Sebagian analytics gagal dimuat. Cek permission / server logs.', 'error');
         }

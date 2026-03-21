@@ -1242,6 +1242,23 @@ router.get('/analytics/heatmap', async (req, res, next) => {
   }
 });
 
+// Get global frequently asked questions recap
+router.get('/analytics/questions-recap', async (req, res, next) => {
+  try {
+    const topRaw = (req.query.top || req.query.limit || '').toString().trim();
+    const sessionsRaw = (req.query.sessions || req.query.sessionLimit || '').toString().trim();
+
+    const top = Math.min(Math.max(parseInt(topRaw || '12', 10) || 12, 1), 50);
+    const limitSessions = Math.min(Math.max(parseInt(sessionsRaw || '5000', 10) || 5000, 1), 20000);
+
+    const recap = await AnalyticsEngine.getGlobalQuestionRecap({ top, limitSessions });
+    res.send(recap);
+  } catch (err) {
+    console.error('[GET /admin/analytics/questions-recap] Error:', err.message);
+    next(err);
+  }
+});
+
 // Export analytics as CSV
 router.get('/analytics/export/csv', async (req, res, next) => {
   try {

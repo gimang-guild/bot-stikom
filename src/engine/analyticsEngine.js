@@ -3,6 +3,83 @@ const logger = require('../logger');
 
 // Analytics Engine - track retention, cohort analysis, engagement metrics
 class AnalyticsEngine {
+  static normalizeQuestion(text) {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  static shouldIncludeUserMessageForRecap(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+
+    // Keep short but meaningful fee/program questions (e.g., "biaya sk").
+    if (raw.length >= 6) return true;
+
+    // Keep if it looks like a question.
+    if (/[?]/.test(raw)) return true;
+    const t = raw.toLowerCase();
+    if (/^(apa|siapa|kapan|dimana|di\s+mana|berapa|bagaimana|gimana|kenapa|mengapa)\b/.test(t)) return true;
+
+    return false;
+  }
+
+  // Global recap of frequently asked user questions (across all sessions).
+  // NOTE: this is limited by how many messages are retained in Session.data.messages.
+  static async getGlobalQuestionRecap(opts = {}) {
+    try {
+      const limitSessionsRaw = typeof opts.limitSessions === 'number' ? opts.limitSessions : 5000;
+      const topRaw = typeof opts.top === 'number' ? opts.top : 12;
+
+      const limitSessions = Math.min(Math.max(Math.trunc(limitSessionsRaw) || 5000, 1), 20000);
+      const top = Math.min(Math.max(Math.trunc(topRaw) || 12, 1), 50);
+
+      const sessions = await prisma.session.findMany({
+        orderBy: { updatedAt: 'desc' },
+        take: limitSessions,
+        select: { data: true }
+      });
+
+      const counts = new Map();
+      let totalUserMessages = 0;
+      let includedUserMessages = 0;
+
+      for (const s of (sessions || [])) {
+        const data = s && s.data ? s.data : {};
+        const messages = Array.isArray(data.messages) ? data.messages : [];
+        for (const m of messages) {
+          if (!m || m.direction !== 'user') continue;
+          totalUserMessages += 1;
+          const raw = (m.message || '').toString().trim();
+          if (!raw) continue;
+          if (!this.shouldIncludeUserMessageForRecap(raw)) continue;
+          const key = this.normalizeQuestion(raw);
+          if (!key) continue;
+          includedUserMessages += 1;
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      }
+
+      const topList = Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, top)
+        .map(([question, count]) => ({ question, count }));
+
+      return {
+        sessionsScanned: Array.isArray(sessions) ? sessions.length : 0,
+        totalUserMessages,
+        includedUserMessages,
+        uniqueQuestions: counts.size,
+        top: topList
+      };
+    } catch (err) {
+      logger.error({ err: err.message }, '[Analytics] getGlobalQuestionRecap error');
+      return { sessionsScanned: 0, totalUserMessages: 0, includedUserMessages: 0, uniqueQuestions: 0, top: [] };
+    }
+  }
+
   // Get retention rate - % user aktif pada hari ke-N
   // params: { days: [1, 3, 7, 30] }
   static async getRetentionRate(days = [1, 3, 7, 30]) {
