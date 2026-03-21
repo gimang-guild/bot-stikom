@@ -4,11 +4,34 @@ const logger = require('../logger');
 // Analytics Engine - track retention, cohort analysis, engagement metrics
 class AnalyticsEngine {
   static normalizeQuestion(text) {
-    return String(text || '')
-      .toLowerCase()
+    let s = String(text || '').toLowerCase();
+    s = s.replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+
+    // Strip common chat fillers to reduce duplicates.
+    // Keep this conservative to avoid losing meaning.
+    s = s
+      .replace(/^(halo|hai|hi|ass?alam(u)?alaikum|pagi|siang|sore|malam)\b\s*/g, '')
+      .replace(/^(kak|min|admin|gan|bro|sis|pak|bu)\b\s*/g, '')
+      .replace(/^(saya\s+(ingin|mau)\s+)?(tanya|bertanya|nanya|mau\s+nanya)\b\s*/g, '')
+      .replace(/^(mohon|tolong|boleh|bisa)\b\s*/g, '')
+      .trim();
+
+    // Normalize program mentions a bit.
+    s = s
+      .replace(/\bprogram\s+studi\b/g, 'prodi')
+      .replace(/\bsistem\s+informasi\b/g, 'si')
+      .replace(/\bteknologi\s+informasi\b/g, 'ti')
+      .replace(/\bbisnis\s+digital\b/g, 'bd')
+      .replace(/\bsistem\s+komputer\b/g, 'sk');
+
+    // Remove punctuation/symbol noise.
+    s = s
       .replace(/[^a-z0-9\s]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+
+    return s;
   }
 
   static shouldIncludeUserMessageForRecap(text) {

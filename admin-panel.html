@@ -3578,7 +3578,7 @@
         }
 
         // Load global frequent-questions recap
-        const globalRecapResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/questions-recap?top=12&sessions=5000`);
+        const globalRecapResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/questions-recap?top=5&sessions=5000`);
         const globalQuestionsRecap = document.getElementById('globalQuestionsRecap');
         if (globalQuestionsRecap) {
           globalQuestionsRecap.innerHTML = '';
@@ -3605,35 +3605,54 @@
 
             const divisionOrder = ['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya'];
 
-            const renderList = (rows) => {
+            const renderCompactRows = (rows) => {
               if (!Array.isArray(rows) || rows.length === 0) return '<div style="color:#9ca3af; font-size:0.85em;">Tidak ada data.</div>';
-              let out = '<ol style="padding-left:18px; margin:0;">';
+              let out = '<div style="display:flex; flex-direction:column; gap:8px;">';
               rows.forEach((row) => {
                 const q = escapeHtml(row && typeof row.question !== 'undefined' ? String(row.question) : '');
                 const c = row && typeof row.count !== 'undefined' ? formatMaybeNumber(row.count) : '—';
-                out += `<li style="margin-bottom:10px;"><div style="font-weight:600;">${q}</div><div style="color:#6b7280; font-size:0.85em;">Ditanyakan: ${c}x</div></li>`;
+                out += `
+                  <div style="display:flex; gap:8px; align-items:flex-start;">
+                    <div style="min-width:36px; text-align:right; color:#6b7280; font-size:0.85em;">${c}x</div>
+                    <div style="font-weight:600; line-height:1.25;">${q}</div>
+                  </div>
+                `;
               });
-              out += '</ol>';
+              out += '</div>';
               return out;
             };
 
             if (byDivision) {
+              const blocks = [];
               divisionOrder.forEach((div) => {
                 const block = byDivision[div];
                 const rows = block && Array.isArray(block.top) ? block.top : [];
+                if (!rows.length) return; // hide empty divisions to keep it tidy
                 const label = divisionLabels[div] || div;
-                html += `<div style="margin-top:12px; padding-top:10px; border-top:1px solid #e5e7eb;">
-                  <div style="font-weight:700; margin-bottom:8px;">${label}</div>
-                  ${renderList(rows)}
-                </div>`;
+                blocks.push({ div, label, rows });
               });
-              globalQuestionsRecap.innerHTML = html;
+
+              if (blocks.length === 0) {
+                globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+              } else {
+                html += '<div style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:12px;">';
+                blocks.forEach((b) => {
+                  html += `
+                    <div style="border:1px solid #e5e7eb; border-radius:10px; padding:10px; background:#ffffff;">
+                      <div style="font-weight:800; margin-bottom:8px;">${b.label}</div>
+                      ${renderCompactRows(b.rows)}
+                    </div>
+                  `;
+                });
+                html += '</div>';
+                globalQuestionsRecap.innerHTML = html;
+              }
             } else {
               // Fallback: flat top list
               if (!top.length) {
                 globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
               } else {
-                html += renderList(top);
+                html += renderCompactRows(top);
                 globalQuestionsRecap.innerHTML = html;
               }
             }
