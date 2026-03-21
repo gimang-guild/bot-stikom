@@ -26,6 +26,38 @@ class AnalyticsEngine {
     return false;
   }
 
+  static categorizeDivision(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return 'lainnya';
+
+    // Akademik
+    if (/(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|semester|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang)/.test(t)) {
+      return 'akademik';
+    }
+
+    // Keuangan
+    if (/(biaya|pembayaran|bayar\b|dpp\b|ukt\b|spp\b|cicil|cicilan|angsuran|tagihan|invoice|kwitansi|denda|potongan|diskon|refund|pengembalian|uang\s+kembali)/.test(t)) {
+      return 'keuangan';
+    }
+
+    // PMB / Marketing
+    if (/(pmb\b|pendaftaran|daftar\b|registrasi|gelombang|syarat|berkas|alur|cara\s+daftar|jalur\s+masuk|brosur|open\s*house|info\s+penerimaan)/.test(t)) {
+      return 'pmb';
+    }
+
+    // Program Studi
+    if (/(prodi|jurusan|program\s+studi|sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|\bsi\b|\bti\b|\bbd\b|\bsk\b)/.test(t)) {
+      return 'prodi';
+    }
+
+    // Beasiswa
+    if (/(beasiswa|kip\b|kartu\s+indonesia\s+pintar)/.test(t)) {
+      return 'beasiswa';
+    }
+
+    return 'lainnya';
+  }
+
   // Global recap of frequently asked user questions (across all sessions).
   // NOTE: this is limited by how many messages are retained in Session.data.messages.
   static async getGlobalQuestionRecap(opts = {}) {
@@ -43,6 +75,7 @@ class AnalyticsEngine {
       });
 
       const counts = new Map();
+      const byDivisionCounts = new Map();
       let totalUserMessages = 0;
       let includedUserMessages = 0;
 
@@ -59,6 +92,11 @@ class AnalyticsEngine {
           if (!key) continue;
           includedUserMessages += 1;
           counts.set(key, (counts.get(key) || 0) + 1);
+
+          const div = this.categorizeDivision(raw);
+          if (!byDivisionCounts.has(div)) byDivisionCounts.set(div, new Map());
+          const dMap = byDivisionCounts.get(div);
+          dMap.set(key, (dMap.get(key) || 0) + 1);
         }
       }
 
@@ -67,16 +105,33 @@ class AnalyticsEngine {
         .slice(0, top)
         .map(([question, count]) => ({ question, count }));
 
+      const divisionOrder = ['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya'];
+      const byDivision = {};
+      for (const div of divisionOrder) {
+        const dMap = byDivisionCounts.get(div);
+        const dTop = dMap
+          ? Array.from(dMap.entries())
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, top)
+              .map(([question, count]) => ({ question, count }))
+          : [];
+        byDivision[div] = {
+          uniqueQuestions: dMap ? dMap.size : 0,
+          top: dTop
+        };
+      }
+
       return {
         sessionsScanned: Array.isArray(sessions) ? sessions.length : 0,
         totalUserMessages,
         includedUserMessages,
         uniqueQuestions: counts.size,
-        top: topList
+        top: topList,
+        byDivision
       };
     } catch (err) {
       logger.error({ err: err.message }, '[Analytics] getGlobalQuestionRecap error');
-      return { sessionsScanned: 0, totalUserMessages: 0, includedUserMessages: 0, uniqueQuestions: 0, top: [] };
+      return { sessionsScanned: 0, totalUserMessages: 0, includedUserMessages: 0, uniqueQuestions: 0, top: [], byDivision: {} };
     }
   }
 

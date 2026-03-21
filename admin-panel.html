@@ -3584,24 +3584,59 @@
           globalQuestionsRecap.innerHTML = '';
           const recap = globalRecapResp && globalRecapResp.data && typeof globalRecapResp.data === 'object' ? globalRecapResp.data : null;
           const top = recap && Array.isArray(recap.top) ? recap.top : [];
+          const byDivision = recap && recap.byDivision && typeof recap.byDivision === 'object' ? recap.byDivision : null;
 
           if (!globalRecapResp.res.ok || !recap) {
-            globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
-          } else if (!top.length) {
             globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
           } else {
             const sessionsScanned = typeof recap.sessionsScanned !== 'undefined' ? formatMaybeNumber(recap.sessionsScanned) : '—';
             const included = typeof recap.includedUserMessages !== 'undefined' ? formatMaybeNumber(recap.includedUserMessages) : '—';
 
-            let html = `<div style="color:#6b7280; font-size:0.85em; margin-bottom:8px;">Sessions discan: ${sessionsScanned} · Pesan user dihitung: ${included}</div>`;
-            html += '<ol style="padding-left:18px; margin:0;">';
-            top.forEach((row) => {
-              const q = escapeHtml(row && typeof row.question !== 'undefined' ? String(row.question) : '');
-              const c = row && typeof row.count !== 'undefined' ? formatMaybeNumber(row.count) : '—';
-              html += `<li style="margin-bottom:10px;"><div style="font-weight:600;">${q}</div><div style="color:#6b7280; font-size:0.85em;">Ditanyakan: ${c}x</div></li>`;
-            });
-            html += '</ol>';
-            globalQuestionsRecap.innerHTML = html;
+            let html = `<div style="color:#6b7280; font-size:0.85em; margin-bottom:10px;">Sessions discan: ${sessionsScanned} · Pesan user dihitung: ${included}</div>`;
+
+            const divisionLabels = {
+              akademik: 'Akademik',
+              keuangan: 'Keuangan',
+              pmb: 'PMB',
+              prodi: 'Prodi',
+              beasiswa: 'Beasiswa',
+              lainnya: 'Lainnya'
+            };
+
+            const divisionOrder = ['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya'];
+
+            const renderList = (rows) => {
+              if (!Array.isArray(rows) || rows.length === 0) return '<div style="color:#9ca3af; font-size:0.85em;">Tidak ada data.</div>';
+              let out = '<ol style="padding-left:18px; margin:0;">';
+              rows.forEach((row) => {
+                const q = escapeHtml(row && typeof row.question !== 'undefined' ? String(row.question) : '');
+                const c = row && typeof row.count !== 'undefined' ? formatMaybeNumber(row.count) : '—';
+                out += `<li style="margin-bottom:10px;"><div style="font-weight:600;">${q}</div><div style="color:#6b7280; font-size:0.85em;">Ditanyakan: ${c}x</div></li>`;
+              });
+              out += '</ol>';
+              return out;
+            };
+
+            if (byDivision) {
+              divisionOrder.forEach((div) => {
+                const block = byDivision[div];
+                const rows = block && Array.isArray(block.top) ? block.top : [];
+                const label = divisionLabels[div] || div;
+                html += `<div style="margin-top:12px; padding-top:10px; border-top:1px solid #e5e7eb;">
+                  <div style="font-weight:700; margin-bottom:8px;">${label}</div>
+                  ${renderList(rows)}
+                </div>`;
+              });
+              globalQuestionsRecap.innerHTML = html;
+            } else {
+              // Fallback: flat top list
+              if (!top.length) {
+                globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+              } else {
+                html += renderList(top);
+                globalQuestionsRecap.innerHTML = html;
+              }
+            }
           }
         }
 
