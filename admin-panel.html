@@ -3479,6 +3479,89 @@
 
         const restrictedRole = !!(currentUser && !isAdminRole(currentUser.role));
 
+        const renderGlobalQuestionsRecap = (globalRecapResp) => {
+          const globalQuestionsRecap = document.getElementById('globalQuestionsRecap');
+          if (!globalQuestionsRecap) return;
+
+          const recap = globalRecapResp && globalRecapResp.data && typeof globalRecapResp.data === 'object' ? globalRecapResp.data : null;
+          const top = recap && Array.isArray(recap.top) ? recap.top : [];
+          const byDivision = recap && recap.byDivision && typeof recap.byDivision === 'object' ? recap.byDivision : null;
+
+          if (!globalRecapResp || !globalRecapResp.res || !globalRecapResp.res.ok || !recap) {
+            globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+            return;
+          }
+
+          const sessionsScanned = typeof recap.sessionsScanned !== 'undefined' ? formatMaybeNumber(recap.sessionsScanned) : '—';
+          const included = typeof recap.includedUserMessages !== 'undefined' ? formatMaybeNumber(recap.includedUserMessages) : '—';
+
+          const divisionLabels = {
+            akademik: 'Akademik',
+            keuangan: 'Keuangan',
+            pmb: 'PMB',
+            prodi: 'Prodi',
+            beasiswa: 'Beasiswa',
+            lainnya: 'Lainnya'
+          };
+
+          const divisionOrder = ['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya'];
+
+          const renderCompactRows = (rows) => {
+            if (!Array.isArray(rows) || rows.length === 0) return '<div style="color:#9ca3af; font-size:0.85em;">Tidak ada data.</div>';
+            let out = '<div style="display:flex; flex-direction:column; gap:8px;">';
+            rows.forEach((row) => {
+              const q = escapeHtml(row && typeof row.question !== 'undefined' ? String(row.question) : '');
+              const c = row && typeof row.count !== 'undefined' ? formatMaybeNumber(row.count) : '—';
+              out += `
+                <div style="display:flex; gap:8px; align-items:flex-start;">
+                  <div style="min-width:36px; text-align:right; color:#6b7280; font-size:0.85em;">${c}x</div>
+                  <div style="font-weight:600; line-height:1.25;">${q}</div>
+                </div>
+              `;
+            });
+            out += '</div>';
+            return out;
+          };
+
+          let html = `<div style="color:#6b7280; font-size:0.85em; margin-bottom:10px;">Sessions discan: ${sessionsScanned} · Pesan user dihitung: ${included}</div>`;
+
+          if (byDivision) {
+            const blocks = [];
+            divisionOrder.forEach((div) => {
+              const block = byDivision[div];
+              const rows = block && Array.isArray(block.top) ? block.top : [];
+              if (!rows.length) return;
+              blocks.push({ label: divisionLabels[div] || div, rows });
+            });
+
+            if (blocks.length === 0) {
+              globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+              return;
+            }
+
+            html += '<div style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:12px;">';
+            blocks.forEach((b) => {
+              html += `
+                <div style="border:1px solid #e5e7eb; border-radius:10px; padding:10px; background:#ffffff;">
+                  <div style="font-weight:800; margin-bottom:8px;">${b.label}</div>
+                  ${renderCompactRows(b.rows)}
+                </div>
+              `;
+            });
+            html += '</div>';
+            globalQuestionsRecap.innerHTML = html;
+            return;
+          }
+
+          if (!top.length) {
+            globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+            return;
+          }
+
+          html += renderCompactRows(top);
+          globalQuestionsRecap.innerHTML = html;
+        };
+
         // For non-admin roles, analytics endpoints are blocked (403). Fall back to /admin/stats.
         if (restrictedRole) {
           const { res, data } = await fetchJsonSafe(`${API_BASE}/admin/stats`);
@@ -3493,6 +3576,15 @@
           setMetricText('metricHandoverRate', '—');
 
           renderRestricted();
+
+          // Still allow the global questions recap card for restricted roles.
+          try {
+            const globalRecapRespRestricted = await fetchJsonSafe(`${API_BASE}/admin/analytics/questions-recap?top=5&sessions=5000`);
+            renderGlobalQuestionsRecap(globalRecapRespRestricted);
+          } catch (e) {
+            const globalQuestionsRecap = document.getElementById('globalQuestionsRecap');
+            if (globalQuestionsRecap) globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
+          }
 
           if (!res.ok) {
             showAlert('⚠️ Dashboard terbatas: gagal memuat /admin/stats.', 'error');
@@ -3579,85 +3671,7 @@
 
         // Load global frequent-questions recap
         const globalRecapResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/questions-recap?top=5&sessions=5000`);
-        const globalQuestionsRecap = document.getElementById('globalQuestionsRecap');
-        if (globalQuestionsRecap) {
-          globalQuestionsRecap.innerHTML = '';
-          const recap = globalRecapResp && globalRecapResp.data && typeof globalRecapResp.data === 'object' ? globalRecapResp.data : null;
-          const top = recap && Array.isArray(recap.top) ? recap.top : [];
-          const byDivision = recap && recap.byDivision && typeof recap.byDivision === 'object' ? recap.byDivision : null;
-
-          if (!globalRecapResp.res.ok || !recap) {
-            globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
-          } else {
-            const sessionsScanned = typeof recap.sessionsScanned !== 'undefined' ? formatMaybeNumber(recap.sessionsScanned) : '—';
-            const included = typeof recap.includedUserMessages !== 'undefined' ? formatMaybeNumber(recap.includedUserMessages) : '—';
-
-            let html = `<div style="color:#6b7280; font-size:0.85em; margin-bottom:10px;">Sessions discan: ${sessionsScanned} · Pesan user dihitung: ${included}</div>`;
-
-            const divisionLabels = {
-              akademik: 'Akademik',
-              keuangan: 'Keuangan',
-              pmb: 'PMB',
-              prodi: 'Prodi',
-              beasiswa: 'Beasiswa',
-              lainnya: 'Lainnya'
-            };
-
-            const divisionOrder = ['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya'];
-
-            const renderCompactRows = (rows) => {
-              if (!Array.isArray(rows) || rows.length === 0) return '<div style="color:#9ca3af; font-size:0.85em;">Tidak ada data.</div>';
-              let out = '<div style="display:flex; flex-direction:column; gap:8px;">';
-              rows.forEach((row) => {
-                const q = escapeHtml(row && typeof row.question !== 'undefined' ? String(row.question) : '');
-                const c = row && typeof row.count !== 'undefined' ? formatMaybeNumber(row.count) : '—';
-                out += `
-                  <div style="display:flex; gap:8px; align-items:flex-start;">
-                    <div style="min-width:36px; text-align:right; color:#6b7280; font-size:0.85em;">${c}x</div>
-                    <div style="font-weight:600; line-height:1.25;">${q}</div>
-                  </div>
-                `;
-              });
-              out += '</div>';
-              return out;
-            };
-
-            if (byDivision) {
-              const blocks = [];
-              divisionOrder.forEach((div) => {
-                const block = byDivision[div];
-                const rows = block && Array.isArray(block.top) ? block.top : [];
-                if (!rows.length) return; // hide empty divisions to keep it tidy
-                const label = divisionLabels[div] || div;
-                blocks.push({ div, label, rows });
-              });
-
-              if (blocks.length === 0) {
-                globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
-              } else {
-                html += '<div style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:12px;">';
-                blocks.forEach((b) => {
-                  html += `
-                    <div style="border:1px solid #e5e7eb; border-radius:10px; padding:10px; background:#ffffff;">
-                      <div style="font-weight:800; margin-bottom:8px;">${b.label}</div>
-                      ${renderCompactRows(b.rows)}
-                    </div>
-                  `;
-                });
-                html += '</div>';
-                globalQuestionsRecap.innerHTML = html;
-              }
-            } else {
-              // Fallback: flat top list
-              if (!top.length) {
-                globalQuestionsRecap.innerHTML = '<p>Belum ada data</p>';
-              } else {
-                html += renderCompactRows(top);
-                globalQuestionsRecap.innerHTML = html;
-              }
-            }
-          }
-        }
+        renderGlobalQuestionsRecap(globalRecapResp);
 
         // Load heatmap
         const heatmapResp = await fetchJsonSafe(`${API_BASE}/admin/analytics/heatmap`);

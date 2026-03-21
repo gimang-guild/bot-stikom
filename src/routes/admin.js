@@ -60,6 +60,7 @@ module.exports = function (provider) {
 
       const allowed =
         (method === 'GET' && path === '/stats') ||
+        (method === 'GET' && path === '/analytics/questions-recap') ||
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
         (method === 'POST' && (path === '/training/upload' || path === '/training/manual' || path === '/training/url'));
 
