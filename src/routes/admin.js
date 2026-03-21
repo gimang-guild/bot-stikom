@@ -47,6 +47,14 @@ module.exports = function (provider) {
     return r === 'admin' || r === 'superadmin';
   }
 
+  function roleToDivisionKey(role) {
+    const r = String(role || '').toLowerCase().trim();
+    if (!r || isAdminRole(r)) return null;
+
+    const allowed = new Set(['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya']);
+    return allowed.has(r) ? r : null;
+  }
+
   // RBAC: non-admin roles only have access to Dashboard + Training Data
   router.use((req, res, next) => {
     try {
@@ -1253,7 +1261,36 @@ router.get('/analytics/questions-recap', async (req, res, next) => {
     const limitSessions = Math.min(Math.max(parseInt(sessionsRaw || '5000', 10) || 5000, 1), 20000);
 
     const recap = await AnalyticsEngine.getGlobalQuestionRecap({ top, limitSessions });
-    res.send(recap);
+
+    const role = req.user && req.user.role ? String(req.user.role) : '';
+    if (!isAdminRole(role)) {
+      const divisionKey = roleToDivisionKey(role);
+
+      if (!divisionKey) {
+        return res.send({
+          ...recap,
+          top: [],
+          byDivision: {}
+        });
+      }
+
+      const byDivision = (recap && recap.byDivision && typeof recap.byDivision === 'object') ? recap.byDivision : {};
+      const onlyDivision = Object.prototype.hasOwnProperty.call(byDivision, divisionKey)
+        ? { [divisionKey]: byDivision[divisionKey] }
+        : {};
+
+      const onlyTop = onlyDivision[divisionKey] && Array.isArray(onlyDivision[divisionKey].top)
+        ? onlyDivision[divisionKey].top
+        : [];
+
+      return res.send({
+        ...recap,
+        top: onlyTop,
+        byDivision: onlyDivision
+      });
+    }
+
+    return res.send(recap);
   } catch (err) {
     console.error('[GET /admin/analytics/questions-recap] Error:', err.message);
     next(err);
