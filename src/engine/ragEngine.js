@@ -1678,13 +1678,12 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   const qAllLower = String(question || '').toLowerCase();
   const qProgramLower = String(currentQ || '').toLowerCase();
 
-  const detectProgramKey = (textLower) => {
+  const detectProgramKey = (textLower, opts = null) => {
     if (!textLower) return null;
 
-    // Dual degree
-    if (/\bhelp\b|help\s+university|malaysia/i.test(textLower)) return 'help';
-    if (/\bdnui\b|dalian\s+neusoft|university\s+of\s+information/i.test(textLower)) return 'dnui';
-    if (/\butb\b|universitas\s+teknologi\s+bandung/i.test(textLower)) return 'utb';
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const allowDualDegree = o.allowDualDegree !== false;
+    const allowLooseProgramCode = o.allowLooseProgramCode !== false;
 
     // Regular programs
     if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(textLower)) return 'sk';
@@ -1693,16 +1692,40 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     if (/teknologi\s+informasi|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(textLower)) return 'ti';
     if (/bisnis\s+digital|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(textLower)) return 'bd';
 
-    // Loose code parsing only when tied to program context.
-    if (/\b(prodi|program\s+studi|jurusan)\b/i.test(textLower)) {
-      const m = /\b(ti|si|bd|sk|mi)\b/i.exec(textLower);
-      if (m && m[1]) return m[1].toLowerCase();
+    // Loose code parsing is allowed only when the user clearly talks about fees/costs,
+    // otherwise short tokens like "si" can be ambiguous in Indonesian chat.
+    if (allowLooseProgramCode) {
+      if (/\b(biaya|dpp|pendaftaran|registrasi|semester|per\s*semester|pembayaran)\b/i.test(textLower)) {
+        // Common short forms: "biaya si", "si s1", "ti reguler", etc.
+        const m = /\b(si|ti|bd|sk|mi)\b/i.exec(textLower);
+        if (m && m[1]) return m[1].toLowerCase();
+      }
+    }
+
+    // Dual degree (only when explicitly allowed; do not let history override current intent)
+    if (allowDualDegree) {
+      if (/\bhelp\b|help\s+university|malaysia/i.test(textLower)) return 'help';
+      if (/\bdnui\b|dalian\s+neusoft|university\s+of\s+information/i.test(textLower)) return 'dnui';
+      if (/\butb\b|universitas\s+teknologi\s+bandung/i.test(textLower)) return 'utb';
     }
 
     return null;
   };
 
-  const programKey = detectProgramKey(qProgramLower) || detectProgramKey(qAllLower);
+  // Prefer current user question. Only consult the full question/history when the
+  // current question is truly ambiguous, and never let dual degree keywords from
+  // history override a regular prodi question.
+  let programKey = detectProgramKey(qProgramLower, { allowDualDegree: true, allowLooseProgramCode: true });
+
+  if (!programKey) {
+    const currentHasAnyProgramSignal = /(sistem\s+informasi|teknologi\s+informatika|bisnis\s+digital|sistem\s+komputer|manajemen\s+informatika|\b(si|ti|bd|sk|mi)\b)/i.test(qProgramLower);
+    const ambiguousCurrent = !currentHasAnyProgramSignal && qProgramLower.length <= 32;
+    if (ambiguousCurrent) {
+      // For ambiguous follow-ups (e.g. "biaya lainnya"), allow dual-degree keywords from
+      // the anchored question so the bot can continue the same DNUI/HELP/UTB topic.
+      programKey = detectProgramKey(qAllLower, { allowDualDegree: true, allowLooseProgramCode: false });
+    }
+  }
 
   // If user only asks the registration fee for regular programs, keep it short
   // and let tryStructuredProgramRegistrationFeeAnswer() handle it.

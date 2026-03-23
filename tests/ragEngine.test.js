@@ -76,6 +76,19 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).not.toMatch(/\bfax\b/i);
   });
 
+  test('fee breakdown: prior dual-degree mention does not override current SI shorthand', async () => {
+    // Simulate provider anchoring: prior context + Follow-up marker.
+    const anchored = 'Saya mau tanya HELP University dual degree.\nFollow-up: biaya lengkap si ada apa saja?';
+    const res = await query(anchored);
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-fee-breakdown');
+
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/Sistem\s+Informasi/i);
+    expect(answer).not.toMatch(/HELP\b/i);
+    expect(answer).not.toMatch(/Malaysia/i);
+  });
+
   test('general dual degree question lists UTB, DNUI, and HELP', async () => {
     const res = await query('apakah ada program dual degree di stikom?');
     expect(res && res.success).toBe(true);

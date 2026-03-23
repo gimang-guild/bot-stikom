@@ -75,11 +75,17 @@ module.exports = function (provider) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return null;
 
+    // Avoid misclassifying academic/admin topics as fee detail choices.
+    // Example: "daftar ulang" / "registrasi ulang" is not the same as "biaya pendaftaran".
+    if (/\b(daftar\s+ulang|registrasi\s+ulang|heregistrasi|her\s*registrasi)\b/i.test(t)) return null;
+
     if (/\bcuti\b/.test(t)) return 'cuti';
     if (/(\bpengembalian\b|refund|dana\s+kembali|uang\s+kembali|pembatalan|batal\s+daftar)/.test(t)) return 'refund';
     if (/(sertifikasi|yudisium|wisuda)/.test(t)) return 'graduation_fees';
 
-    if (/(biaya\s+pendaftaran|uang\s+pendaftaran|daftar\b|registrasi\b)/.test(t)) return 'pendaftaran';
+    if (/\bpendaftaran\b/.test(t)) return 'pendaftaran';
+    if (/\b(biaya|uang)\s+(pendaftaran|daftar|registrasi)\b/i.test(t)) return 'pendaftaran';
+    if (/^\s*(daftar|registrasi)\s*$/i.test(t)) return 'pendaftaran';
     if (/\bdpp\b/.test(t)) return 'dpp';
     if (/(per\s*semester|biaya\s+semester|uang\s+kuliah|ukt\b)/.test(t)) return 'semester';
     if (/(cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/.test(t)) return 'cicilan';
@@ -339,13 +345,22 @@ module.exports = function (provider) {
     }
   }
 
-  function parseCompactRupiahNumber(raw) {
+  function parseCompactRupiahNumber(raw, opts = null) {
     const s = String(raw || '').trim();
     if (!s) return null;
     const digits = s.replace(/[^0-9.]/g, '').replace(/\./g, '');
     if (!digits) return null;
     const n = parseInt(digits, 10);
-    return Number.isFinite(n) ? n : null;
+    if (!Number.isFinite(n)) return null;
+
+    // Sanity bounds: this fast-path is only for common S1 fee components.
+    // Reject suspicious OCR merges that produce absurdly large numbers.
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const min = Number.isFinite(o.min) ? o.min : 50_000;
+    const max = Number.isFinite(o.max) ? o.max : 50_000_000;
+    if (n < min || n > max) return null;
+
+    return n;
   }
 
   function extractFeeBasicsFromSection(sectionText) {
@@ -1792,6 +1807,8 @@ module.exports = function (provider) {
     if (t.length > 60) return null;
 
     if (/\b(alur|cara\s+daftar|langkah|prosedur|tata\s+cara)\b/i.test(t)) return 'alur';
+    // "registrasi ulang" / "daftar ulang" is typically schedule/admin info, not cost.
+    if (/\b(daftar\s+ulang|registrasi\s+ulang|heregistrasi|her\s*registrasi)\b/i.test(t)) return null;
     if (/\b(biaya|dpp|pembayaran|cicil|cicilan|semester|pendaftaran|registrasi)\b/i.test(t)) return 'biaya';
     if (/\b(kontak|hubungi|nomor|telepon|telp|wa\b|whatsapp|email|website)\b/i.test(t)) return 'kontak';
     return null;
@@ -3912,7 +3929,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // If we previously asked the user to clarify which "biaya" they mean, answer only the chosen topic.
         if (flow && flow.degree === 'S1' && program && pendingFeeFresh) {
           const feeChoice = parseFeeDetailChoice(trimmed);
-          const looksLikeDifferentTopic = /\b(jadwal|syarat|dokumen|kontak|alur|beasiswa|akreditasi|fasilitas|karier|karir|lulusan)\b/i.test(trimmed);
+          const looksLikeDifferentTopic = /\b(jadwal|syarat|dokumen|kontak|alur|beasiswa|akreditasi|fasilitas|karier|karir|lulusan|daftar\s+ulang|registrasi\s+ulang|heregistrasi|her\s*registrasi)\b/i.test(trimmed);
 
           if (feeChoice && !looksLikeDifferentTopic) {
             // Clear pending flag.

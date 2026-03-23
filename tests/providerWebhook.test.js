@@ -349,6 +349,55 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('pendingFeeDetail: "daftar ulang" is treated as new topic (not biaya pendaftaran)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628111111112';
+    const session = {
+      id: 'sess-fee-1',
+      chatId,
+      data: {
+        messages: [],
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    };
+
+    sessionStore.set(chatId, session);
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockImplementation(async (q) => ({ success: true, answer: `RAG_ANSWER: ${q}` }));
+
+    // 1) Trigger pending fee detail clarification.
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'biaya' })
+      .expect(200);
+
+    const afterPrompt = sessionStore.get(chatId);
+    expect(afterPrompt && afterPrompt.data && afterPrompt.data.pendingFeeDetail).toBeTruthy();
+
+    rag.query.mockClear();
+    provider.sendMessage.mockClear();
+
+    // 2) Reply with "daftar ulang" question; must not be parsed as "biaya pendaftaran".
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'daftar ulang itu kapan?' })
+      .expect(200);
+
+    expect(rag.query).toHaveBeenCalled();
+    const calls = rag.query.mock.calls.map((c) => String(c[0] || ''));
+    const joined = calls.join('\n');
+    expect(joined.toLowerCase()).toContain('daftar ulang itu kapan?');
+    expect(joined.toLowerCase()).not.toContain('jelaskan biaya pendaftaran');
+
+    // Pending state should be cleared when the user switches topic.
+    const afterFollowup = sessionStore.get(chatId);
+    expect(afterFollowup && afterFollowup.data && afterFollowup.data.pendingFeeDetail).toBeUndefined();
+  });
+
   test('schedule shorthand: "jadwal lengkapnya 2 a" is normalized to "jadwal gelombang II A"', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
