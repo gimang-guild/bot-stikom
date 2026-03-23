@@ -1655,8 +1655,16 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   const qLower = String(currentQ || '').toLowerCase();
   if (!qLower.trim()) return null;
 
+  // Guard: users often mention "semester" in the context of ranking/beasiswa.
+  // Do not route those messages to fee/cost breakdown.
+  if (/(\branking\b|\bperingkat\b|\bjuara\b|\bbeasiswa\b|\bprestasi\b|\brapor\b)/i.test(qLower)) {
+    return null;
+  }
+
   // Only handle fee/cost breakdown requests (not discounts/schedule).
-  const asksCost = /(biaya|rincian|detail|komponen|lainnya|dpp|per\s*semester|semester|pendaftaran|registrasi|pembayaran)/i.test(qLower);
+  // NOTE: do not treat the bare word "semester" as a cost trigger, because it also appears
+  // in scholarship/ranking contexts (e.g., "semester 1 ranking 1").
+  const asksCost = /(biaya|rincian|detail|komponen|lainnya|dpp|per\s*semester|biaya\s*semester|pendaftaran|registrasi|pembayaran)/i.test(qLower);
   if (!asksCost) return null;
   if (/(potongan|diskon)/i.test(qLower)) return null;
   if (/(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|tanggal)/i.test(qLower)) return null;
@@ -1864,11 +1872,25 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   const lines = expandedLines;
 
   const isNumberStart = (s) => /^\d+\.?$/.test(String(s || '').replace(/\s+/g, ''));
+  const looksLikePhoneNumber = (digitsOnly) => {
+    const d = String(digitsOnly || '').trim();
+    if (!d) return false;
+    // Typical Indonesian phone/hotline patterns in OCR:
+    // - Starts with 0 and long (>= 9 digits)
+    // - Starts with 62 (country code) and long
+    if (/^0\d{8,}$/.test(d)) return true;
+    if (/^62\d{8,}$/.test(d)) return true;
+    return false;
+  };
   const looksLikeAmount = (s) => {
     const tok = String(s || '').trim();
     if (!tok) return false;
     if (/^\d{1,3}(?:\.\d{3})+(?:,\-)?$/.test(tok)) return true; // 3.000.000
-    if (/^\d{6,}$/.test(tok)) return true;
+    if (/^\d{6,}$/.test(tok)) {
+      // Guard: avoid misclassifying hotline/phone numbers as fee amounts.
+      if (looksLikePhoneNumber(tok)) return false;
+      return true;
+    }
     return false;
   };
   const normalizeAmount = (s) => String(s || '').trim().replace(/,\-$/g, '');
@@ -1932,6 +1954,24 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   }
 
   const items = [];
+  const isLikelyFeeLabel = (rawLabel) => {
+    const label = String(rawLabel || '').trim();
+    if (!label) return false;
+    const lower = label.toLowerCase();
+
+    // Filter out obvious contact/header noise that commonly appears around scanned fee tables.
+    if (/(\bhotline\b|\bfax\b|\bemail\b|\bwebsite\b|\bweb\b|\bkampus\b|\bjl\b|\bjln\b|\bjalan\b|\bph\b\s*:?|\btelepon\b|\btelp\b)/i.test(lower)) return false;
+    if (/(\bdipindai\b|camscanner|always\s+the\s+first)/i.test(lower)) return false;
+    if (/(surat\s+keputusan|lampiran\b|tanggal\b|nomor\b|rektor\b|wakil\b)/i.test(lower)) return false;
+    if (/(institut\s+teknologi|stikom\s*bali\s*email)/i.test(lower)) return false;
+
+    // Require some fee-ish signal so we don't turn arbitrary OCR lines into fee rows.
+    if (/(pendaftaran|dana|biaya|dpp|registrasi|pendidikan|semester|almamater|gmti|kaos|tas|topi|pengalaman|industri|bahasa|ujian|subject|sertifikasi|yudisium|wisuda|transfer|laptop|perwalian|iuran|kemahasiswaan)/i.test(lower)) {
+      return true;
+    }
+
+    return false;
+  };
   const normalizeFeePhrase = (s) => {
     let out = String(s || '').trim();
     if (!out) return out;
@@ -2105,6 +2145,7 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     // Sometimes OCR includes a dash token before amount: "—".
     const cleanedLabel = normalizeFeePhrase(label.replace(/\s*[—-]\s*$/g, '').trim());
     if (!cleanedLabel) continue;
+    if (!isLikelyFeeLabel(cleanedLabel)) continue;
 
     const timing = normalizeFeePhrase(timingParts
       .join(' ')
@@ -2118,11 +2159,10 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   // If the token-based table parser didn't find anything but inline rows exist, use them.
   if (!items.length && inlineItems.length) {
     for (const it of inlineItems) {
-      items.push({
-        label: normalizeFeePhrase(it.label),
-        amount: it.amount,
-        timing: normalizeFeePhrase(it.timing)
-      });
+      const label = normalizeFeePhrase(it.label);
+      if (!label) continue;
+      if (!isLikelyFeeLabel(label)) continue;
+      items.push({ label, amount: it.amount, timing: normalizeFeePhrase(it.timing) });
     }
   }
 

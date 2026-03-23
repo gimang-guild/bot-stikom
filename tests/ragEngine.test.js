@@ -68,6 +68,12 @@ describe('ragEngine schedule overview guard', () => {
     // Should answer fee components, not switch to listing all programs.
     expect(answer).not.toMatch(/Program\s+studi\s+yang\s+tersedia/i);
     expect(answer).not.toMatch(/Program\s+studi\s+yang\s+tersedia\s+di/i);
+
+    // Should not leak document contact headers (OCR noise).
+    expect(answer).not.toMatch(/\bhotline\b/i);
+    expect(answer).not.toMatch(/\bemail\b/i);
+    expect(answer).not.toMatch(/\bwebsite\b/i);
+    expect(answer).not.toMatch(/\bfax\b/i);
   });
 
   test('general dual degree question lists UTB, DNUI, and HELP', async () => {
@@ -177,6 +183,15 @@ describe('ragEngine schedule overview guard', () => {
     // Avoid confusing duplicate category bullets when the % is identical.
     const answer = String(res.answer || '');
     expect(answer).not.toMatch(/-\s*Sekolah tertentu[\s\S]*-\s*SMA\/K\/MA lainnya/i);
+  });
+
+  test('ranking follow-up mentioning semesters is not misrouted to fee breakdown', async () => {
+    const res = await query('Saya di semester 1 ranking 1 dan semester 2 ranking 5');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-scholarship-ranking-rule');
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/ranking/i);
+    expect(answer).not.toMatch(/rangkuman\s+rincian\s+biaya/i);
   });
 
   test('follow-up question about "sekolah tertentu" is answered (no web fallback)', async () => {
