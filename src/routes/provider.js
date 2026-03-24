@@ -4,8 +4,10 @@ const prisma = require('../db');
 const logger = require('../logger');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { handleFSM, upsertSession } = require('../engine/fsm');
 const { query: ragQuery } = require('../engine/ragEngine');
+const { AnalyticsEngine } = require('../engine/analyticsEngine');
 const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
 const { webSearchFallbackAnswer } = require('../engine/webSearchFallback');
 const { sanitizeWhatsappText } = require('../utils/textSanitizer');
@@ -42,6 +44,92 @@ module.exports = function (provider) {
     // Default behavior: if ENABLE_RAG is not set, follow ENABLE_AI.
     // This avoids production silently falling back when AI is enabled but ENABLE_RAG was omitted.
     return envFlag('ENABLE_RAG', envFlag('ENABLE_AI', false));
+  }
+
+  function inferDivisionKeyFromQuestion(questionText) {
+    try {
+      const div = AnalyticsEngine.categorizeDivision(String(questionText || ''));
+      return div ? String(div).toLowerCase().trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function shouldQueueRagEval(ragResult) {
+    if (!ragResult || !ragResult.success) return false;
+    if (ragResult.answer) return false;
+    return ragResult.source === 'rag-no-match' || ragResult.source === 'rag-low-coverage';
+  }
+
+  async function queueRagEvalItem(chatId, questionText, divisionKey, ragResult) {
+    try {
+      if (!prisma || !prisma.ragEvalItem || typeof prisma.ragEvalItem.upsert !== 'function') return;
+      if (!shouldQueueRagEval(ragResult)) return;
+
+      const rawQ = String(questionText || '').trim();
+      const normalized = AnalyticsEngine.normalizeQuestion(rawQ) || rawQ.toLowerCase().trim();
+      const reason = String(ragResult.source || 'rag').trim() || 'rag';
+      const keySeed = `${divisionKey || 'global'}|${reason}|${normalized}`;
+      const key = crypto.createHash('sha256').update(keySeed).digest('hex');
+
+      const ctx = Array.isArray(ragResult.contexts)
+        ? ragResult.contexts.slice(0, 6).map(c => ({ id: c.id || null, trainingId: c.trainingId || null, score: c.score || null }))
+        : [];
+
+      const minScoreUsed = ragResult && ragResult.debug && typeof ragResult.debug.minScoreUsed === 'number'
+        ? ragResult.debug.minScoreUsed
+        : null;
+      const topScore = ragResult && ragResult.debug && typeof ragResult.debug.topScore === 'number'
+        ? ragResult.debug.topScore
+        : (ctx[0] && typeof ctx[0].score === 'number' ? ctx[0].score : null);
+
+      await prisma.ragEvalItem.upsert({
+        where: { key },
+        create: {
+          key,
+          question: rawQ || keySeed,
+          normalized: normalized || rawQ || keySeed,
+          divisionKey: divisionKey || null,
+          reason,
+          minScore: minScoreUsed,
+          topScore,
+          contexts: { chatId: chatId || null, contexts: ctx }
+        },
+        update: {
+          occurrences: { increment: 1 },
+          question: rawQ || undefined,
+          divisionKey: divisionKey || null,
+          reason,
+          minScore: minScoreUsed,
+          topScore,
+          contexts: { chatId: chatId || null, contexts: ctx },
+          resolvedAt: null
+        }
+      });
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Failed to queue RagEvalItem');
+    }
+  }
+
+  async function ragQueryWithEval(chatId, question, topK, options) {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const questionForDivision = (typeof opts.answerQuestion === 'string' && opts.answerQuestion.trim())
+      ? opts.answerQuestion
+      : question;
+
+    const divisionKey = (typeof opts.divisionKey === 'string' && opts.divisionKey.trim())
+      ? String(opts.divisionKey).toLowerCase().trim()
+      : inferDivisionKeyFromQuestion(questionForDivision);
+
+    const merged = {
+      ...opts,
+      divisionKey: divisionKey || null,
+      includeGlobal: opts.includeGlobal === undefined ? true : !!opts.includeGlobal
+    };
+
+    const ragResult = await ragQuery(question, topK, merged);
+    await queueRagEvalItem(chatId, questionForDivision, divisionKey, ragResult);
+    return ragResult;
   }
 
   function lastBotAskedWhichProgram(lastBotText) {
@@ -1851,7 +1939,7 @@ module.exports = function (provider) {
           `3) Jika total bergantung skenario (gelombang/potongan, pengakuan SKS, cuti, tesis, atau pilihan pembayaran/cicilan), ajukan maksimal 1 pertanyaan klarifikasi untuk menentukan skenario.\n\n` +
           `Pertanyaan user: ${String(userText || '').trim()}`;
 
-        const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+        const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
         if (ragResult && ragResult.success && ragResult.answer) {
           return ragResult.answer;
         }
@@ -2722,7 +2810,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
-              const ragResult = await ragQuery(anchored, topK, { conversationContext: ctx.transcript || '', answerQuestion: answerQ });
+              const ragResult = await ragQueryWithEval(chatId, anchored, topK, { conversationContext: ctx.transcript || '', answerQuestion: answerQ });
               if (ragResult && ragResult.success && ragResult.answer) {
                 await sendBotMessage(chatId, ragResult.answer);
                 return res.send({ ok: true, source: 'followup_discount_gelombang', ragUsed: true });
@@ -2898,7 +2986,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 `Gelombang: ${gel}.\n` +
                 `Tolong hitungkan total yang perlu dibayar (awal masuk / butir 1–4 jika tersedia), masukkan potongan biaya pendaftaran untuk gelombang tersebut bila ada, dan tampilkan perhitungannya.`;
 
-              const ragResult = await ragQuery(q, topK, { conversationContext: JSON.stringify((sessionData && sessionData.messages) ? sessionData.messages : []).slice(0, 1200), answerQuestion: q });
+              const ragResult = await ragQueryWithEval(chatId, q, topK, { conversationContext: JSON.stringify((sessionData && sessionData.messages) ? sessionData.messages : []).slice(0, 1200), answerQuestion: q });
               if (ragResult && ragResult.success && ragResult.answer) {
                 const currentState = session ? session.state : 'root';
                 const clearedData = { ...sessionData };
@@ -3101,7 +3189,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
                   try {
                     const q1 = basePrefix + biayaQ;
-                    const r1 = await ragQuery(q1, topK, { answerQuestion: biayaQ, minScore: 0 });
+                    const r1 = await ragQueryWithEval(chatId, q1, topK, { answerQuestion: biayaQ, minScore: 0 });
                     if (r1 && r1.success && r1.answer) biayaAnswer = String(r1.answer || '').trim();
                   } catch (e) {
                     logger.warn({ err: e.message }, '[Provider] pendingMenuCost biaya RAG query failed');
@@ -3109,7 +3197,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
                   try {
                     const q2 = basePrefix + discountQ;
-                    const r2 = await ragQuery(q2, topK, { answerQuestion: discountQ, minScore: 0 });
+                    const r2 = await ragQueryWithEval(chatId, q2, topK, { answerQuestion: discountQ, minScore: 0 });
                     if (r2 && r2.success && r2.answer) discountAnswer = String(r2.answer || '').trim();
                   } catch (e) {
                     logger.warn({ err: e.message }, '[Provider] pendingMenuCost discount RAG query failed');
@@ -3577,7 +3665,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
-              const ragResult = await ragQuery(question, topK, { answerQuestion: question, minScore: 0 });
+              const ragResult = await ragQueryWithEval(chatId, question, topK, { answerQuestion: question, minScore: 0 });
               if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
             }
           }
@@ -3723,7 +3811,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
-              const ragResult = await ragQuery(menu.ragQuestion, topK, { answerQuestion: menu.ragQuestion, minScore: 0 });
+              const ragResult = await ragQueryWithEval(chatId, menu.ragQuestion, topK, { answerQuestion: menu.ragQuestion, minScore: 0 });
               if (ragResult && ragResult.success && ragResult.answer && contextsLookRelevantForMenu(effectiveSelection, ragResult.contexts)) {
                 answer = ragResult.answer;
                 answerSource = ragResult.source || null;
@@ -3990,7 +4078,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                       ? 'biaya per semester'
                       : 'skema cicilan/pembayaran';
                 const q = `Program Studi: ${program}\nJelaskan ${topicLabel} yang tertulis di dokumen (sebutkan nominal dan ketentuan terkait jika ada).`;
-                const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+                const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
                 if (ragResult && ragResult.success && ragResult.answer) {
                   await sendBotMessage(chatId, ragResult.answer);
                   return res.send({ ok: true, source: 'registration_followup_fee_detail_rag', choice: feeChoice, degree: 'S1', program });
@@ -4053,7 +4141,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const q = `Program Studi: ${program}\n${trimmed}`;
-              const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+              const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
               if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
             }
           }
@@ -4096,7 +4184,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
                   const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                   const q = 'Berikan kontak pendaftaran ITB STIKOM Bali: nomor telepon/WA, email, website, dan alamat kampus (jika ada di dokumen).';
-                  const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+                  const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
                   if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
                 }
               } catch (e) {
@@ -4151,7 +4239,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
                 const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                 const q = `Program Studi: ${program}\nJelaskan rincian biaya pendidikan untuk S1 (pendaftaran, DPP, biaya per semester, dan komponen awal masuk) serta skema cicilan/pembayaran yang tertulis di dokumen.`;
-                const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+                const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
                 if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
               }
             }
@@ -4313,7 +4401,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const q = `Program Studi: ${s1Program}\n${trimmed}`;
-              const ragResult = await ragQuery(q, topK, { answerQuestion: q });
+              const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
               if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
             }
           }
@@ -4480,7 +4568,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               if (looksLikeProgramSpecificQuestion(trimmedEarly) && !/^(ti|si|bd|sk)$/i.test(normalizedPick)) {
                 const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                 const q = `Program Studi: ${programPick}\n${trimmedEarly}`;
-                const ragResult = await ragQuery(q, topK, { answerQuestion: q, minScore: 0 });
+                const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q, minScore: 0 });
                 if (ragResult && ragResult.success && ragResult.answer) {
                   await sendBotMessage(chatId, ragResult.answer);
                   return res.send({ ok: true, source: 'program_pick_rag', program: programPick, ragUsed: true });
@@ -4803,7 +4891,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           logger.warn({ err: e.message }, '[Provider] Fast fee path failed');
         }
 
-        const ragResult = await ragQuery(ragQuestion, topK, ragOptions);
+        const ragResult = await ragQueryWithEval(chatId, ragQuestion, topK, ragOptions);
         if (ragResult.success && ragResult.answer) {
           // If RAG returns a clear "info not in data" / mismatched answer, try non-AI website excerpt fallback.
           // This improves coverage for in-scope questions that exist on the official STIKOM website.

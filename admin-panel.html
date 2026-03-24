@@ -2590,6 +2590,66 @@
     }
     
     // BROADCAST
+    function downloadBlob(filename, blob) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    async function exportBroadcastCsv(id) {
+      try {
+        console.log('[Broadcast] Exporting CSV for:', id);
+        const res = await fetch(`${API_BASE}/admin/broadcast/${id}/export/csv`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+
+        if (!res.ok) {
+          let errMsg = `HTTP ${res.status}: ${res.statusText}`;
+          try {
+            const err = await res.json();
+            if (err && err.error) errMsg = err.error;
+          } catch (e) {
+            // ignore
+          }
+          throw new Error(errMsg);
+        }
+
+        const blob = await res.blob();
+        downloadBlob(`broadcast-${id}.csv`, blob);
+        showAlert('✅ CSV berhasil diunduh', 'success');
+      } catch (err) {
+        console.error('[Broadcast] Export CSV error:', err);
+        showAlert(`❌ Export CSV gagal: ${err.message}`, 'error');
+      }
+    }
+
+    async function retryFailedBroadcast(id) {
+      if (!confirm('Retry recipient yang gagal untuk broadcast ini? Sistem akan membuat broadcast baru.')) return;
+      try {
+        console.log('[Broadcast] Retrying failed recipients for:', id);
+        const res = await fetch(`${API_BASE}/admin/broadcast/${id}/retry-failed`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data && data.error ? data.error : `HTTP ${res.status}: ${res.statusText}`);
+        }
+
+        showAlert(`✅ Retry dibuat: ${data.retryCount || 0} recipient`, 'success');
+        await loadBroadcast();
+      } catch (err) {
+        console.error('[Broadcast] Retry failed error:', err);
+        showAlert(`❌ Retry gagal: ${err.message}`, 'error');
+      }
+    }
+
     async function loadBroadcast() {
       try {
         console.log('[Broadcast] Loading broadcast list...');
@@ -2649,6 +2709,18 @@
           btnView.textContent = '👁️ Detail';
           btnView.addEventListener('click', () => viewBroadcastDetail(item.id));
           tdAction.appendChild(btnView);
+
+          const btnCsv = document.createElement('button');
+          btnCsv.textContent = '⬇️ CSV';
+          btnCsv.addEventListener('click', () => exportBroadcastCsv(item.id));
+          tdAction.appendChild(btnCsv);
+
+          if (Number(item.failedCount || 0) > 0) {
+            const btnRetry = document.createElement('button');
+            btnRetry.textContent = '🔁 Retry Failed';
+            btnRetry.addEventListener('click', () => retryFailedBroadcast(item.id));
+            tdAction.appendChild(btnRetry);
+          }
 
           if (item.status === 'queued' || item.status === 'scheduled') {
             const btnDel = document.createElement('button');

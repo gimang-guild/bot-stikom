@@ -17,7 +17,11 @@ async function main() {
   }
 
   console.log('Re-ingesting:', trainingId, 'filename=', training.filename, 'len=', training.content.length);
-  const result = await ingestTrainingData(trainingId, training.content, training.source);
+  const result = await ingestTrainingData(trainingId, training.content, training.source, {
+    divisionKey: training.divisionKey || null,
+    filename: training.filename,
+    uploadedById: training.uploadedById || null
+  });
   console.log('Result:', result);
   process.exit(result && result.success ? 0 : 1);
 }

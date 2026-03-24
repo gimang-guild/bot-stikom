@@ -16,6 +16,7 @@ const { ingestTrainingData } = require('../engine/ragEngine');
 const path = require('path');
 const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
 const crypto = require('crypto');
+const fs = require('fs/promises');
 
 // Helper: validasi field wajib
 function validateRequired(data, fields) {
@@ -25,6 +26,13 @@ function validateRequired(data, fields) {
     }
   }
   return { valid: true };
+}
+
+function csvEscape(value) {
+  if (value === null || typeof value === 'undefined') return '';
+  const s = String(value);
+  if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
 }
 
 module.exports = function (provider) {
@@ -55,6 +63,13 @@ module.exports = function (provider) {
     return allowed.has(r) ? r : null;
   }
 
+  function normalizeDivisionKey(raw) {
+    const k = String(raw || '').toLowerCase().trim();
+    if (!k) return null;
+    const allowed = new Set(['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya']);
+    return allowed.has(k) ? k : null;
+  }
+
   // RBAC: non-admin roles only have access to Dashboard + Training Data
   router.use((req, res, next) => {
     try {
@@ -68,6 +83,7 @@ module.exports = function (provider) {
 
       const allowed =
         (method === 'GET' && path === '/stats') ||
+        (method === 'GET' && path === '/docs') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
         (method === 'POST' && (path === '/training/upload' || path === '/training/manual' || path === '/training/url'));
@@ -80,6 +96,22 @@ module.exports = function (provider) {
       });
     } catch (err) {
       return next(err);
+    }
+  });
+
+  // Admin docs (markdown)
+  // - Whitelisted, not user-controlled paths (avoid leaking secrets)
+  // - Served as text/markdown for the admin panel Docs tab
+  router.get('/docs', async (req, res, next) => {
+    try {
+      const projectRoot = path.join(__dirname, '..', '..');
+      const docPath = path.join(projectRoot, 'README_ADMIN.md');
+      const content = await fs.readFile(docPath, 'utf8');
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.send(content);
+    } catch (err) {
+      logger.error({ err: err && err.message ? err.message : String(err) }, '[GET /admin/docs] Error');
+      next(err);
     }
   });
 
@@ -327,7 +359,7 @@ module.exports = function (provider) {
   router.post('/broadcast', async (req, res, next) => {
   try {
     console.log('[POST /admin/broadcast] Body diterima:', req.body);
-    const { title, body, scheduledAt, recipientList } = req.body;
+    const { title, body, scheduledAt, recipientList, segment } = req.body;
     
     const validation = validateRequired({ title, body }, ['title', 'body']);
     if (!validation.valid) {
@@ -342,8 +374,52 @@ module.exports = function (provider) {
       return res.status(400).send({ error: `Body terlalu panjang (max ${MAX_BROADCAST_BODY_LENGTH} chars)` });
     }
 
-    // Parse recipientList jika ada dan validasi
+    // Segment-based targeting (optional)
+    // Use existing Chat fields only: optIn/status/lastSeenAt
+    // If segment is provided, it takes precedence over recipientList.
     let processedRecipientList = recipientList;
+    if (segment && typeof segment === 'object' && !Array.isArray(segment)) {
+      const optInRaw = (segment.optIn ?? 'true').toString().trim().toLowerCase();
+      const optIn = optInRaw === 'true' || optInRaw === '1' || optInRaw === 'yes';
+
+      const statusRaw = (segment.status || '').toString().trim().toUpperCase();
+      const status = statusRaw === 'BOT' || statusRaw === 'HUMAN' ? statusRaw : null;
+
+      const activeDays = segment.activeDays ? parseInt(String(segment.activeDays), 10) : null;
+      const inactiveDays = segment.inactiveDays ? parseInt(String(segment.inactiveDays), 10) : null;
+
+      const where = { optIn };
+      if (status) where.status = status;
+
+      const now = new Date();
+      if (Number.isFinite(activeDays) && activeDays > 0) {
+        const since = new Date(now);
+        since.setDate(since.getDate() - activeDays);
+        where.lastSeenAt = { ...(where.lastSeenAt || {}), gte: since };
+      }
+      if (Number.isFinite(inactiveDays) && inactiveDays > 0) {
+        const before = new Date(now);
+        before.setDate(before.getDate() - inactiveDays);
+        where.lastSeenAt = { ...(where.lastSeenAt || {}), lte: before };
+      }
+
+      const candidates = await prisma.chat.findMany({
+        where,
+        orderBy: { lastSeenAt: 'desc' },
+        take: MAX_BROADCAST_RECIPIENTS + 1,
+        select: { chatId: true }
+      });
+
+      if ((candidates || []).length > MAX_BROADCAST_RECIPIENTS) {
+        return res.status(400).send({
+          error: `Segment terlalu besar (>${MAX_BROADCAST_RECIPIENTS} penerima). Persempit segment atau gunakan recipientList='all_opted_in'.`
+        });
+      }
+
+      processedRecipientList = (candidates || []).map(c => c.chatId);
+    }
+
+    // Parse recipientList jika ada dan validasi
     if (recipientList && typeof recipientList !== 'string') {
       if (!Array.isArray(recipientList)) {
         return res.status(400).send({ error: 'recipientList harus berupa array chatId atau string "all_opted_in"' });
@@ -414,6 +490,165 @@ module.exports = function (provider) {
   }
   });
 
+  // Export broadcast logs as CSV (for reporting)
+  router.get('/broadcast/:id/export/csv', async (req, res, next) => {
+    try {
+      const id = req.params.id;
+      const broadcast = await prisma.broadcast.findUnique({ where: { id } });
+      if (!broadcast) return res.status(404).send({ error: 'Broadcast tidak ditemukan' });
+
+      const logs = await prisma.broadcastLog.findMany({
+        where: { broadcastId: id },
+        orderBy: { createdAt: 'asc' }
+      });
+
+      const filenameSafe = `broadcast-${id}.csv`;
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filenameSafe}"`);
+
+      const lines = [];
+      lines.push([
+        'broadcastId',
+        'broadcastTitle',
+        'broadcastStatus',
+        'scheduledAt',
+        'createdAt',
+        'completedAt',
+        'chatId',
+        'logStatus',
+        'error',
+        'sentAt',
+        'logCreatedAt'
+      ].join(','));
+
+      for (const l of (logs || [])) {
+        lines.push([
+          csvEscape(broadcast.id),
+          csvEscape(broadcast.title),
+          csvEscape(broadcast.status),
+          csvEscape(broadcast.scheduledAt ? broadcast.scheduledAt.toISOString() : ''),
+          csvEscape(broadcast.createdAt ? broadcast.createdAt.toISOString() : ''),
+          csvEscape(broadcast.completedAt ? broadcast.completedAt.toISOString() : ''),
+          csvEscape(l.chatId),
+          csvEscape(l.status),
+          csvEscape(l.error || ''),
+          csvEscape(l.sentAt ? l.sentAt.toISOString() : ''),
+          csvEscape(l.createdAt ? l.createdAt.toISOString() : '')
+        ].join(','));
+      }
+
+      res.send(lines.join('\n'));
+    } catch (err) {
+      console.error('[GET /admin/broadcast/:id/export/csv] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // Retry failed recipients by creating a new broadcast (queued)
+  router.post('/broadcast/:id/retry-failed', async (req, res, next) => {
+    try {
+      const id = req.params.id;
+      const original = await prisma.broadcast.findUnique({ where: { id } });
+      if (!original) return res.status(404).send({ error: 'Broadcast tidak ditemukan' });
+
+      const failedLogs = await prisma.broadcastLog.findMany({
+        where: { broadcastId: id, status: 'failed' },
+        select: { chatId: true }
+      });
+      const sentLogs = await prisma.broadcastLog.findMany({
+        where: { broadcastId: id, status: 'sent' },
+        select: { chatId: true }
+      });
+
+      const sent = new Set((sentLogs || []).map(x => x.chatId));
+      const retrySet = new Set();
+      for (const l of (failedLogs || [])) {
+        if (!l || !l.chatId) continue;
+        if (sent.has(l.chatId)) continue;
+        retrySet.add(l.chatId);
+      }
+      const recipients = Array.from(retrySet);
+
+      if (recipients.length === 0) {
+        return res.status(400).send({ error: 'Tidak ada recipient failed yang perlu di-retry' });
+      }
+
+      const MAX_BROADCAST_RECIPIENTS = parseInt(process.env.MAX_BROADCAST_RECIPIENTS || '5000', 10);
+      if (recipients.length > MAX_BROADCAST_RECIPIENTS) {
+        return res.status(400).send({ error: `Jumlah retry terlalu banyak (max ${MAX_BROADCAST_RECIPIENTS})` });
+      }
+
+      const retryTitle = `Retry: ${original.title}`;
+      const b = await prisma.broadcast.create({
+        data: {
+          title: retryTitle,
+          body: original.body,
+          recipientList: recipients,
+          scheduledAt: new Date(),
+          status: 'queued'
+        }
+      });
+
+      res.status(201).send({ ok: true, createdBroadcastId: b.id, retryCount: recipients.length });
+    } catch (err) {
+      console.error('[POST /admin/broadcast/:id/retry-failed] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // Segment preview for broadcast targeting (no schema change)
+  // Query params:
+  // - optIn=true|false (default true)
+  // - status=BOT|HUMAN (optional)
+  // - activeDays=N (optional) -> lastSeenAt >= now - N days
+  // - inactiveDays=N (optional) -> lastSeenAt <= now - N days
+  // - limit=1..50 sample chatIds
+  router.get('/broadcast/recipients/preview', async (req, res, next) => {
+    try {
+      const optInRaw = (req.query.optIn ?? 'true').toString().trim().toLowerCase();
+      const optIn = optInRaw === 'true' || optInRaw === '1' || optInRaw === 'yes';
+
+      const statusRaw = (req.query.status || '').toString().trim().toUpperCase();
+      const status = statusRaw === 'BOT' || statusRaw === 'HUMAN' ? statusRaw : null;
+
+      const activeDays = req.query.activeDays ? parseInt(String(req.query.activeDays), 10) : null;
+      const inactiveDays = req.query.inactiveDays ? parseInt(String(req.query.inactiveDays), 10) : null;
+
+      const limitRaw = (req.query.limit || '').toString().trim();
+      const limit = Math.min(Math.max(parseInt(limitRaw || '20', 10) || 20, 1), 50);
+
+      const where = { optIn };
+      if (status) where.status = status;
+
+      const now = new Date();
+      if (Number.isFinite(activeDays) && activeDays > 0) {
+        const since = new Date(now);
+        since.setDate(since.getDate() - activeDays);
+        where.lastSeenAt = { ...(where.lastSeenAt || {}), gte: since };
+      }
+      if (Number.isFinite(inactiveDays) && inactiveDays > 0) {
+        const before = new Date(now);
+        before.setDate(before.getDate() - inactiveDays);
+        where.lastSeenAt = { ...(where.lastSeenAt || {}), lte: before };
+      }
+
+      const [count, sample] = await Promise.all([
+        prisma.chat.count({ where }),
+        prisma.chat.findMany({
+          where,
+          orderBy: { lastSeenAt: 'desc' },
+          take: limit,
+          select: { chatId: true, lastSeenAt: true, status: true, optIn: true }
+        })
+      ]);
+
+      res.send({ ok: true, count, sample, where });
+    } catch (err) {
+      console.error('[GET /admin/broadcast/recipients/preview] Error:', err.message);
+      next(err);
+    }
+  });
+
 // Update broadcast (hanya jika belum diproses)
 router.put('/broadcast/:id', async (req, res, next) => {
   try {
@@ -446,8 +681,9 @@ router.put('/broadcast/:id', async (req, res, next) => {
       }
     }
 
-    const processedRecipientList = recipientList && typeof recipientList !== 'string' 
-      ? JSON.stringify(recipientList)
+    // Store arrays as Prisma Json array (avoid JSON.stringify so scheduler/admin UI stays consistent)
+    const processedRecipientList = Array.isArray(recipientList)
+      ? recipientList
       : recipientList;
 
     const updated = await prisma.broadcast.update({
@@ -509,11 +745,18 @@ router.post(
 
       uploadedPath = req.uploadInfo.path;
 
+      // Division: use role-based default; allow admin to override via query param.
+      let divisionKey = roleToDivisionKey(req.user && req.user.role);
+      if (!divisionKey) {
+        divisionKey = normalizeDivisionKey(req.query && req.query.divisionKey);
+      }
+
       // Parse file
       const result = await FileParser.parseAndStoreFile(
         uploadedPath,
         req.uploadInfo.originalname,
-        req.user && req.user.adminId ? req.user.adminId : null
+        req.user && req.user.adminId ? req.user.adminId : null,
+        divisionKey
       );
       
       if (!result.success) {
@@ -559,7 +802,11 @@ router.post(
       setImmediate(async () => {
         try {
           console.log('[RAG] Starting ingestion for training:', result.trainingDataId);
-          const ing = await ingestTrainingData(result.trainingDataId, result.content, 'upload');
+          const ing = await ingestTrainingData(result.trainingDataId, result.content, 'upload', {
+            divisionKey,
+            filename: req.uploadInfo.originalname,
+            uploadedById: (req.user && req.user.adminId) ? req.user.adminId : null
+          });
           console.log('[RAG] Ingestion result:', ing);
         } catch (err) {
           console.error('[RAG] Ingestion failed:', err.message);
@@ -587,7 +834,7 @@ router.post(
 router.post('/training/manual', async (req, res, next) => {
   try {
     console.log('[POST /admin/training/manual] Received manual text input');
-    const { text, title, source } = req.body;
+    const { text, title, source, divisionKey: divisionKeyRaw } = req.body;
     
     if (!text || !text.trim()) {
       return res.status(400).send({ error: 'Text content required' });
@@ -599,13 +846,18 @@ router.post('/training/manual', async (req, res, next) => {
     
     // Create training data dari manual text
     const uploaderId = await resolveUploaderId(req);
+
+    let divisionKey = roleToDivisionKey(req.user && req.user.role);
+    if (!divisionKey) divisionKey = normalizeDivisionKey(divisionKeyRaw);
+
     const training = await prisma.trainingData.create({
       data: {
         filename: title || `manual-${new Date().toISOString()}`,
         content: text.trim(),
         source: source || 'manual',
         active: true,
-        uploadedById: uploaderId
+        uploadedById: uploaderId,
+        divisionKey
       }
     });
     
@@ -622,7 +874,11 @@ router.post('/training/manual', async (req, res, next) => {
     setImmediate(async () => {
       try {
         console.log('[RAG] Starting ingestion for manual training:', training.id);
-        const ing = await ingestTrainingData(training.id, training.content, 'manual');
+        const ing = await ingestTrainingData(training.id, training.content, 'manual', {
+          divisionKey,
+          filename: training.filename,
+          uploadedById: uploaderId
+        });
         console.log('[RAG] Ingestion result:', ing);
       } catch (err) {
         console.error('[RAG] Ingestion failed:', err.message);
@@ -637,7 +893,7 @@ router.post('/training/manual', async (req, res, next) => {
 // URL ingest untuk training (ambil teks dari halaman web publik)
 router.post('/training/url', async (req, res, next) => {
   try {
-    const { url, mode, maxPages } = req.body || {};
+    const { url, mode, maxPages, divisionKey: divisionKeyRaw } = req.body || {};
     const {
       normalizeUrl,
       hostAllowed,
@@ -674,6 +930,9 @@ router.post('/training/url', async (req, res, next) => {
 
     const created = [];
     const uploaderId = await resolveUploaderId(req);
+
+    let divisionKey = roleToDivisionKey(req.user && req.user.role);
+    if (!divisionKey) divisionKey = normalizeDivisionKey(divisionKeyRaw);
     const maxPagesSafe = Math.min(
       parseInt(maxPages || process.env.URL_INGEST_MAX_PAGES || '5', 10) || 5,
       parseInt(process.env.URL_INGEST_MAX_PAGES_HARD || '25', 10)
@@ -694,7 +953,8 @@ router.post('/training/url', async (req, res, next) => {
           content: text.trim(),
           source: 'url',
           active: true,
-          uploadedById: uploaderId
+          uploadedById: uploaderId,
+          divisionKey
         }
       });
 
@@ -705,7 +965,11 @@ router.post('/training/url', async (req, res, next) => {
       setImmediate(async () => {
         try {
           console.log('[RAG] Starting ingestion for URL training:', training.id);
-          const ing = await ingestTrainingData(training.id, training.content, 'url');
+          const ing = await ingestTrainingData(training.id, training.content, 'url', {
+            divisionKey,
+            filename: training.filename,
+            uploadedById: uploaderId
+          });
           console.log('[RAG] Ingestion result:', ing);
         } catch (err) {
           console.error('[RAG] URL ingestion failed:', err.message);
@@ -755,7 +1019,8 @@ router.post('/training/url', async (req, res, next) => {
             content: text.trim(),
             source: 'url',
             active: true,
-            uploadedById: uploaderId
+            uploadedById: uploaderId,
+            divisionKey
           }
         });
         created.push({ id: training.id, url: u, title });
@@ -763,7 +1028,11 @@ router.post('/training/url', async (req, res, next) => {
         setImmediate(async () => {
           try {
             console.log('[RAG] Starting ingestion for sitemap URL training:', training.id);
-            const ing = await ingestTrainingData(training.id, training.content, 'url');
+            const ing = await ingestTrainingData(training.id, training.content, 'url', {
+              divisionKey,
+              filename: training.filename,
+              uploadedById: uploaderId
+            });
             console.log('[RAG] Ingestion result:', ing);
           } catch (err) {
             console.error('[RAG] Sitemap URL ingestion failed:', err.message);
@@ -794,11 +1063,19 @@ router.post('/training/url', async (req, res, next) => {
   // RAG: query endpoint
   router.post('/rag/query', async (req, res, next) => {
     try {
-      const { question, topK } = req.body;
+      const { question, topK, divisionKey: divisionKeyRaw, includeGlobal } = req.body;
       if (!question) return res.status(400).send({ error: 'question required' });
 
       const { query: ragQuery } = require('../engine/ragEngine');
-      const result = await ragQuery(question, parseInt(topK || '3', 10));
+
+      let divisionKey = roleToDivisionKey(req.user && req.user.role);
+      if (!divisionKey) divisionKey = normalizeDivisionKey(divisionKeyRaw);
+
+      const result = await ragQuery(question, parseInt(topK || '3', 10), {
+        divisionKey,
+        includeGlobal: includeGlobal === undefined ? true : !!includeGlobal,
+        answerQuestion: question
+      });
       res.send(result);
     } catch (err) {
       console.error('[POST /admin/rag/query] Error:', err.message);
@@ -814,10 +1091,83 @@ router.post('/training/url', async (req, res, next) => {
       if (!training) return res.status(404).send({ error: 'Training data not found' });
 
       const { ingestTrainingData: ragIngest } = require('../engine/ragEngine');
-      const result = await ragIngest(trainingId, training.content, training.source);
+      const result = await ragIngest(trainingId, training.content, training.source, {
+        divisionKey: training.divisionKey || null,
+        filename: training.filename,
+        uploadedById: training.uploadedById || null
+      });
       res.send(result);
     } catch (err) {
       console.error('[POST /admin/rag/ingest/:id] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // RAG: evaluation queue (low-confidence / no-match questions)
+  router.get('/rag/eval', async (req, res, next) => {
+    try {
+      if (!prisma || !prisma.ragEvalItem || typeof prisma.ragEvalItem.findMany !== 'function') {
+        return res.status(501).send({ error: 'RagEvalItem model not available (run migrations + prisma generate)' });
+      }
+
+      const resolvedRaw = String((req.query && req.query.resolved) || '').toLowerCase().trim();
+      const resolved = resolvedRaw === '1' || resolvedRaw === 'true' || resolvedRaw === 'yes';
+      const divisionKey = normalizeDivisionKey(req.query && req.query.divisionKey);
+      const limit = Math.min(parseInt((req.query && req.query.limit) || '200', 10) || 200, 500);
+
+      const where = {
+        ...(divisionKey ? { divisionKey } : {}),
+        ...(resolved ? { resolvedAt: { not: null } } : { resolvedAt: null })
+      };
+
+      const items = await prisma.ragEvalItem.findMany({
+        where,
+        orderBy: { updatedAt: 'desc' },
+        take: limit,
+        select: {
+          id: true,
+          key: true,
+          question: true,
+          normalized: true,
+          divisionKey: true,
+          reason: true,
+          minScore: true,
+          topScore: true,
+          occurrences: true,
+          contexts: true,
+          resolvedAt: true,
+          resolvedById: true,
+          createdAt: true,
+          updatedAt: true
+        }
+      });
+
+      res.send({ ok: true, count: items.length, where, items });
+    } catch (err) {
+      console.error('[GET /admin/rag/eval] Error:', err.message);
+      next(err);
+    }
+  });
+
+  router.post('/rag/eval/:id/resolve', async (req, res, next) => {
+    try {
+      if (!prisma || !prisma.ragEvalItem || typeof prisma.ragEvalItem.update !== 'function') {
+        return res.status(501).send({ error: 'RagEvalItem model not available (run migrations + prisma generate)' });
+      }
+
+      const id = req.params.id;
+      const adminId = await resolveUploaderId(req);
+
+      const item = await prisma.ragEvalItem.update({
+        where: { id },
+        data: {
+          resolvedAt: new Date(),
+          resolvedById: adminId || null
+        }
+      });
+      res.send({ ok: true, item });
+    } catch (err) {
+      console.error('[POST /admin/rag/eval/:id/resolve] Error:', err.message);
       next(err);
     }
   });
@@ -848,6 +1198,7 @@ router.get('/training/:id/preview', async (req, res, next) => {
           filename: true,
           content: true,
           source: true,
+            divisionKey: true,
           createdAt: true,
           uploadedById: true,
           uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
@@ -856,7 +1207,7 @@ router.get('/training/:id/preview', async (req, res, next) => {
     } catch (e) {
       // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
       const msg = (e && e.message) ? String(e.message) : '';
-      if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy'))) {
+      if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
         training = await prisma.trainingData.findUnique({
           where: { id: trainingId },
           select: {
@@ -894,6 +1245,7 @@ router.get('/training/:id/preview', async (req, res, next) => {
       id: training.id,
       filename: training.filename,
       source: training.source,
+      divisionKey: training.divisionKey || null,
       createdAt: training.createdAt,
       uploadedById: training.uploadedById || null,
       uploadedBy: training.uploadedBy || null,

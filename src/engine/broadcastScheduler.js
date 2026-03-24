@@ -39,6 +39,10 @@ class BroadcastScheduler {
   // Check dan proses broadcast yang sudah waktunya
   async processScheduled() {
     try {
+      // Recovery: requeue broadcast yang stuck di in_progress terlalu lama
+      // (mis. proses mati di tengah pengiriman)
+      await this.recoverStaleInProgress();
+
       // Ambil broadcast yang status = 'queued' atau 'scheduled' dan waktunya sudah tiba
       const now = new Date();
       const candidates = await prisma.broadcast.findMany({
@@ -82,6 +86,28 @@ class BroadcastScheduler {
     }
   }
 
+  async recoverStaleInProgress() {
+    try {
+      const staleMs = parseInt(process.env.STALE_BROADCAST_MS || '600000', 10); // default 10 menit
+      const now = Date.now();
+      const staleBefore = new Date(now - (Number.isFinite(staleMs) ? staleMs : 600000));
+
+      const result = await prisma.broadcast.updateMany({
+        where: {
+          status: 'in_progress',
+          updatedAt: { lt: staleBefore }
+        },
+        data: { status: 'queued' }
+      });
+
+      if (result && result.count) {
+        logger.warn({ count: result.count, staleMs }, '[BroadcastScheduler] Re-queued stale in_progress broadcasts');
+      }
+    } catch (err) {
+      logger.error({ err: err.message }, '[BroadcastScheduler] recoverStaleInProgress error');
+    }
+  }
+
   // Process satu broadcast
   async processBroadcast(broadcast) {
     try {
@@ -115,7 +141,41 @@ class BroadcastScheduler {
         }
       }
 
-      logger.info({ broadcastId: broadcast.id, recipients: recipients.length }, '[BroadcastScheduler] Sending broadcast');
+      // Resume support: jangan kirim ulang ke chatId yang sudah sukses terkirim
+      const sentLogs = await prisma.broadcastLog.findMany({
+        where: { broadcastId: broadcast.id, status: 'sent' },
+        select: { chatId: true }
+      });
+      const alreadySent = new Set(sentLogs.map(l => l.chatId));
+      const failedCountAlready = await prisma.broadcastLog.count({
+        where: { broadcastId: broadcast.id, status: 'failed' }
+      });
+      const recipientsToSend = recipients.filter(chatId => !alreadySent.has(chatId));
+
+      logger.info(
+        { broadcastId: broadcast.id, recipients: recipients.length, remaining: recipientsToSend.length },
+        '[BroadcastScheduler] Sending broadcast'
+      );
+
+      if (recipientsToSend.length === 0) {
+        const [sentCountTotal, failedCountTotal] = await Promise.all([
+          prisma.broadcastLog.count({ where: { broadcastId: broadcast.id, status: 'sent' } }),
+          prisma.broadcastLog.count({ where: { broadcastId: broadcast.id, status: 'failed' } })
+        ]);
+
+        await prisma.broadcast.update({
+          where: { id: broadcast.id },
+          data: {
+            status: 'completed',
+            sentCount: sentCountTotal,
+            failedCount: failedCountTotal,
+            completedAt: new Date()
+          }
+        });
+
+        logger.info({ broadcastId: broadcast.id, sentCountTotal, failedCountTotal }, '[BroadcastScheduler] Broadcast already completed');
+        return;
+      }
 
       // Kirim ke setiap recipient dengan retry + exponential backoff
       const maxRetries = parseInt(process.env.MAX_SEND_RETRIES || '3', 10);
@@ -124,7 +184,10 @@ class BroadcastScheduler {
       let sentCount = 0;
       let failedCount = 0;
 
-      for (const chatId of recipients) {
+      const progressUpdateEvery = parseInt(process.env.BROADCAST_PROGRESS_UPDATE_EVERY || '25', 10);
+      let processedSinceUpdate = 0;
+
+      for (const chatId of recipientsToSend) {
         let attempts = 0;
         let lastError = null;
         const outboundBody = sanitizeWhatsappText(broadcast.body);
@@ -171,22 +234,40 @@ class BroadcastScheduler {
           failedCount++;
         }
 
+        processedSinceUpdate++;
+        if (progressUpdateEvery > 0 && processedSinceUpdate >= progressUpdateEvery) {
+          processedSinceUpdate = 0;
+          await prisma.broadcast.update({
+            where: { id: broadcast.id },
+            data: {
+              // Keep-alive + best-effort progress for UI (final counts are recalculated below)
+              sentCount: alreadySent.size + sentCount,
+              failedCount: failedCountAlready + failedCount
+            }
+          }).catch(() => {});
+        }
+
         // Throttle between messages a little to avoid provider limits
         await new Promise(resolve => setTimeout(resolve, baseDelay));
       }
 
-      // Update broadcast status ke completed
+      // Recalculate counts from logs for accuracy (resume-safe)
+      const [sentCountTotal, failedCountTotal] = await Promise.all([
+        prisma.broadcastLog.count({ where: { broadcastId: broadcast.id, status: 'sent' } }),
+        prisma.broadcastLog.count({ where: { broadcastId: broadcast.id, status: 'failed' } })
+      ]);
+
       await prisma.broadcast.update({
         where: { id: broadcast.id },
         data: {
           status: 'completed',
-          sentCount,
-          failedCount,
+          sentCount: sentCountTotal,
+          failedCount: failedCountTotal,
           completedAt: new Date()
         }
       });
 
-      logger.info({ broadcastId: broadcast.id, sentCount, failedCount }, '[BroadcastScheduler] Broadcast completed');
+      logger.info({ broadcastId: broadcast.id, sentCount: sentCountTotal, failedCount: failedCountTotal }, '[BroadcastScheduler] Broadcast completed');
     } catch (err) {
       logger.error({ err: err.message, broadcastId: broadcast.id }, '[BroadcastScheduler] processBroadcast error');
       

@@ -7,7 +7,7 @@ const logger = require('../logger');
 // File Parser - extract training data dari berbagai format file
 class FileParser {
   // Parse file berdasarkan extension dan simpan ke database
-  static async parseAndStoreFile(filePath, originalFilename, uploadedById = null) {
+  static async parseAndStoreFile(filePath, originalFilename, uploadedById = null, divisionKey = null) {
     try {
       // Check file size first (prevent large files from causing memory issues)
       const stats = fs.statSync(filePath);
@@ -66,14 +66,15 @@ class FileParser {
             filename: originalFilename,
             content,
             source: 'upload',
-            uploadedById: uploadedById || null
+            uploadedById: uploadedById || null,
+            divisionKey: divisionKey || null
           }
         });
       } catch (e) {
         // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
         const msg = (e && e.message) ? String(e.message) : '';
-        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy'))) {
-          logger.warn({ err: msg }, '[FileParser] uploadedBy fields not available; creating training without uploader');
+        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+          logger.warn({ err: msg }, '[FileParser] uploader/division fields not available; creating training without extra metadata');
           training = await prisma.trainingData.create({
             data: {
               filename: originalFilename,
@@ -558,6 +559,7 @@ class FileParser {
           select: {
             id: true,
             filename: true,
+            divisionKey: true,
             active: true,
             createdAt: true,
             source: true,
@@ -569,8 +571,8 @@ class FileParser {
       } catch (e) {
         // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
         const msg = (e && e.message) ? String(e.message) : '';
-        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy'))) {
-          logger.warn({ err: msg }, '[FileParser] uploadedBy fields not available; listing training without uploader');
+        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+          logger.warn({ err: msg }, '[FileParser] uploader/division fields not available; listing training without extra metadata');
           const data = await prisma.trainingData.findMany({
             select: {
               id: true,

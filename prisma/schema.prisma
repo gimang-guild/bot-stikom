@@ -78,6 +78,7 @@ model TrainingData {
   filename  String
   content   String   // extracted text content
   source    String   // "upload", "url", "manual"
+  divisionKey String?
   active    Boolean  @default(true)
   uploadedById String?
   uploadedBy   AdminUser? @relation("TrainingDataUploadedBy", fields: [uploadedById], references: [id])
@@ -107,4 +108,25 @@ model AdminAuditLog {
   details   Json?
   ip        String?
   createdAt DateTime @default(now())
+}
+
+model RagEvalItem {
+  id           String   @id @default(uuid())
+  key          String   @unique
+  question     String
+  normalized   String
+  divisionKey  String?
+  reason       String
+  minScore     Float?
+  topScore     Float?
+  contexts     Json?
+  occurrences  Int      @default(1)
+  resolvedAt   DateTime?
+  resolvedById String?
+  resolvedBy   AdminUser? @relation(fields: [resolvedById], references: [id])
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([divisionKey])
+  @@index([resolvedAt])
 }

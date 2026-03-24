@@ -884,22 +884,92 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
   const chunks = [];
   if (!text || typeof text !== 'string') return chunks;
 
+  const size = Number.isFinite(chunkSize) && chunkSize > 0 ? Math.floor(chunkSize) : 1000;
+  let ov = Number.isFinite(overlap) && overlap >= 0 ? Math.floor(overlap) : 200;
+
   // Pastikan overlap lebih kecil dari chunkSize untuk menghindari loop tak berujung
-  if (overlap >= chunkSize) {
-    overlap = Math.floor(chunkSize / 2);
+  if (ov >= size) ov = Math.floor(size / 2);
+
+  const normalized = String(text)
+    .replace(/\r\n/g, '\n')
+    .replace(/[\t\u00A0]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!normalized) return chunks;
+
+  // Paragraph-aware deterministic chunking:
+  // - split by blank lines
+  // - accumulate paragraphs until chunk size target
+  // - if a paragraph is too long, slice it
+  const paras = normalized.split(/\n\s*\n+/g).map(p => p.trim()).filter(Boolean);
+  let buffer = '';
+
+  const pushBuffer = () => {
+    const out = buffer.trim();
+    if (out) chunks.push(out);
+  };
+
+  const appendPara = (p) => {
+    if (!p) return;
+    if (!buffer) buffer = p;
+    else buffer = `${buffer}\n\n${p}`;
+  };
+
+  const sliceLong = (p) => {
+    let start = 0;
+    while (start < p.length) {
+      const end = Math.min(p.length, start + size);
+      const part = p.slice(start, end).trim();
+      if (part) chunks.push(part);
+      start += (size - ov);
+      if (size - ov <= 0) break;
+    }
+  };
+
+  for (const p of paras) {
+    if (!p) continue;
+
+    if (!buffer && p.length > size) {
+      sliceLong(p);
+      continue;
+    }
+
+    const candidate = buffer ? `${buffer}\n\n${p}` : p;
+    if (candidate.length <= size) {
+      appendPara(p);
+      continue;
+    }
+
+    // Flush current buffer.
+    pushBuffer();
+
+    // Start next chunk with overlap tail.
+    const tail = ov > 0 ? buffer.slice(-ov) : '';
+    buffer = tail ? `${tail}\n\n${p}` : p;
+
+    // If still too long (e.g., huge paragraph), slice.
+    if (buffer.length > size * 1.5 && p.length > size) {
+      buffer = '';
+      sliceLong(p);
+    }
   }
 
-  const step = chunkSize - overlap;
-  let start = 0;
-
-  while (start < text.length) {
-    const end = Math.min(text.length, start + chunkSize);
-    const chunk = text.slice(start, end).trim();
-    if (chunk) chunks.push(chunk);
-    start += step;
-  }
-
+  pushBuffer();
   return chunks;
+}
+
+function normalizeChunkForHash(chunk) {
+  return String(chunk || '')
+    .toLowerCase()
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function chunkHash(chunk) {
+  const n = normalizeChunkForHash(chunk);
+  return crypto.createHash('sha256').update(n).digest('hex');
 }
 
 async function computeEmbedding(text) {
@@ -926,12 +996,28 @@ async function computeEmbedding(text) {
   return vec;
 }
 
-async function ingestTrainingData(trainingId, text, source = 'upload') {
+async function ingestTrainingData(trainingId, text, source = 'upload', options = null) {
   try {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const divisionKey = typeof opts.divisionKey === 'string' ? String(opts.divisionKey).toLowerCase().trim() : null;
+    const filename = typeof opts.filename === 'string' ? opts.filename : null;
+    const uploadedById = typeof opts.uploadedById === 'string' ? opts.uploadedById : null;
+
     const index = loadIndex();
 
     // Replace existing chunks for this trainingId to avoid duplicates/stale partial ingests
     const filteredIndex = Array.isArray(index) ? index.filter(item => item && item.trainingId !== trainingId) : [];
+
+    // Build existing hash set for dedup (within the same division scope).
+    const hashKeyFor = (divKey, h) => `${divKey || 'global'}:${h}`;
+    const existingHashes = new Set();
+    for (const item of filteredIndex) {
+      if (!item || !item.chunk) continue;
+      const itemDiv = item.divisionKey ? String(item.divisionKey).toLowerCase().trim() : null;
+      if ((divisionKey || null) !== (itemDiv || null)) continue;
+      const h = item.chunkHash || chunkHash(item.chunk);
+      existingHashes.add(hashKeyFor(divisionKey, h));
+    }
 
     // Limit text size to avoid huge ingests
     let safeText = text || '';
@@ -940,7 +1026,14 @@ async function ingestTrainingData(trainingId, text, source = 'upload') {
       safeText = safeText.slice(0, MAX_INGEST_CHARS);
     }
 
-    let chunks = chunkText(safeText, 800, 200);
+    const chunkSize = (typeof opts.chunkSize === 'number' && Number.isFinite(opts.chunkSize) && opts.chunkSize > 0)
+      ? Math.floor(opts.chunkSize)
+      : 900;
+    const overlap = (typeof opts.overlap === 'number' && Number.isFinite(opts.overlap) && opts.overlap >= 0)
+      ? Math.floor(opts.overlap)
+      : 150;
+
+    let chunks = chunkText(safeText, chunkSize, overlap);
 
     // Limit number of chunks per training
     if (chunks.length > MAX_INGEST_CHUNKS) {
@@ -948,15 +1041,35 @@ async function ingestTrainingData(trainingId, text, source = 'upload') {
       chunks = chunks.slice(0, MAX_INGEST_CHUNKS);
     }
 
+    let skippedDuplicates = 0;
     for (const chunk of chunks) {
+      const h = chunkHash(chunk);
+      const key = hashKeyFor(divisionKey, h);
+      if (existingHashes.has(key)) {
+        skippedDuplicates++;
+        continue;
+      }
+
       const embedding = await computeEmbedding(chunk);
       const id = crypto.randomUUID();
-      filteredIndex.push({ id, trainingId, chunk, embedding, source, createdAt: new Date().toISOString() });
+      filteredIndex.push({
+        id,
+        trainingId,
+        chunk,
+        chunkHash: h,
+        embedding,
+        source,
+        createdAt: new Date().toISOString(),
+        divisionKey: divisionKey || null,
+        filename: filename || null,
+        uploadedById: uploadedById || null
+      });
+      existingHashes.add(key);
     }
 
     saveIndex(filteredIndex);
-    logger.info({ trainingId, chunks: chunks.length }, '[RAG] Ingested chunks');
-    return { success: true, ingested: chunks.length };
+    logger.info({ trainingId, chunks: chunks.length, skippedDuplicates, divisionKey: divisionKey || null }, '[RAG] Ingested chunks');
+    return { success: true, ingested: chunks.length - skippedDuplicates, skippedDuplicates, totalChunks: chunks.length };
   } catch (err) {
     logger.error({ err: err.message }, '[RAG] Ingest error');
     return { success: false, error: err.message };
@@ -2415,6 +2528,26 @@ async function query(question, topK = 3, options = null) {
     const opts = (options && typeof options === 'object') ? options : {};
     const index = loadIndex();
 
+    const divisionKeyRaw = (typeof opts.divisionKey === 'string') ? opts.divisionKey : null;
+    const divisionKey = divisionKeyRaw ? String(divisionKeyRaw).toLowerCase().trim() : null;
+    const includeGlobal = opts.includeGlobal === undefined ? true : !!opts.includeGlobal;
+
+    let indexForQuery = index;
+    let usedGlobalFallback = false;
+    if (divisionKey) {
+      const primary = index.filter(it => it && String(it.divisionKey || '').toLowerCase().trim() === divisionKey);
+      const globalOnly = includeGlobal ? index.filter(it => it && !it.divisionKey) : [];
+
+      if (primary.length === 0) {
+        // Backward compatibility: if division-specific index is empty, fall back to global.
+        usedGlobalFallback = globalOnly.length > 0;
+        indexForQuery = globalOnly;
+      } else {
+        indexForQuery = includeGlobal ? primary.concat(globalOnly) : primary;
+        usedGlobalFallback = includeGlobal && globalOnly.length > 0;
+      }
+    }
+
     // Deterministic rule: general questions about Dual Degree should list all available programs
     // from the index (UTB, DNUI, HELP), without depending on top-K similarity.
     try {
@@ -2475,12 +2608,18 @@ async function query(question, topK = 3, options = null) {
     }
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
-    if (!index || index.length === 0) {
-      return { success: true, answer: null, source: 'rag', contexts: [] };
+    if (!indexForQuery || indexForQuery.length === 0) {
+      return {
+        success: true,
+        answer: null,
+        source: 'rag',
+        contexts: [],
+        debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback }
+      };
     }
 
     const qEmb = await computeEmbedding(question);
-    const scored = index.map(item => ({ item, score: cosineSimilarity(qEmb, item.embedding) }));
+    const scored = indexForQuery.map(item => ({ item, score: cosineSimilarity(qEmb, item.embedding) }));
     scored.sort((a, b) => b.score - a.score);
 
     const minScoreOverride = (typeof opts.minScore === 'number' && Number.isFinite(opts.minScore)) ? opts.minScore : null;
@@ -2508,7 +2647,14 @@ async function query(question, topK = 3, options = null) {
     // Dalam kasus ini, jangan paksa AI menjawab supaya di kanal WhatsApp
     // bisa langsung jatuh ke fallback/human.
     if (!filtered || filtered.length === 0) {
-      return { success: true, answer: null, source: 'rag-no-match', contexts: [] };
+      const topScore = scored && scored.length ? scored[0].score : null;
+      return {
+        success: true,
+        answer: null,
+        source: 'rag-no-match',
+        contexts: [],
+        debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore }
+      };
     }
 
     const topScored = filtered.slice(0, topK);
@@ -2522,7 +2668,13 @@ async function query(question, topK = 3, options = null) {
 
       // Only apply coverage guard if we have enough meaningful tokens.
       if (tokens.length >= 3 && Number.isFinite(minCoverage) && coverage < minCoverage) {
-        return { success: true, answer: null, source: 'rag-low-coverage', contexts: top };
+        return {
+          success: true,
+          answer: null,
+          source: 'rag-low-coverage',
+          contexts: top,
+          debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore: top[0] ? top[0].score : null, coverage, minCoverage }
+        };
       }
     }
 
