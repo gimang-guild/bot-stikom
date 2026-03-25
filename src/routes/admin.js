@@ -1301,8 +1301,30 @@ router.get('/training', async (req, res, next) => {
     console.log('[GET /admin/training] Mengambil training data...');
     const role = req.user && req.user.role;
     if (isAdminRole(role)) {
-      const items = await FileParser.listTrainingData();
-      return res.send(items);
+      // Prefer DB ordering for consistency: newest first.
+      try {
+        const items = await prisma.trainingData.findMany({
+          select: {
+            id: true,
+            filename: true,
+            divisionKey: true,
+            active: true,
+            createdAt: true,
+            source: true,
+            uploadedById: true,
+            uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+          },
+          orderBy: { createdAt: 'desc' }
+        });
+        return res.send(items);
+      } catch (e) {
+        const msg = (e && e.message) ? String(e.message) : '';
+        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+          const items = await FileParser.listTrainingData();
+          return res.send(items);
+        }
+        throw e;
+      }
     }
 
     // Non-admin roles: only see training they uploaded.

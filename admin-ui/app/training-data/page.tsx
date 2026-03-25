@@ -93,6 +93,7 @@ export default function TrainingDataPage() {
   const [page, setPage] = useState(0)
   const [selectedFiles, setSelectedFiles] = useState<string[]>([])
   const [lastUploadResults, setLastUploadResults] = useState<Array<{ ok: boolean; filename: string; trainingDataId?: string }> | null>(null)
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest')
 
   const ident = getAdminIdentity()
   const role = ident && ident.role ? String(ident.role) : null
@@ -259,12 +260,32 @@ export default function TrainingDataPage() {
         divisionKey: it.divisionKey || '',
         uploadedBy,
         createdDate,
+        createdAtMs: created && !Number.isNaN(created.getTime()) ? created.getTime() : null,
         status,
       }
     })
   }, [items])
 
-  const totalRows = rows.length
+  const sortedRows = useMemo(() => {
+    const withCreated = rows.map((r: any) => {
+      const ms = typeof r.createdAtMs === 'number'
+        ? r.createdAtMs
+        : (typeof r.createdDate === 'string' && r.createdDate ? new Date(r.createdDate).getTime() : null)
+      return { ...r, __createdAtMs: Number.isFinite(ms as any) ? (ms as number) : null }
+    })
+
+    const dir = sortOrder === 'oldest' ? 1 : -1
+    return withCreated.slice().sort((a: any, b: any) => {
+      const am = typeof a.__createdAtMs === 'number' ? a.__createdAtMs : null
+      const bm = typeof b.__createdAtMs === 'number' ? b.__createdAtMs : null
+      if (am === null && bm === null) return 0
+      if (am === null) return 1
+      if (bm === null) return -1
+      return (am - bm) * dir
+    })
+  }, [rows, sortOrder])
+
+  const totalRows = sortedRows.length
   const totalPages = Math.max(1, Math.ceil(totalRows / PAGE_SIZE))
 
   useEffect(() => {
@@ -277,16 +298,16 @@ export default function TrainingDataPage() {
 
   const pagedRows = useMemo(() => {
     const start = page * PAGE_SIZE
-    return rows.slice(start, start + PAGE_SIZE)
-  }, [rows, page])
+    return sortedRows.slice(start, start + PAGE_SIZE)
+  }, [sortedRows, page])
 
   const stats = useMemo(() => {
-    const total = rows.length
-    const active = rows.filter((r) => (r as any).status === 'active').length
-    const inactive = rows.filter((r) => (r as any).status === 'inactive').length
-    const sources = new Set(rows.map((r: any) => (r.source || '').toString()).filter(Boolean)).size
+    const total = sortedRows.length
+    const active = sortedRows.filter((r) => (r as any).status === 'active').length
+    const inactive = sortedRows.filter((r) => (r as any).status === 'inactive').length
+    const sources = new Set(sortedRows.map((r: any) => (r.source || '').toString()).filter(Boolean)).size
     return { total, active, inactive, sources }
-  }, [rows])
+  }, [sortedRows])
 
   return (
     <div className="space-y-8 p-8">
@@ -461,9 +482,21 @@ export default function TrainingDataPage() {
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-semibold">Datasets</h2>
-            <Button variant="ghost" size="sm">
-              Retrain Model
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setPage(0)
+                  setSortOrder((s) => (s === 'newest' ? 'oldest' : 'newest'))
+                }}
+              >
+                Sort: {sortOrder === 'newest' ? 'Newest' : 'Oldest'}
+              </Button>
+              <Button variant="ghost" size="sm">
+                Retrain Model
+              </Button>
+            </div>
           </div>
 
           <div className="rounded-lg border border-border overflow-hidden">
