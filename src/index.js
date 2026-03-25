@@ -13,6 +13,7 @@ dotenv.config({
 // Modul inti
 const express = require('express');
 const path = require('path');
+const fs = require('fs');
 const helmet = require('helmet');
 const cors = require('cors');
 const logger = require('./logger');
@@ -99,11 +100,21 @@ const adminPanelPath = path.join(projectRoot, 'admin-panel.html');
 const adminPanelCssPath = path.join(projectRoot, 'admin-panel.css');
 const adminPanelJsPath = path.join(projectRoot, 'admin-panel.js');
 
+// v0 Next.js UI (static export) output directory
+const adminUiOutDir = path.join(projectRoot, 'admin-ui', 'out');
+const hasAdminUiOut = fs.existsSync(path.join(adminUiOutDir, 'index.html'));
+
 const legacyAdminPanelPath = path.join(projectRoot, 'admin-panel-legacy.html');
 const legacyAdminPanelCssPath = path.join(projectRoot, 'admin-panel-legacy.css');
 
+if (hasAdminUiOut) {
+  // Serve exported Next.js assets (_next, icons, etc)
+  app.use(express.static(adminUiOutDir, { index: false }));
+}
+
 app.get('/', (req, res) => {
-  res.sendFile(adminPanelPath);
+  if (hasAdminUiOut) return res.sendFile(path.join(adminUiOutDir, 'index.html'));
+  return res.sendFile(adminPanelPath);
 });
 
 // v0 UI uses sidebar links like /dashboard, /keyword, etc.
@@ -121,7 +132,11 @@ app.get('/', (req, res) => {
   '/testing'
 ].forEach((routePath) => {
   app.get(routePath, (req, res) => {
-    res.sendFile(adminPanelPath);
+    if (hasAdminUiOut) {
+      const routeFolder = routePath.replace(/^\//, '');
+      return res.sendFile(path.join(adminUiOutDir, routeFolder, 'index.html'));
+    }
+    return res.sendFile(adminPanelPath);
   });
 });
 

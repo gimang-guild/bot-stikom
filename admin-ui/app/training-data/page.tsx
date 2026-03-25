@@ -1,0 +1,276 @@
+"use client"
+
+import { useEffect, useMemo, useState } from 'react'
+import { Upload, Trash2, Plus, CheckCircle, AlertCircle } from 'lucide-react'
+import { Card } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
+import { adminFetchJson } from '@/lib/adminApi'
+
+type TrainingItem = {
+  id: string
+  filename: string
+  divisionKey?: string | null
+  active?: boolean
+  createdAt?: string
+  source?: string
+  uploadedBy?: {
+    id: string
+    username: string
+    displayName?: string | null
+    role?: string
+  } | null
+}
+
+const fallbackTrainingData = [
+  {
+    id: '1',
+    name: 'Customer Support QA',
+    samples: 250,
+    uploaded: '2024-03-20',
+    status: 'validated',
+    accuracy: '98.5%',
+  },
+  {
+    id: '2',
+    name: 'Product Information',
+    samples: 180,
+    uploaded: '2024-03-18',
+    status: 'validated',
+    accuracy: '97.2%',
+  },
+  {
+    id: '3',
+    name: 'Common Queries',
+    samples: 320,
+    uploaded: '2024-03-15',
+    status: 'processing',
+    accuracy: '—',
+  },
+  {
+    id: '4',
+    name: 'Order Related',
+    samples: 150,
+    uploaded: '2024-03-10',
+    status: 'validated',
+    accuracy: '99.1%',
+  },
+]
+
+export default function TrainingDataPage() {
+  const [items, setItems] = useState<TrainingItem[] | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function load() {
+      try {
+        const res = await adminFetchJson<TrainingItem[]>('/admin/training')
+        if (cancelled) return
+        setItems(Array.isArray(res) ? res : [])
+      } catch {
+        // Keep fallback UI on errors.
+      }
+    }
+
+    load()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const rows = useMemo(() => {
+    if (!items) return fallbackTrainingData
+
+    return items.map((it) => {
+      const created = it.createdAt ? new Date(it.createdAt) : null
+      const uploaded = created && !Number.isNaN(created.getTime())
+        ? created.toISOString().slice(0, 10)
+        : ''
+
+      return {
+        id: it.id,
+        name: it.filename,
+        samples: 0,
+        uploaded,
+        status: it.active === false ? 'processing' : 'validated',
+        accuracy: '—',
+      }
+    })
+  }, [items])
+
+  const stats = useMemo(() => {
+    const total = rows.length
+    const validated = rows.filter((r) => r.status === 'validated').length
+    const processing = rows.filter((r) => r.status !== 'validated').length
+    return { total, validated, processing }
+  }, [rows])
+
+  return (
+    <div className="space-y-8 p-8">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-3xl font-bold">Training Data</h1>
+          <p className="text-muted-foreground mt-2">Manage and upload training datasets</p>
+        </div>
+        <Button className="gap-2">
+          <Upload className="h-4 w-4" />
+          Upload Dataset
+        </Button>
+      </div>
+
+      {/* Upload Area */}
+      <Card className="p-12 border-2 border-dashed">
+        <div className="text-center">
+          <Upload className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
+          <h3 className="text-lg font-semibold mb-2">Upload Training Data</h3>
+          <p className="text-muted-foreground mb-6">
+            Drag and drop your CSV or JSON file here, or click to browse
+          </p>
+          <div className="flex gap-3 justify-center">
+            <Button>Browse Files</Button>
+            <Button variant="outline">Learn Format</Button>
+          </div>
+        </div>
+      </Card>
+
+      {/* Stats */}
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
+        <Card className="p-4">
+          <p className="text-sm text-muted-foreground">Total Samples</p>
+          <p className="text-2xl font-bold mt-2">{stats.total}</p>
+        </Card>
+        <Card className="p-4">
+          <p className="text-sm text-muted-foreground">Validated</p>
+          <p className="text-2xl font-bold mt-2">{stats.validated}</p>
+        </Card>
+        <Card className="p-4">
+          <p className="text-sm text-muted-foreground">Processing</p>
+          <p className="text-2xl font-bold mt-2">{stats.processing}</p>
+        </Card>
+        <Card className="p-4">
+          <p className="text-sm text-muted-foreground">Avg Accuracy</p>
+          <p className="text-2xl font-bold mt-2">98.3%</p>
+        </Card>
+      </div>
+
+      {/* Training Data Table */}
+      <Card className="p-6">
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-semibold">Datasets</h2>
+            <Button variant="ghost" size="sm">
+              Retrain Model
+            </Button>
+          </div>
+
+          <div className="rounded-lg border border-border overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Dataset Name</TableHead>
+                  <TableHead>Samples</TableHead>
+                  <TableHead>Uploaded</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Accuracy</TableHead>
+                  <TableHead className="w-24">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((data) => (
+                  <TableRow key={data.id}>
+                    <TableCell className="font-medium">{data.name}</TableCell>
+                    <TableCell>{data.samples}</TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {data.uploaded}
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={
+                          data.status === 'validated'
+                            ? 'default'
+                            : 'secondary'
+                        }
+                        className="gap-1"
+                      >
+                        {data.status === 'validated' ? (
+                          <CheckCircle className="h-3 w-3" />
+                        ) : (
+                          <AlertCircle className="h-3 w-3" />
+                        )}
+                        {data.status}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="font-semibold">
+                      {data.accuracy}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex gap-2">
+                        <Button variant="ghost" size="sm">
+                          <Plus className="h-4 w-4" />
+                        </Button>
+                        <Button variant="ghost" size="sm">
+                          <Trash2 className="h-4 w-4 text-red-500" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+      </Card>
+
+      {/* Recent Activity */}
+      <Card className="p-6">
+        <div className="space-y-4">
+          <h2 className="text-lg font-semibold">Recent Activity</h2>
+
+          <div className="space-y-3">
+            <div className="flex items-start gap-4 pb-3 border-b border-border">
+              <div className="h-2 w-2 rounded-full bg-green-500 mt-2" />
+              <div className="flex-1">
+                <p className="font-medium">Model retraining completed</p>
+                <p className="text-sm text-muted-foreground">
+                  New accuracy: 98.7%
+                </p>
+                <p className="text-xs text-muted-foreground">2 hours ago</p>
+              </div>
+            </div>
+
+            <div className="flex items-start gap-4 pb-3 border-b border-border">
+              <div className="h-2 w-2 rounded-full bg-blue-500 mt-2" />
+              <div className="flex-1">
+                <p className="font-medium">New dataset uploaded</p>
+                <p className="text-sm text-muted-foreground">
+                  Common Queries - 320 samples
+                </p>
+                <p className="text-xs text-muted-foreground">1 day ago</p>
+              </div>
+            </div>
+
+            <div className="flex items-start gap-4">
+              <div className="h-2 w-2 rounded-full bg-amber-500 mt-2" />
+              <div className="flex-1">
+                <p className="font-medium">Validation issues found</p>
+                <p className="text-sm text-muted-foreground">
+                  5 samples failed validation
+                </p>
+                <p className="text-xs text-muted-foreground">3 days ago</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Card>
+    </div>
+  )
+}

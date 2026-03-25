@@ -1,0 +1,1 @@
+(globalThis.TURBOPACK||(globalThis.TURBOPACK=[])).push(["object"==typeof document?document.currentScript:void 0,70014,t=>{"use strict";var e=t.i(79614),u=t.i(9833);t.s(["default",0,function(){let t=(0,u.useRouter)();return(0,e.useEffect)(()=>{t.push("/dashboard")},[t]),null}])}]);

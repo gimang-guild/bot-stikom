@@ -1741,7 +1741,7 @@ router.get('/whatsapp/config', async (req, res, next) => {
  * POST /admin/whatsapp/config
  * Update WhatsApp configuration (update .env simulation - dalam production gunakan config management service)
  */
-router.post('/admin/whatsapp/config', async (req, res, next) => {
+router.post('/whatsapp/config', async (req, res, next) => {
   try {
     console.log('[POST /admin/whatsapp/config] Updating WhatsApp config...');
 
@@ -1790,7 +1790,7 @@ router.post('/admin/whatsapp/config', async (req, res, next) => {
  * POST /admin/whatsapp/health
  * Test WhatsApp Business API connection
  */
-router.post('/admin/whatsapp/health', async (req, res, next) => {
+router.post('/whatsapp/health', async (req, res, next) => {
   try {
     console.log('[POST /admin/whatsapp/health] Testing WhatsApp connection...');
 
@@ -1840,7 +1840,7 @@ router.post('/admin/whatsapp/health', async (req, res, next) => {
  * GET /admin/whatsapp/webhook-setup
  * Dapatkan instruksi setup webhook
  */
-router.get('/admin/whatsapp/webhook-setup', async (req, res, next) => {
+router.get('/whatsapp/webhook-setup', async (req, res, next) => {
   try {
     const webhookUrl = process.env.WHATSAPP_WEBHOOK_URL || 'https://your-domain.com/webhook';
     const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'your_verify_token_here';
