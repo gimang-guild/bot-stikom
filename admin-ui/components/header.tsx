@@ -23,7 +23,7 @@ export function Header() {
     } catch {
       // ignore
     }
-    router.push('/')
+    router.push('/login')
   }
 
   return (

@@ -134,6 +134,7 @@ function sendAdminUiRoute(res, routeFolder) {
 // v0 UI uses sidebar links like /dashboard, /keyword, etc.
 [
   '/dashboard',
+  '/login',
   '/keyword',
   '/menu',
   '/setting',

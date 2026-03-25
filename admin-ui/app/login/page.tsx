@@ -1,0 +1,125 @@
+'use client'
+
+import { useEffect, useMemo, useState } from 'react'
+import { useRouter } from 'next/navigation'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+
+function getAdminToken(): string | null {
+  try {
+    const t = window.localStorage.getItem('admin_token')
+    return t && t.trim() ? t : null
+  } catch {
+    return null
+  }
+}
+
+type LoginResponse =
+  | { ok: true; token: string; refreshToken?: string; expiresIn?: string }
+  | { ok?: false; error?: string }
+
+export default function LoginPage() {
+  const router = useRouter()
+
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const canSubmit = useMemo(() => {
+    return username.trim().length > 0 && password.length > 0 && !isSubmitting
+  }, [username, password, isSubmitting])
+
+  useEffect(() => {
+    // If already logged in, skip login screen.
+    const t = getAdminToken()
+    if (t) router.replace('/dashboard')
+  }, [router])
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!canSubmit) return
+
+    setIsSubmitting(true)
+    setError(null)
+
+    try {
+      const res = await fetch('/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ username, password }),
+      })
+
+      const data: LoginResponse = await res.json().catch(() => ({}))
+
+      if (!res.ok || !('token' in data) || !data.token) {
+        const msg = ('error' in data && data.error) ? data.error : 'Login failed'
+        setError(msg)
+        return
+      }
+
+      try {
+        window.localStorage.setItem('admin_token', data.token)
+      } catch {
+        // ignore
+      }
+
+      router.replace('/dashboard')
+    } catch (err: any) {
+      setError(err?.message || 'Login failed')
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background p-6">
+      <Card className="w-full max-w-md">
+        <CardHeader>
+          <CardTitle>Admin Login</CardTitle>
+          <CardDescription>Masukkan username dan password admin.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form className="space-y-4" onSubmit={handleSubmit}>
+            <div className="space-y-2">
+              <Label htmlFor="username">Username</Label>
+              <Input
+                id="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                autoComplete="username"
+                placeholder="admin"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="password">Password</Label>
+              <Input
+                id="password"
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoComplete="current-password"
+                placeholder="••••••••"
+              />
+            </div>
+
+            {error ? (
+              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                {error}
+              </div>
+            ) : null}
+
+            <Button type="submit" className="w-full" disabled={!canSubmit}>
+              {isSubmitting ? 'Logging in...' : 'Login'}
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

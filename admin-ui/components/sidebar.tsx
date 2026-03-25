@@ -82,7 +82,7 @@ export function Sidebar() {
     } catch {
       // ignore
     }
-    router.push('/')
+    router.push('/login')
   }
 
   return (

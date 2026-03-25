@@ -39,6 +39,22 @@ export async function adminFetchJson<T = JsonValue>(
   });
 
   if (!res.ok) {
+    // If token is missing/expired, force user to login.
+    if ((res.status === 401 || res.status === 403) && typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem('admin_token');
+      } catch {
+        // ignore
+      }
+      try {
+        if (!window.location.pathname.startsWith('/login')) {
+          window.location.href = '/login';
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     let bodyText: string | undefined;
     try {
       bodyText = await res.text();
