@@ -74,6 +74,11 @@ const navItems = [
 export function Sidebar() {
   const pathname = usePathname()
 
+  const normalizedPathname = (() => {
+    const p = String(pathname || '')
+    return p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p
+  })()
+
   const ident = getAdminIdentity()
   const role = ident && ident.role ? String(ident.role) : null
   const visibleNavItems = !role
@@ -88,7 +93,7 @@ export function Sidebar() {
         <nav className="flex-1 space-y-2">
           {visibleNavItems.map((item) => {
             const Icon = item.icon
-            const isActive = pathname === item.href
+            const isActive = normalizedPathname === item.href
             
             return (
               <Link

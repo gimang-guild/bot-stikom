@@ -6,12 +6,19 @@ import { getAdminIdentity, isAdminRole } from '@/lib/adminIdentity'
 
 const ALLOWED_NON_ADMIN_PATHS = new Set<string>(['/dashboard', '/training-data'])
 
+function normalizePath(pathname: string) {
+  let p = String(pathname || '')
+  if (!p) return ''
+  if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1)
+  return p
+}
+
 export function RoleGuard() {
   const pathname = usePathname()
   const router = useRouter()
 
   useEffect(() => {
-    const p = String(pathname || '')
+    const p = normalizePath(pathname || '')
     if (!p || p === '/' || p.startsWith('/login')) return
 
     const ident = getAdminIdentity()
