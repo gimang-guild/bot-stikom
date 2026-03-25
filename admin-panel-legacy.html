@@ -2288,6 +2288,20 @@
 
     // ============ PAGE LOAD ============
     window.addEventListener('load', () => {
+      const desiredTab = (() => {
+        try {
+          const url = new URL(window.location.href);
+          const qsTab = url.searchParams.get('tab');
+          if (qsTab) return String(qsTab).trim();
+
+          const hash = (window.location.hash || '').replace(/^#/, '').trim();
+          if (hash) return hash;
+        } catch (_) {
+          // ignore
+        }
+        return 'analytics';
+      })();
+
       if (!token) {
         showLoginForm();
       } else {
@@ -2295,8 +2309,17 @@
         setCurrentUserFromToken(token);
         updateHeaderUser();
         applyRoleUiRestrictions();
+      }
+
+      // Try to switch to the desired tab; fallback to analytics.
+      try {
+        const exists = document.getElementById(desiredTab);
+        switchTab(exists ? desiredTab : 'analytics');
+      } catch (err) {
+        console.warn('[Tab] Failed to open desired tab, falling back:', err);
         switchTab('analytics');
       }
+
       startRealtimeAnalyticsDateTime();
     });
 
