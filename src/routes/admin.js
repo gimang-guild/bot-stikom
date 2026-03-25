@@ -92,6 +92,10 @@ module.exports = function (provider) {
         (method === 'GET' && path === '/analytics/handover') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
+        (method === 'POST' && (path === '/training/upload')) ||
+        (method === 'POST' && (path === '/training/upload-bulk')) ||
+        (method === 'POST' && (path === '/training/manual')) ||
+        (method === 'POST' && (path === '/training/url')) ||
         (method === 'POST' && (path === '/rag/query'));
 
       if (allowed) return next();

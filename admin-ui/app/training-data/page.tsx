@@ -16,7 +16,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { adminFetchJson } from '@/lib/adminApi'
-import { getAdminIdentity, isAdminRole } from '@/lib/adminIdentity'
+import { getAdminIdentity, getAdminToken } from '@/lib/adminIdentity'
 
 type TrainingItem = {
   id: string
@@ -96,7 +96,7 @@ export default function TrainingDataPage() {
 
   const ident = getAdminIdentity()
   const role = ident && ident.role ? String(ident.role) : null
-  const canUpload = !!role && isAdminRole(role)
+  const canUpload = !!getAdminToken()
 
   const [ragQuestion, setRagQuestion] = useState('')
   const [ragResult, setRagResult] = useState<any>(null)
@@ -297,12 +297,8 @@ export default function TrainingDataPage() {
         </div>
         <Button
           className="gap-2"
-          onClick={() => {
-            if (!canUpload) return
-            fileInputRef.current?.click()
-          }}
+          onClick={() => fileInputRef.current?.click()}
           disabled={isUploading || !canUpload}
-          title={!canUpload ? 'Hanya admin yang bisa upload' : undefined}
         >
           <Upload className="h-4 w-4" />
           Upload Dataset
@@ -314,49 +310,36 @@ export default function TrainingDataPage() {
           <Upload className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
           <div className="flex items-center justify-center gap-2">
             <h3 className="text-lg font-semibold mb-2">Upload Training Data</h3>
-            {!canUpload ? (
-              <Badge variant="secondary" className="mb-2">Admin only</Badge>
-            ) : null}
           </div>
           <p className="text-muted-foreground mb-6">
-            {!canUpload
-              ? 'Akun ini tidak punya izin upload. Minta admin untuk upload atau ubah role akun.'
-              : 'Drag and drop your CSV or JSON file here, or click to browse'}
+            Drag and drop your CSV or JSON file here, or click to browse
           </p>
           <div className="flex gap-3 justify-center">
             <Button
-              onClick={() => {
-                if (!canUpload) return
-                fileInputRef.current?.click()
-              }}
+              onClick={() => fileInputRef.current?.click()}
               disabled={isUploading || !canUpload}
-              title={!canUpload ? 'Hanya admin yang bisa upload' : undefined}
             >
               {isUploading ? 'Uploading...' : 'Browse Files'}
             </Button>
-            <Button variant="outline" disabled={!canUpload} title={!canUpload ? 'Hanya admin yang bisa upload' : undefined}>
-              Learn Format
-            </Button>
+            <Button variant="outline" disabled={!canUpload}>Learn Format</Button>
           </div>
           {selectedFiles.length ? (
             <p className="mt-3 text-xs text-muted-foreground">
               Selected: {selectedFiles.join(', ')}
             </p>
           ) : null}
-          {canUpload ? (
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files) {
-                  setSelectedFiles(Array.from(e.target.files).map((f) => f.name))
-                  void uploadFiles(e.target.files)
-                }
-              }}
-            />
-          ) : null}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) {
+                setSelectedFiles(Array.from(e.target.files).map((f) => f.name))
+                void uploadFiles(e.target.files)
+              }
+            }}
+          />
 
           {uploadError ? (
             <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
