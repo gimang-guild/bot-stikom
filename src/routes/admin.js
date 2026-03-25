@@ -1179,8 +1179,45 @@ router.post('/training/url', async (req, res, next) => {
 router.get('/training', async (req, res, next) => {
   try {
     console.log('[GET /admin/training] Mengambil training data...');
-    const items = await FileParser.listTrainingData();
-    res.send(items);
+    const role = req.user && req.user.role;
+    if (isAdminRole(role)) {
+      const items = await FileParser.listTrainingData();
+      return res.send(items);
+    }
+
+    // Non-admin roles: only see training they uploaded.
+    const uploaderId = await resolveUploaderId(req);
+    if (!uploaderId) {
+      return res.send([]);
+    }
+
+    // Query directly to enforce access control even if FileParser behavior changes.
+    let items = [];
+    try {
+      items = await prisma.trainingData.findMany({
+        where: { uploadedById: uploaderId },
+        select: {
+          id: true,
+          filename: true,
+          divisionKey: true,
+          active: true,
+          createdAt: true,
+          source: true,
+          uploadedById: true,
+          uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+        },
+        orderBy: { createdAt: 'desc' }
+      });
+    } catch (e) {
+      const msg = (e && e.message) ? String(e.message) : '';
+      if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+        // Legacy schema/client: deny list for non-admin to avoid leaking training data.
+        return res.send([]);
+      }
+      throw e;
+    }
+
+    return res.send(items);
   } catch (err) {
     console.error('[GET /admin/training] Error:', err.message);
     next(err);
@@ -1226,6 +1263,16 @@ router.get('/training/:id/preview', async (req, res, next) => {
     }
     if (!training) {
       return res.status(404).send({ error: 'Training data not found' });
+    }
+
+    // Access control: non-admin roles can only preview their own uploaded training.
+    const role = req.user && req.user.role;
+    if (!isAdminRole(role)) {
+      const uploaderId = await resolveUploaderId(req);
+      // If training has no uploader info (legacy), deny preview for non-admin.
+      if (!uploaderId || !training.uploadedById || training.uploadedById !== uploaderId) {
+        return res.status(403).send({ error: 'Forbidden: you can only preview training you uploaded' });
+      }
     }
 
     const full = (req.query.full || '').toString().toLowerCase();
