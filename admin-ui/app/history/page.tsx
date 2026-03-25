@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   Table,
   TableBody,
@@ -85,6 +86,9 @@ const fallbackHistory = [
 export default function HistoryPage() {
   const [query, setQuery] = useState('')
   const [items, setItems] = useState<ChatListItem[] | null>(null)
+  const [selectedChatId, setSelectedChatId] = useState<string | null>(null)
+  const [selectedMessages, setSelectedMessages] = useState<ChatMessage[] | null>(null)
+  const [selectedTopQuestions, setSelectedTopQuestions] = useState<Array<{ question: string; count: number }>>([])
 
   useEffect(() => {
     let cancelled = false
@@ -104,6 +108,79 @@ export default function HistoryPage() {
       cancelled = true
     }
   }, [])
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadMessages() {
+      if (!selectedChatId) return
+      try {
+        const res = await adminFetchJson<ChatMessage[]>(`/admin/chats/${encodeURIComponent(selectedChatId)}/messages`)
+        if (cancelled) return
+        const list = Array.isArray(res) ? res : []
+        setSelectedMessages(list)
+
+        const normalizeQuestion = (text: string) => {
+          let s = String(text || '').toLowerCase()
+          s = s.replace(/\s+/g, ' ').trim()
+          if (!s) return ''
+          s = s
+            .replace(/^(halo|hai|hi|ass?alam(u)?alaikum|pagi|siang|sore|malam)\b\s*/g, '')
+            .replace(/^(kak|min|admin|gan|bro|sis|pak|bu)\b\s*/g, '')
+            .replace(/^(saya\s+(ingin|mau)\s+)?(tanya|bertanya|nanya|mau\s+nanya)\b\s*/g, '')
+            .replace(/^(mohon|tolong|boleh|bisa)\b\s*/g, '')
+            .trim()
+          s = s
+            .replace(/\bprogram\s+studi\b/g, 'prodi')
+            .replace(/\bsistem\s+informasi\b/g, 'si')
+            .replace(/\bteknologi\s+informasi\b/g, 'ti')
+            .replace(/\bbisnis\s+digital\b/g, 'bd')
+            .replace(/\bsistem\s+komputer\b/g, 'sk')
+          s = s
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+          return s
+        }
+
+        const shouldInclude = (raw: string) => {
+          const t = String(raw || '').trim()
+          if (!t) return false
+          if (t.length >= 6) return true
+          if (/[?]/.test(t)) return true
+          const low = t.toLowerCase()
+          if (/^(apa|siapa|kapan|dimana|di\s+mana|berapa|bagaimana|gimana|kenapa|mengapa)\b/.test(low)) return true
+          return false
+        }
+
+        const counts = new Map<string, number>()
+        for (const m of list) {
+          if (!m || m.direction !== 'user') continue
+          const raw = String(m.message || '').trim()
+          if (!shouldInclude(raw)) continue
+          const key = normalizeQuestion(raw)
+          if (!key) continue
+          counts.set(key, (counts.get(key) || 0) + 1)
+        }
+
+        const top = Array.from(counts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 10)
+          .map(([question, count]) => ({ question, count }))
+
+        setSelectedTopQuestions(top)
+      } catch {
+        if (cancelled) return
+        setSelectedMessages(null)
+        setSelectedTopQuestions([])
+      }
+    }
+
+    loadMessages()
+    return () => {
+      cancelled = true
+    }
+  }, [selectedChatId])
 
   const rows = useMemo(() => {
     if (!items) return fallbackHistory
@@ -134,6 +211,7 @@ export default function HistoryPage() {
           chatStatus: c.status || 'UNKNOWN',
           optIn: typeof c.optIn === 'boolean' ? c.optIn : null,
           lastSeenAt: lastSeenStr,
+          dayKey: updatedAt && !Number.isNaN(updatedAt.getTime()) ? updatedAt.toISOString().slice(0, 10) : '—',
         }
       })
 
@@ -144,6 +222,23 @@ export default function HistoryPage() {
       (m.message || '').toLowerCase().includes(q)
     )
   }, [items, query])
+
+  const tableRows = useMemo(() => {
+    const list = rows as any[]
+    const out: Array<{ kind: 'day' | 'item'; day?: string; item?: any }> = []
+
+    let lastDay: string | null = null
+    for (const r of list) {
+      const day = r.dayKey || '—'
+      if (day !== lastDay) {
+        out.push({ kind: 'day', day })
+        lastDay = day
+      }
+      out.push({ kind: 'item', item: r })
+    }
+
+    return out
+  }, [rows])
 
   const stats = useMemo(() => {
     const total = rows.length
@@ -204,50 +299,141 @@ export default function HistoryPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {rows.map((msg) => (
-                  <TableRow key={msg.id}>
-                    <TableCell className="font-medium">{(msg as any).chatId || msg.sender}</TableCell>
-                    <TableCell className="text-muted-foreground max-w-xs truncate">
-                      {msg.message}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={
-                          msg.type === 'incoming'
-                            ? 'default'
-                            : 'secondary'
-                        }
-                      >
-                        {msg.type}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
-                      {msg.timestamp}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={
-                          ((msg as any).chatStatus || '').toUpperCase() === 'HUMAN'
-                            ? 'secondary'
-                            : 'default'
-                        }
-                      >
-                        {(msg as any).chatStatus || 'UNKNOWN'}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {(msg as any).optIn == null ? '—' : (msg as any).optIn ? 'yes' : 'no'}
-                    </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
-                      {(msg as any).lastSeenAt || '—'}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {tableRows.map((row) => {
+                  if (row.kind === 'day') {
+                    return (
+                      <TableRow key={`day-${row.day}`}>
+                        <TableCell colSpan={7} className="bg-muted/40 text-xs text-muted-foreground font-medium">
+                          Recap: {row.day}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  }
+
+                  const msg = row.item
+                  const chatId = (msg as any).chatId || msg.sender
+                  return (
+                    <TableRow
+                      key={msg.id}
+                      className={selectedChatId === chatId ? 'bg-muted/50' : undefined}
+                      onClick={() => setSelectedChatId(chatId)}
+                      role="button"
+                      tabIndex={0}
+                    >
+                      <TableCell className="font-medium">{chatId}</TableCell>
+                      <TableCell className="text-muted-foreground max-w-xs truncate">
+                        {msg.message}
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            msg.type === 'incoming'
+                              ? 'default'
+                              : 'secondary'
+                          }
+                        >
+                          {msg.type}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground">
+                        {msg.timestamp}
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            ((msg as any).chatStatus || '').toUpperCase() === 'HUMAN'
+                              ? 'secondary'
+                              : 'default'
+                          }
+                        >
+                          {(msg as any).chatStatus || 'UNKNOWN'}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-muted-foreground">
+                        {(msg as any).optIn == null ? '—' : (msg as any).optIn ? 'yes' : 'no'}
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground">
+                        {(msg as any).lastSeenAt || '—'}
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
               </TableBody>
             </Table>
           </div>
         </div>
       </Card>
+
+      {/* Selected chat detail */}
+      {selectedChatId && (
+        <Card className="p-6">
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-semibold">Chat Detail</h2>
+                <p className="text-sm text-muted-foreground mt-1">{selectedChatId}</p>
+              </div>
+              <Button variant="outline" size="sm" onClick={() => setSelectedChatId(null)}>
+                Close
+              </Button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <Card className="p-4 lg:col-span-1">
+                <div className="space-y-3">
+                  <p className="font-medium">Top Questions (this user)</p>
+                  {selectedTopQuestions.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">No questions detected yet.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {selectedTopQuestions.map((q) => (
+                        <div key={q.question} className="flex items-center justify-between gap-3">
+                          <p className="text-sm text-muted-foreground max-w-[260px] truncate" title={q.question}>
+                            {q.question}
+                          </p>
+                          <Badge variant="outline">{q.count}</Badge>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </Card>
+
+              <Card className="p-4 lg:col-span-2">
+                <div className="space-y-3">
+                  <p className="font-medium">Messages</p>
+                  {!selectedMessages ? (
+                    <p className="text-sm text-muted-foreground">Loading…</p>
+                  ) : selectedMessages.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">No messages.</p>
+                  ) : (
+                    <ScrollArea className="h-[360px]">
+                      <div className="space-y-2 pr-4">
+                        {selectedMessages.map((m, idx) => {
+                          const at = m.at ? new Date(m.at) : null
+                          const time = at && !Number.isNaN(at.getTime())
+                            ? `${at.toISOString().slice(0, 10)} ${at.toTimeString().slice(0, 5)}`
+                            : ''
+                          const dir = m.direction || 'system'
+                          return (
+                            <div key={`${idx}-${m.at || ''}`} className="border border-border rounded-md p-3">
+                              <div className="flex items-center justify-between">
+                                <Badge variant={dir === 'user' ? 'default' : 'secondary'}>{dir}</Badge>
+                                <span className="text-xs text-muted-foreground">{time}</span>
+                              </div>
+                              <p className="text-sm mt-2 text-muted-foreground whitespace-pre-wrap">{m.message || ''}</p>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </ScrollArea>
+                  )}
+                </div>
+              </Card>
+            </div>
+          </div>
+        </Card>
+      )}
 
       {/* Stats */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6">

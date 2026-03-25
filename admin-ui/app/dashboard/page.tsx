@@ -49,6 +49,14 @@ type HandoverRate = {
   handoverRate: number
 }
 
+type QuestionsRecap = {
+  sessionsScanned?: number
+  totalUserMessages?: number
+  includedUserMessages?: number
+  uniqueQuestions?: number
+  top?: Array<{ question: string; count: number }>
+}
+
 type ChatMessage = {
   direction?: 'user' | 'bot' | 'agent' | 'system' | string
   message?: string
@@ -69,17 +77,19 @@ export default function DashboardPage() {
   const [engagement, setEngagement] = useState<EngagementSummary | null>(null)
   const [handover, setHandover] = useState<HandoverRate | null>(null)
   const [recentChats, setRecentChats] = useState<ChatListItem[]>([])
+  const [questionsRecap, setQuestionsRecap] = useState<QuestionsRecap | null>(null)
 
   useEffect(() => {
     let cancelled = false
 
     async function load() {
       try {
-        const [statsRes, engagementRes, handoverRes, chatsRes] = await Promise.all([
+        const [statsRes, engagementRes, handoverRes, chatsRes, recapRes] = await Promise.all([
           adminFetchJson<AdminStatsResponse>('/admin/stats'),
           adminFetchJson<EngagementSummary>('/admin/analytics/engagement'),
           adminFetchJson<HandoverRate>('/admin/analytics/handover'),
           adminFetchJson<ChatListItem[]>('/admin/chats?limit=10'),
+          adminFetchJson<QuestionsRecap>('/admin/analytics/questions-recap?top=10'),
         ])
 
         if (cancelled) return
@@ -87,6 +97,7 @@ export default function DashboardPage() {
         setEngagement(engagementRes)
         setHandover(handoverRes)
         setRecentChats(Array.isArray(chatsRes) ? chatsRes : [])
+        setQuestionsRecap(recapRes || null)
       } catch {
         // Keep the UI stable if API/token is not available.
       }
@@ -97,6 +108,11 @@ export default function DashboardPage() {
       cancelled = true
     }
   }, [])
+
+  const topQuestions = useMemo(() => {
+    const top = questionsRecap && Array.isArray(questionsRecap.top) ? questionsRecap.top : []
+    return top.filter((t) => t && typeof t.question === 'string')
+  }, [questionsRecap])
 
   const recentMessages = useMemo(() => {
     return (recentChats || []).map((c) => {
@@ -314,6 +330,47 @@ export default function DashboardPage() {
               </TableBody>
             </Table>
           </div>
+        </div>
+      </Card>
+
+      {/* Frequently Asked Questions */}
+      <Card className="p-6">
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-lg font-semibold">Frequently Asked Questions</h3>
+            <Button variant="ghost" size="sm">View more</Button>
+          </div>
+
+          {topQuestions.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No recap data yet.</p>
+          ) : (
+            <div className="rounded-lg border border-border overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Question</TableHead>
+                    <TableHead className="w-32">Count</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {topQuestions.map((q) => (
+                    <TableRow key={q.question}>
+                      <TableCell className="font-medium max-w-xl truncate" title={q.question}>
+                        {q.question}
+                      </TableCell>
+                      <TableCell className="text-muted-foreground">{q.count}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+
+          {questionsRecap && typeof questionsRecap.sessionsScanned === 'number' && (
+            <p className="text-xs text-muted-foreground">
+              Based on {questionsRecap.sessionsScanned.toLocaleString()} sessions.
+            </p>
+          )}
         </div>
       </Card>
     </div>
