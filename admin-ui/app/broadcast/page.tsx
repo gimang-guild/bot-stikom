@@ -5,6 +5,18 @@ import { Plus, Edit2, Trash2, Clock, CheckCircle } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
 import {
   Table,
   TableBody,
@@ -70,6 +82,12 @@ const fallbackBroadcasts = [
 
 export default function BroadcastPage() {
   const [items, setItems] = useState<BroadcastItem[] | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [formTitle, setFormTitle] = useState('')
+  const [formBody, setFormBody] = useState('')
+  const [formScheduledAt, setFormScheduledAt] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -89,6 +107,53 @@ export default function BroadcastPage() {
       cancelled = true
     }
   }, [])
+
+  async function refresh() {
+    try {
+      const res = await adminFetchJson<BroadcastItem[]>('/admin/broadcast')
+      setItems(Array.isArray(res) ? res : [])
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleCreate() {
+    const title = formTitle.trim()
+    const body = formBody.trim()
+    const scheduledAt = formScheduledAt.trim()
+
+    if (!title || !body) {
+      setError('Title dan Message wajib diisi')
+      return
+    }
+
+    setSaving(true)
+    setError(null)
+    try {
+      await adminFetchJson('/admin/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({
+          title,
+          body,
+          ...(scheduledAt ? { scheduledAt } : {}),
+        }),
+      })
+
+      setAddOpen(false)
+      setFormTitle('')
+      setFormBody('')
+      setFormScheduledAt('')
+      await refresh()
+    } catch (e: any) {
+      const bodyText = e && e.bodyText ? String(e.bodyText) : ''
+      const msg = e && e.status === 403
+        ? 'Forbidden: role kamu tidak punya akses untuk membuat broadcast'
+        : (bodyText || e?.message || 'Gagal membuat broadcast')
+      setError(msg)
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const broadcasts = useMemo(() => {
     if (!items) return fallbackBroadcasts
@@ -152,10 +217,71 @@ export default function BroadcastPage() {
           <h1 className="text-3xl font-bold">Broadcast</h1>
           <p className="text-muted-foreground mt-2">Send messages to multiple users</p>
         </div>
-        <Button className="gap-2">
-          <Plus className="h-4 w-4" />
-          Create Broadcast
-        </Button>
+        <Dialog open={addOpen} onOpenChange={(v) => {
+          setAddOpen(v)
+          if (v) setError(null)
+        }}>
+          <DialogTrigger asChild>
+            <Button className="gap-2">
+              <Plus className="h-4 w-4" />
+              Create Broadcast
+            </Button>
+          </DialogTrigger>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Create Broadcast</DialogTitle>
+              <DialogDescription>Broadcast default ke semua user yang opt-in.</DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="bc-title">Title</Label>
+                <Input
+                  id="bc-title"
+                  value={formTitle}
+                  onChange={(e) => setFormTitle(e.target.value)}
+                  placeholder="contoh: Pengumuman"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="bc-body">Message</Label>
+                <Textarea
+                  id="bc-body"
+                  value={formBody}
+                  onChange={(e) => setFormBody(e.target.value)}
+                  placeholder="Tulis pesan broadcast..."
+                  rows={6}
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="bc-scheduled">Scheduled At (optional)</Label>
+                <Input
+                  id="bc-scheduled"
+                  value={formScheduledAt}
+                  onChange={(e) => setFormScheduledAt(e.target.value)}
+                  placeholder="YYYY-MM-DDTHH:mm:ssZ"
+                />
+              </div>
+
+              {error ? (
+                <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+                  {error}
+                </div>
+              ) : null}
+            </div>
+
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setAddOpen(false)} disabled={saving}>
+                Cancel
+              </Button>
+              <Button onClick={handleCreate} disabled={saving}>
+                {saving ? 'Saving...' : 'Save'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

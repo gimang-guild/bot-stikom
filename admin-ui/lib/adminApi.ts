@@ -65,7 +65,8 @@ export async function adminFetchJson<T = JsonValue>(
 
   if (!res.ok) {
     // If token is missing/expired, force user to login.
-    if ((res.status === 401 || res.status === 403) && typeof window !== 'undefined') {
+    // NOTE: 403 can also mean RBAC forbidden; do not logout on 403.
+    if (res.status === 401 && typeof window !== 'undefined') {
       try {
         window.localStorage.removeItem('admin_token');
       } catch {

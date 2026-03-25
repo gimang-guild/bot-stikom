@@ -5,6 +5,17 @@ import { Plus, Edit2, Trash2, Search } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
 import {
   Table,
   TableBody,
@@ -67,16 +78,27 @@ const fallbackKeywords = [
 export default function KeywordPage() {
   const [query, setQuery] = useState('')
   const [items, setItems] = useState<KeywordReply[] | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [formKeyword, setFormKeyword] = useState('')
+  const [formMatchType, setFormMatchType] = useState('contains')
+  const [formResponse, setFormResponse] = useState('')
+  const [formPriority, setFormPriority] = useState('0')
+
+  async function fetchItems(q: string) {
+    const trimmed = q.trim()
+    const url = trimmed ? `/admin/keywords?q=${encodeURIComponent(trimmed)}` : '/admin/keywords'
+    const res = await adminFetchJson<KeywordReply[]>(url)
+    setItems(Array.isArray(res) ? res : [])
+  }
 
   useEffect(() => {
     let cancelled = false
     const t = window.setTimeout(async () => {
       try {
-        const q = query.trim()
-        const url = q ? `/admin/keywords?q=${encodeURIComponent(q)}` : '/admin/keywords'
-        const res = await adminFetchJson<KeywordReply[]>(url)
+        await fetchItems(query)
         if (cancelled) return
-        setItems(Array.isArray(res) ? res : [])
       } catch {
         // Keep fallback UI on errors.
       }
@@ -87,6 +109,45 @@ export default function KeywordPage() {
       window.clearTimeout(t)
     }
   }, [query])
+
+  async function handleAdd() {
+    const keyword = formKeyword.trim()
+    const matchType = formMatchType.trim()
+    const response = formResponse.trim()
+
+    if (!keyword || !matchType || !response) {
+      setError('Keyword, Match Type, dan Response wajib diisi')
+      return
+    }
+
+    const priorityNum = Number.parseInt(formPriority || '0', 10)
+    const priority = Number.isFinite(priorityNum) ? priorityNum : 0
+
+    setSaving(true)
+    setError(null)
+    try {
+      await adminFetchJson('/admin/keywords', {
+        method: 'POST',
+        body: JSON.stringify({ keyword, matchType, response, priority }),
+      })
+
+      setAddOpen(false)
+      setFormKeyword('')
+      setFormMatchType('contains')
+      setFormResponse('')
+      setFormPriority('0')
+
+      await fetchItems(query)
+    } catch (e: any) {
+      const body = e && e.bodyText ? String(e.bodyText) : ''
+      const msg = e && e.status === 403
+        ? 'Forbidden: role kamu tidak punya akses untuk menambah keyword'
+        : (body || e?.message || 'Gagal menambah keyword')
+      setError(msg)
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const rows = useMemo(() => {
     if (!items) return fallbackKeywords
@@ -109,10 +170,86 @@ export default function KeywordPage() {
           <h1 className="text-3xl font-bold">Keywords</h1>
           <p className="text-muted-foreground mt-2">Manage keywords and their responses</p>
         </div>
-        <Button className="gap-2">
-          <Plus className="h-4 w-4" />
-          Add Keyword
-        </Button>
+        <Dialog open={addOpen} onOpenChange={(v) => {
+          setAddOpen(v)
+          if (v) setError(null)
+        }}>
+          <DialogTrigger asChild>
+            <Button className="gap-2">
+              <Plus className="h-4 w-4" />
+              Add Keyword
+            </Button>
+          </DialogTrigger>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Add Keyword</DialogTitle>
+              <DialogDescription>Tambahkan keyword baru untuk auto-reply.</DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="kw-keyword">Keyword</Label>
+                <Input
+                  id="kw-keyword"
+                  value={formKeyword}
+                  onChange={(e) => setFormKeyword(e.target.value)}
+                  placeholder="contoh: biaya kuliah"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="kw-match">Match Type</Label>
+                <select
+                  id="kw-match"
+                  className="w-full px-3 py-2 border border-border rounded-md bg-background text-foreground"
+                  value={formMatchType}
+                  onChange={(e) => setFormMatchType(e.target.value)}
+                >
+                  <option value="contains">contains</option>
+                  <option value="exact">exact</option>
+                  <option value="starts_with">starts_with</option>
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="kw-response">Response</Label>
+                <Textarea
+                  id="kw-response"
+                  value={formResponse}
+                  onChange={(e) => setFormResponse(e.target.value)}
+                  placeholder="Tulis balasan bot..."
+                  rows={5}
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="kw-priority">Priority</Label>
+                <Input
+                  id="kw-priority"
+                  type="number"
+                  value={formPriority}
+                  onChange={(e) => setFormPriority(e.target.value)}
+                  placeholder="0"
+                />
+              </div>
+
+              {error ? (
+                <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+                  {error}
+                </div>
+              ) : null}
+            </div>
+
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setAddOpen(false)} disabled={saving}>
+                Cancel
+              </Button>
+              <Button onClick={handleAdd} disabled={saving}>
+                {saving ? 'Saving...' : 'Save'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </div>
 
       <Card className="p-6">

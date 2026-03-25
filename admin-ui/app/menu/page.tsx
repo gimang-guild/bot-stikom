@@ -5,6 +5,17 @@ import { Plus, Edit2, Trash2, ChevronRight } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
 import { adminFetchJson } from '@/lib/adminApi'
 
 type MenuItem = {
@@ -66,6 +77,12 @@ const fallbackMenuItems: MenuRow[] = [
 
 export default function MenuPage() {
   const [items, setItems] = useState<MenuItem[] | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [formKey, setFormKey] = useState('')
+  const [formText, setFormText] = useState('')
+  const [formOrder, setFormOrder] = useState('0')
 
   useEffect(() => {
     let cancelled = false
@@ -85,6 +102,50 @@ export default function MenuPage() {
       cancelled = true
     }
   }, [])
+
+  async function refresh() {
+    try {
+      const res = await adminFetchJson<MenuItem[]>('/admin/menu')
+      setItems(Array.isArray(res) ? res : [])
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleAdd() {
+    const key = formKey.trim()
+    const text = formText.trim()
+    const orderNum = Number.parseInt(formOrder || '0', 10)
+    const order = Number.isFinite(orderNum) ? orderNum : 0
+
+    if (!key || !text) {
+      setError('Key dan Text wajib diisi')
+      return
+    }
+
+    setSaving(true)
+    setError(null)
+    try {
+      await adminFetchJson('/admin/menu', {
+        method: 'POST',
+        body: JSON.stringify({ key, text, order, parentId: null }),
+      })
+
+      setAddOpen(false)
+      setFormKey('')
+      setFormText('')
+      setFormOrder('0')
+      await refresh()
+    } catch (e: any) {
+      const body = e && e.bodyText ? String(e.bodyText) : ''
+      const msg = e && e.status === 403
+        ? 'Forbidden: role kamu tidak punya akses untuk menambah menu'
+        : (body || e?.message || 'Gagal menambah menu')
+      setError(msg)
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const menuItems = useMemo<MenuRow[]>(() => {
     if (!items) return fallbackMenuItems
@@ -116,10 +177,69 @@ export default function MenuPage() {
           <h1 className="text-3xl font-bold">Menu</h1>
           <p className="text-muted-foreground mt-2">Configure bot menu structure</p>
         </div>
-        <Button className="gap-2">
-          <Plus className="h-4 w-4" />
-          Add Menu Item
-        </Button>
+        <Dialog open={addOpen} onOpenChange={(v) => {
+          setAddOpen(v)
+          if (v) setError(null)
+        }}>
+          <DialogTrigger asChild>
+            <Button className="gap-2">
+              <Plus className="h-4 w-4" />
+              Add Menu Item
+            </Button>
+          </DialogTrigger>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Add Menu Item</DialogTitle>
+              <DialogDescription>Tambahkan menu top-level baru.</DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="menu-key">Key</Label>
+                <Input
+                  id="menu-key"
+                  value={formKey}
+                  onChange={(e) => setFormKey(e.target.value)}
+                  placeholder="contoh: biaya"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="menu-text">Text</Label>
+                <Input
+                  id="menu-text"
+                  value={formText}
+                  onChange={(e) => setFormText(e.target.value)}
+                  placeholder="contoh: Info Biaya"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="menu-order">Order</Label>
+                <Input
+                  id="menu-order"
+                  type="number"
+                  value={formOrder}
+                  onChange={(e) => setFormOrder(e.target.value)}
+                  placeholder="0"
+                />
+              </div>
+
+              {error ? (
+                <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+                  {error}
+                </div>
+              ) : null}
+            </div>
+
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setAddOpen(false)} disabled={saving}>
+                Cancel
+              </Button>
+              <Button onClick={handleAdd} disabled={saving}>
+                {saving ? 'Saving...' : 'Save'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </div>
 
       <div className="space-y-3">
