@@ -20,6 +20,16 @@ type LoginResponse =
   | { ok: true; token: string; refreshToken?: string; expiresIn?: string }
   | { ok?: false; error?: string }
 
+function getAdminApiBase(): string {
+  try {
+    const raw = window.localStorage.getItem('admin_api_base')
+    const base = raw ? String(raw).trim().replace(/\/$/, '') : ''
+    return base
+  } catch {
+    return ''
+  }
+}
+
 export default function LoginPage() {
   const router = useRouter()
 
@@ -46,7 +56,10 @@ export default function LoginPage() {
     setError(null)
 
     try {
-      const res = await fetch('/auth/login', {
+      const apiBase = getAdminApiBase()
+      const url = apiBase ? `${apiBase}/auth/login` : '/auth/login'
+
+      const res = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -55,11 +68,12 @@ export default function LoginPage() {
         body: JSON.stringify({ username, password }),
       })
 
-      const data: LoginResponse = await res.json().catch(() => ({}))
+      const data: LoginResponse = await res.json().catch(() => ({} as any))
 
       if (!res.ok || !('token' in data) || !data.token) {
-        const msg = ('error' in data && data.error) ? data.error : 'Login failed'
-        setError(msg)
+        const apiMsg = ('error' in data && data.error) ? String(data.error) : ''
+        const msg = apiMsg || (res.status === 401 ? 'Username atau password salah' : `Login gagal (${res.status})`)
+        setError(`${msg}${apiBase ? `\n\nAPI: ${apiBase}` : ''}`)
         return
       }
 
@@ -71,7 +85,9 @@ export default function LoginPage() {
 
       router.replace('/dashboard')
     } catch (err: any) {
-      setError(err?.message || 'Login failed')
+      const apiBase = getAdminApiBase()
+      const msg = err?.message || 'Login failed'
+      setError(`${msg}${apiBase ? `\n\nAPI: ${apiBase}` : ''}`)
     } finally {
       setIsSubmitting(false)
     }
@@ -109,7 +125,7 @@ export default function LoginPage() {
             </div>
 
             {error ? (
-              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
                 {error}
               </div>
             ) : null}

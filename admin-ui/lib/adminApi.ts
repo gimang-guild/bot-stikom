@@ -10,6 +10,17 @@ function getAdminToken(): string | null {
   }
 }
 
+function getAdminApiBase(): string {
+  try {
+    if (typeof window === 'undefined') return '';
+    const raw = window.localStorage.getItem('admin_api_base');
+    const base = raw ? String(raw).trim().replace(/\/$/, '') : '';
+    return base;
+  } catch {
+    return '';
+  }
+}
+
 export class AdminApiError extends Error {
   status: number;
   bodyText?: string;
@@ -27,13 +38,23 @@ export async function adminFetchJson<T = JsonValue>(
   init: RequestInit = {}
 ): Promise<T> {
   const token = getAdminToken();
+  const apiBase = getAdminApiBase();
 
   const headers = new Headers(init.headers || undefined);
   if (!headers.has('Accept')) headers.set('Accept', 'application/json');
   if (!headers.has('Content-Type') && init.body) headers.set('Content-Type', 'application/json');
   if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
 
-  const res = await fetch(path, {
+  const url = (() => {
+    if (!apiBase) return path;
+    // If a full URL is provided, keep it as-is.
+    if (/^https?:\/\//i.test(path)) return path;
+    // Ensure we build a valid URL whether `path` starts with '/' or not.
+    const p = path.startsWith('/') ? path : `/${path}`;
+    return `${apiBase}${p}`;
+  })();
+
+  const res = await fetch(url, {
     ...init,
     headers,
   });
