@@ -51,7 +51,8 @@ app.use(helmet({
     directives: {
       defaultSrc: ["'self'"],
       // Admin panel uses inline JS (onclick, inline <script> blocks).
-      scriptSrc: ["'self'", "'unsafe-inline'"],
+      // v0 admin UI also loads Lucide UMD from unpkg.
+      scriptSrc: ["'self'", "'unsafe-inline'", 'https://unpkg.com'],
       scriptSrcAttr: ["'self'", "'unsafe-inline'"], // Allow inline event handlers (onclick, etc)
       // Admin panel uses Google Fonts + FontAwesome CDN.
       styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdnjs.cloudflare.com'],
@@ -96,9 +97,32 @@ app.use(express.json({
 const projectRoot = path.join(__dirname, '..');
 const adminPanelPath = path.join(projectRoot, 'admin-panel.html');
 const adminPanelCssPath = path.join(projectRoot, 'admin-panel.css');
+const adminPanelJsPath = path.join(projectRoot, 'admin-panel.js');
+
+const legacyAdminPanelPath = path.join(projectRoot, 'admin-panel-legacy.html');
+const legacyAdminPanelCssPath = path.join(projectRoot, 'admin-panel-legacy.css');
 
 app.get('/', (req, res) => {
   res.sendFile(adminPanelPath);
+});
+
+// v0 UI uses sidebar links like /dashboard, /keyword, etc.
+// For now they all serve the same static HTML shell.
+[
+  '/dashboard',
+  '/keyword',
+  '/menu',
+  '/setting',
+  '/broadcast',
+  '/live-chat',
+  '/history',
+  '/training-data',
+  '/whatsapp',
+  '/testing'
+].forEach((routePath) => {
+  app.get(routePath, (req, res) => {
+    res.sendFile(adminPanelPath);
+  });
 });
 
 app.get('/admin-panel.html', (req, res) => {
@@ -107,6 +131,23 @@ app.get('/admin-panel.html', (req, res) => {
 
 app.get('/admin-panel.css', (req, res) => {
   res.sendFile(adminPanelCssPath);
+});
+
+app.get('/admin-panel.js', (req, res) => {
+  res.sendFile(adminPanelJsPath);
+});
+
+// Legacy admin panel (previous inline SPA)
+app.get('/legacy-admin', (req, res) => {
+  res.sendFile(legacyAdminPanelPath);
+});
+
+app.get('/admin-panel-legacy.html', (req, res) => {
+  res.sendFile(legacyAdminPanelPath);
+});
+
+app.get('/admin-panel-legacy.css', (req, res) => {
+  res.sendFile(legacyAdminPanelCssPath);
 });
 
 // 3. Global rate limit (apply ke semua request)
