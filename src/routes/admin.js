@@ -84,11 +84,12 @@ module.exports = function (provider) {
       const method = String(req.method || 'GET').toUpperCase();
 
       const allowed =
+        (method === 'GET' && path === '/me') ||
         (method === 'GET' && path === '/stats') ||
         (method === 'GET' && path === '/docs') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
-        (method === 'POST' && (path === '/training/upload' || path === '/training/upload-bulk' || path === '/training/manual' || path === '/training/url'));
+        (method === 'POST' && (path === '/training/upload' || path === '/training/upload-bulk' || path === '/training/manual' || path === '/training/url' || path === '/rag/query'));
 
       if (allowed) return next();
 
@@ -99,6 +100,24 @@ module.exports = function (provider) {
     } catch (err) {
       return next(err);
     }
+  });
+
+  // Current admin identity (from JWT)
+  router.get('/me', async (req, res) => {
+    const u = req.user || {};
+    const role = u.role ? String(u.role) : null;
+    const divisionKey = roleToDivisionKey(role);
+
+    res.send({
+      ok: true,
+      user: {
+        adminId: u.adminId || null,
+        username: u.username || null,
+        displayName: u.displayName || null,
+        role,
+        divisionKey
+      }
+    });
   });
 
   // Admin docs (markdown)

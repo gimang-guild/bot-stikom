@@ -5,6 +5,7 @@ import './globals.css'
 import { Sidebar } from '@/components/sidebar'
 import { Header } from '@/components/header'
 import { ThemeProvider } from '@/components/theme-provider'
+import { RoleGuard } from '@/components/role-guard'
 
 const _geist = Geist({ subsets: ["latin"] });
 const _geistMono = Geist_Mono({ subsets: ["latin"] });
@@ -41,6 +42,7 @@ export default function RootLayout({
     <html lang="en" suppressHydrationWarning>
       <body className="font-sans antialiased">
         <ThemeProvider attribute="class" defaultTheme="dark" enableSystem={false} disableTransitionOnChange>
+          <RoleGuard />
           <Sidebar />
           <Header />
           <main className="ml-64 pt-16 min-h-screen bg-background">

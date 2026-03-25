@@ -3,6 +3,7 @@
 import { Bell, Moon, Search, Sun, User } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { useTheme } from 'next-themes'
+import { getAdminIdentity, initialsFromName } from '@/lib/adminIdentity'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import {
@@ -20,6 +21,11 @@ export function Header() {
   const { resolvedTheme, setTheme } = useTheme()
 
   const isDark = resolvedTheme === 'dark'
+
+  const ident = getAdminIdentity()
+  const displayName = (ident && (ident.displayName || ident.username)) ? String(ident.displayName || ident.username) : 'User'
+  const role = ident && ident.role ? String(ident.role) : null
+  const avatarText = initialsFromName(displayName)
 
   function handleLogout() {
     try {
@@ -61,7 +67,7 @@ export function Header() {
               >
                 <Avatar className="h-8 w-8">
                   <AvatarFallback className="bg-primary text-primary-foreground">
-                    AD
+                    {avatarText}
                   </AvatarFallback>
                 </Avatar>
               </Button>
@@ -69,9 +75,9 @@ export function Header() {
             <DropdownMenuContent align="end" className="w-56">
               <DropdownMenuLabel className="font-normal">
                 <div className="flex flex-col space-y-1">
-                  <p className="text-sm font-medium leading-none">Admin User</p>
+                  <p className="text-sm font-medium leading-none">{displayName}</p>
                   <p className="text-xs leading-none text-muted-foreground">
-                    admin@whatsappbot.com
+                    {role ? `Role: ${role}` : ' '}
                   </p>
                 </div>
               </DropdownMenuLabel>
