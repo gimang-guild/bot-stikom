@@ -70,6 +70,9 @@ export default function TrainingDataPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [isUploading, setIsUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [page, setPage] = useState(0)
+
+  const PAGE_SIZE = 5
 
   useEffect(() => {
     let cancelled = false
@@ -157,6 +160,22 @@ export default function TrainingDataPage() {
       }
     })
   }, [items])
+
+  const totalRows = rows.length
+  const totalPages = Math.max(1, Math.ceil(totalRows / PAGE_SIZE))
+
+  useEffect(() => {
+    // Keep page in-range when rows change.
+    setPage((p) => {
+      const maxPage = Math.max(0, totalPages - 1)
+      return Math.min(Math.max(0, p), maxPage)
+    })
+  }, [totalPages])
+
+  const pagedRows = useMemo(() => {
+    const start = page * PAGE_SIZE
+    return rows.slice(start, start + PAGE_SIZE)
+  }, [rows, page])
 
   const stats = useMemo(() => {
     const total = rows.length
@@ -256,7 +275,7 @@ export default function TrainingDataPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {rows.map((data) => (
+                {pagedRows.map((data) => (
                   <TableRow key={data.id}>
                     <TableCell className="font-medium">{data.name}</TableCell>
                     <TableCell className="text-muted-foreground">{(data as any).source || '—'}</TableCell>
@@ -295,6 +314,27 @@ export default function TrainingDataPage() {
               </TableBody>
             </Table>
           </div>
+
+          {rows.length > PAGE_SIZE ? (
+            <div className="flex items-center justify-end gap-2 pt-4">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={page <= 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+              >
+                Previous
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={page >= totalPages - 1}
+                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+              >
+                Next
+              </Button>
+            </div>
+          ) : null}
         </div>
       </Card>
 
