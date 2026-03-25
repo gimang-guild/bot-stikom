@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Upload, Trash2, Plus, CheckCircle, AlertCircle } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -67,6 +67,9 @@ const fallbackTrainingData = [
 
 export default function TrainingDataPage() {
   const [items, setItems] = useState<TrainingItem[] | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [isUploading, setIsUploading] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -86,6 +89,47 @@ export default function TrainingDataPage() {
       cancelled = true
     }
   }, [])
+
+  async function refresh() {
+    try {
+      const res = await adminFetchJson<TrainingItem[]>('/admin/training')
+      setItems(Array.isArray(res) ? res : [])
+    } catch {
+      // ignore
+    }
+  }
+
+  async function uploadFiles(files: FileList) {
+    const list = Array.from(files || [])
+    if (!list.length) return
+
+    setIsUploading(true)
+    setUploadError(null)
+
+    try {
+      if (list.length === 1) {
+        const fd = new FormData()
+        fd.append('file', list[0])
+        await adminFetchJson('/admin/training/upload', { method: 'POST', body: fd })
+      } else {
+        const fd = new FormData()
+        for (const f of list) fd.append('files', f)
+        await adminFetchJson('/admin/training/upload-bulk', { method: 'POST', body: fd })
+      }
+
+      await refresh()
+    } catch (e: any) {
+      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Upload failed')
+      setUploadError(msg)
+    } finally {
+      setIsUploading(false)
+      try {
+        if (fileInputRef.current) fileInputRef.current.value = ''
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   const rows = useMemo(() => {
     if (!items) return fallbackTrainingData
@@ -144,9 +188,27 @@ export default function TrainingDataPage() {
             Drag and drop your CSV or JSON file here, or click to browse
           </p>
           <div className="flex gap-3 justify-center">
-            <Button>Browse Files</Button>
+            <Button
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isUploading}
+            >
+              {isUploading ? 'Uploading...' : 'Browse Files'}
+            </Button>
             <Button variant="outline">Learn Format</Button>
           </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) void uploadFiles(e.target.files)
+            }}
+          />
+
+          {uploadError ? (
+            <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
+          ) : null}
         </div>
       </Card>
 

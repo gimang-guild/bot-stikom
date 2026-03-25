@@ -42,7 +42,11 @@ export async function adminFetchJson<T = JsonValue>(
 
   const headers = new Headers(init.headers || undefined);
   if (!headers.has('Accept')) headers.set('Accept', 'application/json');
-  if (!headers.has('Content-Type') && init.body) headers.set('Content-Type', 'application/json');
+  // Only set JSON Content-Type when we're actually sending JSON.
+  // For FormData uploads, browser must set multipart boundary.
+  const bodyAny: any = init.body as any;
+  const isFormData = typeof FormData !== 'undefined' && bodyAny instanceof FormData;
+  if (!headers.has('Content-Type') && init.body && !isFormData) headers.set('Content-Type', 'application/json');
   if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
 
   const url = (() => {

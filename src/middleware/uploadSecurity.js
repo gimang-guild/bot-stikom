@@ -12,6 +12,10 @@ const ALLOWED_FILE_TYPES = (process.env.ALLOWED_FILE_TYPES || 'txt,pdf,csv,docx,
 // Bisa dioverride via env MAX_FILE_SIZE (bytes)
 const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE || String(15 * 1024 * 1024), 10); // 15MB
 
+// Max files for bulk upload (default 10)
+// Bisa dioverride via env MAX_BULK_FILES
+const MAX_BULK_FILES = parseInt(process.env.MAX_BULK_FILES || '10', 10);
+
 // Mime types mapping untuk validation
 const MIME_TYPES = {
   'txt': 'text/plain',
@@ -138,17 +142,24 @@ const fileFilter = (req, file, cb) => {
   }
 };
 
-// Create multer instance dengan security config
-const upload = multer({
-  storage: storage,
-  fileFilter: fileFilter,
-  limits: {
-    fileSize: MAX_FILE_SIZE,
-    files: 1,
-    parts: 2,
-    fields: 10
-  }
-});
+function createUploadWithLimits({ maxFiles }) {
+  const files = Number.isFinite(maxFiles) ? Math.max(1, Math.floor(maxFiles)) : 1;
+  return multer({
+    storage: storage,
+    fileFilter: fileFilter,
+    limits: {
+      fileSize: MAX_FILE_SIZE,
+      files,
+      // parts must be >= files + fields + some overhead
+      parts: Math.max(files + 12, 20),
+      fields: 10,
+    },
+  });
+}
+
+// Create multer instances dengan security config
+const upload = createUploadWithLimits({ maxFiles: 1 });
+const uploadBulk = createUploadWithLimits({ maxFiles: MAX_BULK_FILES });
 
 // Middleware: validate upload request SEBELUM multer process
 function validateUploadRequest(req, res, next) {
@@ -186,6 +197,25 @@ function handleUploadResponse(req, res, next) {
   next();
 }
 
+function handleUploadResponseMultiple(req, res, next) {
+  const files = Array.isArray(req.files) ? req.files : [];
+
+  if (!files.length) {
+    logger.error('[Upload] No files in request');
+    return res.status(400).send({ error: 'No files uploaded' });
+  }
+
+  req.uploadInfos = files.map((f) => ({
+    originalname: f.originalname,
+    filename: f.filename,
+    size: f.size,
+    mimetype: f.mimetype,
+    path: f.path,
+  }));
+
+  next();
+}
+
 // Cleanup uploaded file jika ada error
 async function cleanupUploadedFile(filePath) {
   try {
@@ -200,13 +230,16 @@ async function cleanupUploadedFile(filePath) {
 
 module.exports = {
   upload,
+  uploadBulk,
   validateUploadRequest,
   handleUploadResponse,
+  handleUploadResponseMultiple,
   handleMulterError,
   cleanupUploadedFile,
   sanitizeFilename,
   getFileExtension,
   validateFileType,
   MAX_FILE_SIZE,
+  MAX_BULK_FILES,
   ALLOWED_FILE_TYPES
 };

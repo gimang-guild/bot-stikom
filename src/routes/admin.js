@@ -4,8 +4,10 @@ const logger = require('../logger');
 const { logAdminAction } = require('../middleware/adminAudit');
 const { 
   upload, 
+  uploadBulk,
   validateUploadRequest, 
   handleUploadResponse, 
+  handleUploadResponseMultiple,
   handleMulterError, 
   cleanupUploadedFile,
   MAX_FILE_SIZE
@@ -86,7 +88,7 @@ module.exports = function (provider) {
         (method === 'GET' && path === '/docs') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
-        (method === 'POST' && (path === '/training/upload' || path === '/training/manual' || path === '/training/url'));
+        (method === 'POST' && (path === '/training/upload' || path === '/training/upload-bulk' || path === '/training/manual' || path === '/training/url'));
 
       if (allowed) return next();
 
@@ -829,6 +831,95 @@ router.post(
         ]
       });
     }
+  }
+);
+
+// Bulk upload: multiple files in one request
+// Field name: files
+router.post(
+  '/training/upload-bulk',
+  validateUploadRequest,
+  uploadBulk.array('files'),
+  handleMulterError,
+  handleUploadResponseMultiple,
+  async (req, res) => {
+    const uploadInfos = Array.isArray(req.uploadInfos) ? req.uploadInfos : [];
+    if (!uploadInfos.length) return res.status(400).send({ error: 'Files wajib diunggah' });
+
+    // Division: use role-based default; allow admin to override via query param.
+    let divisionKey = roleToDivisionKey(req.user && req.user.role);
+    if (!divisionKey) {
+      divisionKey = normalizeDivisionKey(req.query && req.query.divisionKey);
+    }
+
+    const uploaderId = await resolveUploaderId(req);
+
+    const results = [];
+
+    for (const info of uploadInfos) {
+      const uploadedPath = info && info.path ? info.path : null;
+      try {
+        if (!uploadedPath) {
+          results.push({ ok: false, filename: info && info.originalname ? info.originalname : null, error: 'Missing uploaded file path' });
+          continue;
+        }
+
+        const parsed = await FileParser.parseAndStoreFile(
+          uploadedPath,
+          info.originalname,
+          uploaderId,
+          divisionKey
+        );
+
+        if (!parsed.success) {
+          await cleanupUploadedFile(uploadedPath);
+          results.push({
+            ok: false,
+            filename: info.originalname,
+            error: parsed.error,
+            errorCode: parsed.errorCode || 'PARSE_ERROR',
+          });
+          continue;
+        }
+
+        results.push({
+          ok: true,
+          trainingDataId: parsed.trainingDataId,
+          filename: info.originalname,
+          fileSize: info.size,
+          contentPreview: parsed.content.substring(0, 200) + '...',
+        });
+
+        // Trigger RAG ingestion in background (do not block response)
+        setImmediate(async () => {
+          try {
+            await ingestTrainingData(parsed.trainingDataId, parsed.content, 'upload', {
+              divisionKey,
+              filename: info.originalname,
+              uploadedById: uploaderId,
+            });
+          } catch (err) {
+            console.error('[RAG] Ingestion failed (bulk):', err && err.message ? err.message : String(err));
+          }
+        });
+      } catch (err) {
+        if (uploadedPath) await cleanupUploadedFile(uploadedPath);
+        results.push({
+          ok: false,
+          filename: info && info.originalname ? info.originalname : null,
+          error: err && err.message ? err.message : String(err),
+          errorCode: err && err.code ? err.code : 'UNKNOWN_ERROR',
+        });
+      }
+    }
+
+    const okCount = results.filter((r) => r && r.ok).length;
+    res.status(okCount ? 201 : 400).send({
+      ok: okCount > 0,
+      count: results.length,
+      okCount,
+      results,
+    });
   }
 );
 
