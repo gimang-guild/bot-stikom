@@ -751,11 +751,13 @@ router.post(
         divisionKey = normalizeDivisionKey(req.query && req.query.divisionKey);
       }
 
+      const uploaderId = await resolveUploaderId(req);
+
       // Parse file
       const result = await FileParser.parseAndStoreFile(
         uploadedPath,
         req.uploadInfo.originalname,
-        req.user && req.user.adminId ? req.user.adminId : null,
+        uploaderId,
         divisionKey
       );
       
@@ -805,7 +807,7 @@ router.post(
           const ing = await ingestTrainingData(result.trainingDataId, result.content, 'upload', {
             divisionKey,
             filename: req.uploadInfo.originalname,
-            uploadedById: (req.user && req.user.adminId) ? req.user.adminId : null
+            uploadedById: uploaderId
           });
           console.log('[RAG] Ingestion result:', ing);
         } catch (err) {
