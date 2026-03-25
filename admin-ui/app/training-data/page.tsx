@@ -295,36 +295,55 @@ export default function TrainingDataPage() {
           <h1 className="text-3xl font-bold">Training Data</h1>
           <p className="text-muted-foreground mt-2">Manage and upload training datasets</p>
         </div>
-        {canUpload ? (
-          <Button className="gap-2" onClick={() => fileInputRef.current?.click()} disabled={isUploading}>
-            <Upload className="h-4 w-4" />
-            Upload Dataset
-          </Button>
-        ) : null}
+        <Button
+          className="gap-2"
+          onClick={() => {
+            if (!canUpload) return
+            fileInputRef.current?.click()
+          }}
+          disabled={isUploading || !canUpload}
+          title={!canUpload ? 'Hanya admin yang bisa upload' : undefined}
+        >
+          <Upload className="h-4 w-4" />
+          Upload Dataset
+        </Button>
       </div>
 
-      {canUpload ? (
-        <Card className="p-12 border-2 border-dashed">
-          <div className="text-center">
-            <Upload className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
+      <Card className="p-12 border-2 border-dashed">
+        <div className="text-center">
+          <Upload className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
+          <div className="flex items-center justify-center gap-2">
             <h3 className="text-lg font-semibold mb-2">Upload Training Data</h3>
-            <p className="text-muted-foreground mb-6">
-              Drag and drop your CSV or JSON file here, or click to browse
-            </p>
-            <div className="flex gap-3 justify-center">
-              <Button
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isUploading}
-              >
-                {isUploading ? 'Uploading...' : 'Browse Files'}
-              </Button>
-              <Button variant="outline">Learn Format</Button>
-            </div>
-            {selectedFiles.length ? (
-              <p className="mt-3 text-xs text-muted-foreground">
-                Selected: {selectedFiles.join(', ')}
-              </p>
+            {!canUpload ? (
+              <Badge variant="secondary" className="mb-2">Admin only</Badge>
             ) : null}
+          </div>
+          <p className="text-muted-foreground mb-6">
+            {!canUpload
+              ? 'Akun ini tidak punya izin upload. Minta admin untuk upload atau ubah role akun.'
+              : 'Drag and drop your CSV or JSON file here, or click to browse'}
+          </p>
+          <div className="flex gap-3 justify-center">
+            <Button
+              onClick={() => {
+                if (!canUpload) return
+                fileInputRef.current?.click()
+              }}
+              disabled={isUploading || !canUpload}
+              title={!canUpload ? 'Hanya admin yang bisa upload' : undefined}
+            >
+              {isUploading ? 'Uploading...' : 'Browse Files'}
+            </Button>
+            <Button variant="outline" disabled={!canUpload} title={!canUpload ? 'Hanya admin yang bisa upload' : undefined}>
+              Learn Format
+            </Button>
+          </div>
+          {selectedFiles.length ? (
+            <p className="mt-3 text-xs text-muted-foreground">
+              Selected: {selectedFiles.join(', ')}
+            </p>
+          ) : null}
+          {canUpload ? (
             <input
               ref={fileInputRef}
               type="file"
@@ -337,31 +356,31 @@ export default function TrainingDataPage() {
                 }
               }}
             />
+          ) : null}
 
-            {uploadError ? (
-              <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
-            ) : null}
+          {uploadError ? (
+            <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
+          ) : null}
 
-            {lastUploadResults && lastUploadResults.length ? (
-              <div className="mt-4 text-left mx-auto max-w-xl">
-                <p className="text-xs font-medium mb-2">Upload results</p>
-                <div className="space-y-2">
-                  {lastUploadResults.map((r, idx) => (
-                    <div key={`${r.filename}-${idx}`} className="flex items-center justify-between gap-3">
-                      <span className="text-xs text-muted-foreground truncate" title={r.filename}>
-                        {r.filename}
-                      </span>
-                      <Badge variant={r.ok ? 'default' : 'secondary'} className="shrink-0">
-                        {r.ok ? 'OK' : 'FAILED'}
-                      </Badge>
-                    </div>
-                  ))}
-                </div>
+          {lastUploadResults && lastUploadResults.length ? (
+            <div className="mt-4 text-left mx-auto max-w-xl">
+              <p className="text-xs font-medium mb-2">Upload results</p>
+              <div className="space-y-2">
+                {lastUploadResults.map((r, idx) => (
+                  <div key={`${r.filename}-${idx}`} className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-muted-foreground truncate" title={r.filename}>
+                      {r.filename}
+                    </span>
+                    <Badge variant={r.ok ? 'default' : 'secondary'} className="shrink-0">
+                      {r.ok ? 'OK' : 'FAILED'}
+                    </Badge>
+                  </div>
+                ))}
               </div>
-            ) : null}
-          </div>
-        </Card>
-      ) : null}
+            </div>
+          ) : null}
+        </div>
+      </Card>
 
       {/* Test RAG */}
       <Card className="p-6">
