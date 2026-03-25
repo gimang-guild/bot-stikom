@@ -3,13 +3,55 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>WhatsApp Bot - Admin Panel</title>
+  <title>WhatsApp Bot Admin</title>
   <!-- Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <!-- Icons -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" integrity="sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==" crossorigin="anonymous" referrerpolicy="no-referrer" />
+
+  <!-- Local Tailwind build (generated via Tailwind v4 CLI) -->
+  <link rel="stylesheet" href="/admin-panel.css">
+  <style>
+    :root {
+      --background: 0 0% 100%;
+      --foreground: 222.2 84% 4.9%;
+      --card: 0 0% 100%;
+      --card-foreground: 222.2 84% 4.9%;
+      --popover: 0 0% 100%;
+      --popover-foreground: 222.2 84% 4.9%;
+      --primary: 222.2 47.4% 11.2%;
+      --primary-foreground: 210 40% 98%;
+      --secondary: 210 40% 96.1%;
+      --secondary-foreground: 222.2 47.4% 11.2%;
+      --muted: 210 40% 96.1%;
+      --muted-foreground: 215.4 16.3% 46.9%;
+      --accent: 210 40% 96.1%;
+      --accent-foreground: 222.2 47.4% 11.2%;
+      --destructive: 0 84.2% 60.2%;
+      --destructive-foreground: 210 40% 98%;
+      --border: 214.3 31.8% 91.4%;
+      --input: 214.3 31.8% 91.4%;
+      --ring: 222.2 84% 4.9%;
+    }
+
+    /* Keep existing logic/CSS, but override page layout to match v0 shell. */
+    body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background: hsl(var(--background));
+      color: hsl(var(--foreground));
+      display: block;
+    }
+
+    /* Sidebar nav state: use JS toggled .active class */
+    .tab-btn.active {
+      background-color: hsl(var(--primary));
+      color: hsl(var(--primary-foreground));
+    }
+  </style>
   <style>
     * {
       margin: 0;
@@ -146,32 +188,11 @@
     }
 
     .tab-btn {
-      padding: 9px 18px;
+      /* NOTE: sidebar buttons are styled with Tailwind utility classes.
+         Keep this selector minimal to avoid overriding those utilities. */
       border: none;
       background: transparent;
-      color: #4b5563;
-      border-radius: 999px;
       cursor: pointer;
-      font-weight: 500;
-      font-size: 0.92em;
-      transition: background 0.22s ease, color 0.22s ease, box-shadow 0.22s ease, transform 0.12s ease;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .tab-btn.active {
-      background: radial-gradient(circle at top left, #4f46e5, #0f172a);
-      color: #f9fafb;
-      box-shadow: 0 12px 30px rgba(79, 70, 229, 0.4);
-      transform: translateY(-1px);
-    }
-
-    .tab-btn:hover:not(.active) {
-      background: rgba(148, 163, 184, 0.16);
-      color: #111827;
-      box-shadow: 0 8px 18px rgba(148, 163, 184, 0.35);
-      transform: translateY(-1px);
     }
 
     .tab-content {
@@ -898,54 +919,190 @@
       background: #ffffff;
       border-color: #9ca3af;
     }
+
+    /* v0 shell overrides (must be last to beat legacy styles) */
+    body {
+      background: hsl(var(--background)) !important;
+      color: hsl(var(--foreground)) !important;
+      display: block !important;
+      align-items: initial !important;
+      justify-content: initial !important;
+    }
+
+    .tab-btn.active {
+      background-color: hsl(var(--primary)) !important;
+      color: hsl(var(--primary-foreground)) !important;
+    }
   </style>
 </head>
-<body>
-  <div class="container">
-    <header>
-      <div class="header-left">
-        <div class="header-eyebrow">Dashboard 2026</div>
-        <h1>WhatsApp Bot Admin</h1>
-        <p>Kelola keywords, training data, broadcast, dan integrasi WhatsApp dari satu tempat.</p>
-      </div>
-      <div class="header-right">
-        <div class="header-user">
-          <div class="header-avatar" id="headerAvatar">AD</div>
-          <div class="header-user-info">
-            <span class="header-user-name" id="headerUserName">Admin</span>
-            <span class="header-user-role" id="headerUserRole">WhatsApp Automation</span>
-          </div>
-        </div>
-      </div>
-    </header>
-    <div class="layout">
-      <aside class="sidebar">
-        <div class="sidebar-brand">
-          <div class="sidebar-avatar">💬</div>
-          <div class="sidebar-user">
-            <div class="sidebar-title">WhatsApp Bot</div>
-            <div class="sidebar-subtitle">Automation Console</div>
-          </div>
-        </div>
-        <div class="tabs">
-          <div class="tabs-group">
-            <button class="tab-btn active" data-tab="analytics" onclick="switchTab('analytics')">📊 <span class="label">Dashboard</span></button>
-            <button class="tab-btn" data-tab="keywords" onclick="switchTab('keywords')">📝 <span class="label">Keywords</span></button>
-            <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')">⚙️ <span class="label">Settings</span></button>
-            <button class="tab-btn" data-tab="menu" onclick="switchTab('menu')">📋 <span class="label">Menu</span></button>
-            <button class="tab-btn" data-tab="broadcast" onclick="switchTab('broadcast')">📢 <span class="label">Broadcast</span></button>
-            <button class="tab-btn" data-tab="livechat" onclick="switchTab('livechat')">👥 <span class="label">Live Chat</span></button>
-            <button class="tab-btn" data-tab="history" onclick="switchTab('history')">🕘 <span class="label">Histori</span></button>
-            <button class="tab-btn" data-tab="training" onclick="switchTab('training')">📚 <span class="label">Training Data</span></button>
-            <button class="tab-btn" data-tab="whatsapp" onclick="switchTab('whatsapp')">💬 <span class="label">WhatsApp</span></button>
-            <button class="tab-btn" data-tab="test" onclick="switchTab('test')">🧪 <span class="label">Testing</span></button>
-            <button class="tab-btn" data-tab="docs" onclick="switchTab('docs'); loadDocs();">📖 <span class="label">Docs</span></button>
-          </div>
-          <button class="tab-btn tab-logout" onclick="logout(); return false;">🚪 <span class="label">Logout</span></button>
-        </div>
-      </aside>
+<body class="font-sans antialiased">
+  <!-- Sidebar -->
+  <aside class="fixed left-0 top-0 z-40 h-screen w-64 border-r border-border bg-background pt-20">
+    <div class="flex h-full flex-col px-4 py-6">
+      <nav class="flex-1 space-y-2">
+        <button
+          type="button"
+          aria-current="page"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground active"
+          data-tab="analytics"
+          onclick="switchTab('analytics')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">📊</span>
+          <span>Dashboard</span>
+          <span class="absolute right-3">›</span>
+        </button>
 
-      <main class="main-panel">
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="keywords"
+          onclick="switchTab('keywords')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">🔑</span>
+          <span>Keyword</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="menu"
+          onclick="switchTab('menu')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">📋</span>
+          <span>Menu</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="settings"
+          onclick="switchTab('settings')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">⚙️</span>
+          <span>Setting</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="broadcast"
+          onclick="switchTab('broadcast')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">📣</span>
+          <span>Broadcast</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="livechat"
+          onclick="switchTab('livechat')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">💬</span>
+          <span>Live Chat</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="history"
+          onclick="switchTab('history')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">🕘</span>
+          <span>History</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="training"
+          onclick="switchTab('training')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">🗄️</span>
+          <span>Training Data</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="whatsapp"
+          onclick="switchTab('whatsapp')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">📱</span>
+          <span>WhatsApp</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="test"
+          onclick="switchTab('test')"
+        >
+          <span class="h-5 w-5 flex-shrink-0">🧪</span>
+          <span>Testing</span>
+        </button>
+
+        <button
+          type="button"
+          class="tab-btn group relative flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-tab="docs"
+          onclick="switchTab('docs'); loadDocs();"
+        >
+          <span class="h-5 w-5 flex-shrink-0">📖</span>
+          <span>Docs</span>
+        </button>
+      </nav>
+
+      <div class="border-t border-border pt-4">
+        <button
+          type="button"
+          class="tab-btn tab-logout inline-flex w-full items-center justify-start gap-3 rounded-md px-4 py-2 text-sm font-medium text-muted-foreground transition-[color,box-shadow] hover:bg-accent hover:text-foreground"
+          onclick="logout(); return false;"
+        >
+          <span class="h-5 w-5">🚪</span>
+          <span>Logout</span>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Header -->
+  <header class="fixed left-64 right-0 top-0 z-40 border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
+    <div class="flex h-16 items-center justify-between gap-4 px-6">
+      <div class="flex flex-1 items-center gap-4">
+        <div class="relative hidden md:flex flex-1 max-w-md">
+          <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"></i>
+          <input
+            placeholder="Search..."
+            class="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-base shadow-xs transition-[color,box-shadow] outline-none placeholder:text-muted-foreground focus-visible:ring-ring/50 focus-visible:ring-[3px] md:text-sm pl-9 bg-muted border-0"
+          />
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="relative inline-flex items-center justify-center h-9 w-9 rounded-md text-sm font-medium transition-[color,box-shadow] hover:bg-accent hover:text-accent-foreground"
+          aria-label="Notifications"
+        >
+          <i class="fa-regular fa-bell h-5 w-5"></i>
+          <span class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-primary"></span>
+        </button>
+
+        <div class="inline-flex items-center gap-2 rounded-full border border-border bg-background px-3 py-1">
+          <div id="headerAvatar" class="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-primary-foreground text-xs font-semibold">AD</div>
+          <div class="hidden sm:flex flex-col leading-tight">
+            <span id="headerUserName" class="text-sm font-semibold">Admin</span>
+            <span id="headerUserRole" class="text-xs text-muted-foreground">WhatsApp Automation</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main -->
+  <main class="ml-64 pt-16 min-h-screen bg-background">
+    <div class="space-y-8 p-8">
     
 
         <!-- KEYWORDS TAB -->
@@ -1628,9 +1785,9 @@
         <p style="color: #999; text-align: center;">Loading dokumentasi...</p>
       </div>
     </div>
-      </main>
-    </div>
-  </div>
+
+      </div>
+    </main>
 
   <!-- MODAL EDIT KEYWORD -->
   <div id="editKeywordModal" class="modal">
@@ -4640,6 +4797,58 @@
     // Setup scroll buttons once at startup
     setupScrollToBottom('liveChatMessages', 'liveChatScrollBottomBtn');
     setupScrollToBottom('historyMessages', 'historyScrollBottomBtn');
+
+    // --- admin-panel.js snippet (icons + dropdowns) ---
+    (function () {
+      // Prevent double-binding if this script is evaluated more than once.
+      if (window.__adminPanelDropdownsInitialized) return;
+      window.__adminPanelDropdownsInitialized = true;
+
+      function initIcons() {
+        if (window.lucide && typeof window.lucide.createIcons === 'function') {
+          window.lucide.createIcons();
+        }
+      }
+
+      function closeAll(exceptRoot) {
+        const dropdowns = document.querySelectorAll('[data-dropdown]');
+        dropdowns.forEach((root) => {
+          if (exceptRoot && root === exceptRoot) return;
+          const menu = root.querySelector('[data-dropdown-menu]');
+          if (menu) menu.classList.add('hidden');
+        });
+      }
+
+      function initDropdowns() {
+        document.addEventListener('click', (e) => {
+          const target = e.target;
+          if (!(target instanceof HTMLElement)) return;
+
+          const clickedDropdown = target.closest('[data-dropdown]');
+          if (!clickedDropdown) {
+            closeAll();
+            return;
+          }
+
+          const trigger = target.closest('[data-dropdown-trigger]');
+          if (!trigger) return;
+
+          const menu = clickedDropdown.querySelector('[data-dropdown-menu]');
+          if (!menu) return;
+
+          // Toggle this one; close others
+          closeAll(clickedDropdown);
+          menu.classList.toggle('hidden');
+        });
+
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') closeAll();
+        });
+      }
+
+      initIcons();
+      initDropdowns();
+    })();
   </script>
 </body>
 </html>

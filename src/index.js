@@ -50,6 +50,7 @@ app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
+      // Admin panel uses inline JS (onclick, inline <script> blocks).
       scriptSrc: ["'self'", "'unsafe-inline'"],
       scriptSrcAttr: ["'self'", "'unsafe-inline'"], // Allow inline event handlers (onclick, etc)
       // Admin panel uses Google Fonts + FontAwesome CDN.
@@ -94,6 +95,7 @@ app.use(express.json({
 // We only expose the admin panel HTML explicitly.
 const projectRoot = path.join(__dirname, '..');
 const adminPanelPath = path.join(projectRoot, 'admin-panel.html');
+const adminPanelCssPath = path.join(projectRoot, 'admin-panel.css');
 
 app.get('/', (req, res) => {
   res.sendFile(adminPanelPath);
@@ -101,6 +103,10 @@ app.get('/', (req, res) => {
 
 app.get('/admin-panel.html', (req, res) => {
   res.sendFile(adminPanelPath);
+});
+
+app.get('/admin-panel.css', (req, res) => {
+  res.sendFile(adminPanelCssPath);
 });
 
 // 3. Global rate limit (apply ke semua request)
