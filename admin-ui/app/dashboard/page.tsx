@@ -55,6 +55,7 @@ type QuestionsRecap = {
   includedUserMessages?: number
   uniqueQuestions?: number
   top?: Array<{ question: string; count: number }>
+  byDivision?: Record<string, { uniqueQuestions?: number; top?: Array<{ question: string; count: number }> }>
 }
 
 type ChatMessage = {
@@ -119,6 +120,43 @@ export default function DashboardPage() {
   const topQuestions = useMemo(() => {
     const top = questionsRecap && Array.isArray(questionsRecap.top) ? questionsRecap.top : []
     return top.filter((t) => t && typeof t.question === 'string')
+  }, [questionsRecap])
+
+  const questionGroups = useMemo(() => {
+    const byDivision = questionsRecap && questionsRecap.byDivision && typeof questionsRecap.byDivision === 'object'
+      ? questionsRecap.byDivision
+      : null
+
+    if (!byDivision) return [] as Array<{ key: string; title: string; top: Array<{ question: string; count: number }> }>
+
+    const labels: Record<string, string> = {
+      akademik: 'Akademik',
+      keuangan: 'Keuangan',
+      pmb: 'PMB',
+      prodi: 'Program Studi',
+      beasiswa: 'Beasiswa',
+      lainnya: 'Lainnya',
+    }
+    const order = ['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya']
+
+    const keys = Object.keys(byDivision || {}).filter(Boolean)
+    const sortedKeys = keys.sort((a, b) => {
+      const ia = order.indexOf(a)
+      const ib = order.indexOf(b)
+      if (ia === -1 && ib === -1) return a.localeCompare(b)
+      if (ia === -1) return 1
+      if (ib === -1) return -1
+      return ia - ib
+    })
+
+    return sortedKeys.map((k) => {
+      const top = byDivision[k] && Array.isArray(byDivision[k].top) ? byDivision[k].top : []
+      return {
+        key: k,
+        title: labels[k] || k,
+        top: top.filter((t) => t && typeof t.question === 'string'),
+      }
+    })
   }, [questionsRecap])
 
   const recentMessages = useMemo(() => {
@@ -344,7 +382,45 @@ export default function DashboardPage() {
             <Button variant="ghost" size="sm">View more</Button>
           </div>
 
-          {topQuestions.length === 0 ? (
+          {questionGroups.length ? (
+            <div className="space-y-6">
+              {questionGroups.map((g) => (
+                <div key={g.key} className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-sm font-medium">{g.title}</p>
+                    <Badge variant="secondary" className="shrink-0">
+                      {g.top.length} items
+                    </Badge>
+                  </div>
+
+                  {g.top.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">No recap data yet.</p>
+                  ) : (
+                    <div className="rounded-lg border border-border overflow-hidden">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Question</TableHead>
+                            <TableHead className="w-32">Count</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {g.top.map((q) => (
+                            <TableRow key={`${g.key}:${q.question}`}>
+                              <TableCell className="font-medium max-w-xl truncate" title={q.question}>
+                                {q.question}
+                              </TableCell>
+                              <TableCell className="text-muted-foreground">{q.count}</TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : topQuestions.length === 0 ? (
             <p className="text-sm text-muted-foreground">No recap data yet.</p>
           ) : (
             <div className="rounded-lg border border-border overflow-hidden">
