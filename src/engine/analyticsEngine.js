@@ -54,7 +54,7 @@ class AnalyticsEngine {
     if (!t.trim()) return 'lainnya';
 
     // Akademik
-    if (/(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|semester|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang)/.test(t)) {
+    if (/(perwalian|krs\b|khs\b|sks\b|perkuliahan|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas|masuk\s*kuliah)|kalender\s+akademik|nilai|transkrip|semester|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang)/.test(t)) {
       return 'akademik';
     }
 

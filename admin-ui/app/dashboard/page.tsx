@@ -132,7 +132,7 @@ export default function DashboardPage() {
     const labels: Record<string, string> = {
       akademik: 'Akademik',
       keuangan: 'Keuangan',
-      pmb: 'PMB',
+      pmb: 'PMB (Marketing)',
       prodi: 'Program Studi',
       beasiswa: 'Beasiswa',
       lainnya: 'Lainnya',

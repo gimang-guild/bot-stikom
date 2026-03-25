@@ -61,6 +61,9 @@ module.exports = function (provider) {
     const r = String(role || '').toLowerCase().trim();
     if (!r || isAdminRole(r)) return null;
 
+    // Alias: marketing team uses PMB bucket.
+    if (r === 'marketing') return 'pmb';
+
     const allowed = new Set(['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya']);
     return allowed.has(r) ? r : null;
   }
