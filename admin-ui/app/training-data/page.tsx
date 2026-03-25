@@ -16,6 +16,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { adminFetchJson } from '@/lib/adminApi'
+import { getAdminIdentity, isAdminRole } from '@/lib/adminIdentity'
 
 type TrainingItem = {
   id: string
@@ -90,6 +91,10 @@ export default function TrainingDataPage() {
   const [isUploading, setIsUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
+
+  const ident = getAdminIdentity()
+  const role = ident && ident.role ? String(ident.role) : null
+  const canUpload = !!role && isAdminRole(role)
 
   const [ragQuestion, setRagQuestion] = useState('')
   const [ragResult, setRagResult] = useState<any>(null)
@@ -263,44 +268,47 @@ export default function TrainingDataPage() {
           <h1 className="text-3xl font-bold">Training Data</h1>
           <p className="text-muted-foreground mt-2">Manage and upload training datasets</p>
         </div>
-        <Button className="gap-2">
-          <Upload className="h-4 w-4" />
-          Upload Dataset
-        </Button>
+        {canUpload ? (
+          <Button className="gap-2" onClick={() => fileInputRef.current?.click()} disabled={isUploading}>
+            <Upload className="h-4 w-4" />
+            Upload Dataset
+          </Button>
+        ) : null}
       </div>
 
-      {/* Upload Area */}
-      <Card className="p-12 border-2 border-dashed">
-        <div className="text-center">
-          <Upload className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
-          <h3 className="text-lg font-semibold mb-2">Upload Training Data</h3>
-          <p className="text-muted-foreground mb-6">
-            Drag and drop your CSV or JSON file here, or click to browse
-          </p>
-          <div className="flex gap-3 justify-center">
-            <Button
-              onClick={() => fileInputRef.current?.click()}
-              disabled={isUploading}
-            >
-              {isUploading ? 'Uploading...' : 'Browse Files'}
-            </Button>
-            <Button variant="outline">Learn Format</Button>
-          </div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files) void uploadFiles(e.target.files)
-            }}
-          />
+      {canUpload ? (
+        <Card className="p-12 border-2 border-dashed">
+          <div className="text-center">
+            <Upload className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
+            <h3 className="text-lg font-semibold mb-2">Upload Training Data</h3>
+            <p className="text-muted-foreground mb-6">
+              Drag and drop your CSV or JSON file here, or click to browse
+            </p>
+            <div className="flex gap-3 justify-center">
+              <Button
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isUploading}
+              >
+                {isUploading ? 'Uploading...' : 'Browse Files'}
+              </Button>
+              <Button variant="outline">Learn Format</Button>
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) void uploadFiles(e.target.files)
+              }}
+            />
 
-          {uploadError ? (
-            <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
-          ) : null}
-        </div>
-      </Card>
+            {uploadError ? (
+              <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
+            ) : null}
+          </div>
+        </Card>
+      ) : null}
 
       {/* Test RAG */}
       <Card className="p-6">

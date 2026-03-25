@@ -2,7 +2,6 @@
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { useMemo } from 'react'
 import {
   LayoutDashboard,
   KeyRound,
@@ -75,18 +74,13 @@ const navItems = [
 export function Sidebar() {
   const pathname = usePathname()
 
-  const visibleNavItems = useMemo(() => {
-    const ident = getAdminIdentity()
-    const role = ident && ident.role ? String(ident.role) : null
-
-    // If we can't determine role, keep existing UX (show all).
-    if (!role) return navItems
-
-    if (isAdminRole(role)) return navItems
-
-    // Non-admin: only Dashboard + Training Data
-    return navItems.filter((it) => it.href === '/dashboard' || it.href === '/training-data')
-  }, [])
+  const ident = getAdminIdentity()
+  const role = ident && ident.role ? String(ident.role) : null
+  const visibleNavItems = !role
+    ? navItems
+    : (isAdminRole(role)
+      ? navItems
+      : navItems.filter((it) => it.href === '/dashboard' || it.href === '/training-data'))
 
   return (
     <aside className="fixed left-0 top-0 z-40 h-screen w-64 border-r border-border bg-background pt-20">

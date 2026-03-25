@@ -84,7 +84,7 @@ export default function DashboardPage() {
 
     async function load() {
       try {
-        const [statsRes, engagementRes, handoverRes, chatsRes, recapRes] = await Promise.all([
+        const results = await Promise.allSettled([
           adminFetchJson<AdminStatsResponse>('/admin/stats'),
           adminFetchJson<EngagementSummary>('/admin/analytics/engagement'),
           adminFetchJson<HandoverRate>('/admin/analytics/handover'),
@@ -93,11 +93,18 @@ export default function DashboardPage() {
         ])
 
         if (cancelled) return
-        setStats(statsRes)
-        setEngagement(engagementRes)
-        setHandover(handoverRes)
-        setRecentChats(Array.isArray(chatsRes) ? chatsRes : [])
-        setQuestionsRecap(recapRes || null)
+
+        const statsRes = results[0].status === 'fulfilled' ? results[0].value : null
+        const engagementRes = results[1].status === 'fulfilled' ? results[1].value : null
+        const handoverRes = results[2].status === 'fulfilled' ? results[2].value : null
+        const chatsRes = results[3].status === 'fulfilled' ? results[3].value : null
+        const recapRes = results[4].status === 'fulfilled' ? results[4].value : null
+
+        if (statsRes) setStats(statsRes)
+        if (engagementRes) setEngagement(engagementRes)
+        if (handoverRes) setHandover(handoverRes)
+        if (Array.isArray(chatsRes)) setRecentChats(chatsRes)
+        if (recapRes) setQuestionsRecap(recapRes)
       } catch {
         // Keep the UI stable if API/token is not available.
       }
@@ -145,6 +152,10 @@ export default function DashboardPage() {
     ? engagement.activeLastWeek
     : null
 
+  const totalChats = stats && stats.counts && typeof stats.counts.chats === 'number'
+    ? stats.counts.chats
+    : null
+
   const totalBroadcasts = stats && stats.counts && typeof stats.counts.broadcasts === 'number'
     ? stats.counts.broadcasts
     : null
@@ -153,12 +164,12 @@ export default function DashboardPage() {
     ? `${Math.max(0, Math.min(100, 100 - handover.handoverRate)).toFixed(1)}%`
     : '—'
 
-  const messagesReceived = totalSessions !== null ? totalSessions : 1234
+  const messagesReceived = totalSessions !== null ? totalSessions : 0
   const successPct = handover && typeof handover.handoverRate === 'number'
     ? Math.max(0, Math.min(100, 100 - handover.handoverRate))
     : null
-  const successfulResponses = successPct !== null ? Math.round(messagesReceived * (successPct / 100)) : 1215
-  const failedResponses = successPct !== null ? Math.max(0, messagesReceived - successfulResponses) : 19
+  const successfulResponses = successPct !== null ? Math.round(messagesReceived * (successPct / 100)) : 0
+  const failedResponses = successPct !== null ? Math.max(0, messagesReceived - successfulResponses) : 0
 
   return (
     <div className="space-y-8 p-8">
@@ -171,31 +182,23 @@ export default function DashboardPage() {
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
         <StatCard
           title="Total Messages"
-          value={totalSessions !== null ? totalSessions.toLocaleString() : '2,485'}
+          value={totalSessions !== null ? totalSessions.toLocaleString() : '—'}
           icon={MessageSquare}
-          change={{ value: 12, type: 'increase' }}
-          trend="up"
         />
         <StatCard
           title="Active Chats"
-          value={activeLastWeek !== null ? activeLastWeek.toLocaleString() : '124'}
+          value={activeLastWeek !== null ? activeLastWeek.toLocaleString() : (totalChats !== null ? totalChats.toLocaleString() : '—')}
           icon={Users}
-          change={{ value: 8, type: 'increase' }}
-          trend="up"
         />
         <StatCard
           title="Messages Sent"
-          value={totalBroadcasts !== null ? totalBroadcasts.toLocaleString() : '1,847'}
+          value={totalBroadcasts !== null ? totalBroadcasts.toLocaleString() : '—'}
           icon={Send}
-          change={{ value: 5, type: 'decrease' }}
-          trend="down"
         />
         <StatCard
           title="Response Rate"
-          value={responseRate !== '—' ? responseRate : '98.5%'}
+          value={responseRate}
           icon={TrendingUp}
-          change={{ value: 2, type: 'increase' }}
-          trend="up"
         />
       </div>
 
@@ -232,7 +235,7 @@ export default function DashboardPage() {
               <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
                 <div
                   className="h-full bg-green-500"
-                  style={{ width: `${successPct !== null ? successPct : 83.3}%` }}
+                  style={{ width: `${successPct !== null ? successPct : 0}%` }}
                 />
               </div>
             </div>
@@ -248,7 +251,7 @@ export default function DashboardPage() {
               <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
                 <div
                   className="h-full bg-amber-500"
-                  style={{ width: `${successPct !== null ? Math.max(0, 100 - successPct) : 8.7}%` }}
+                  style={{ width: `${successPct !== null ? Math.max(0, 100 - successPct) : 0}%` }}
                 />
               </div>
             </div>

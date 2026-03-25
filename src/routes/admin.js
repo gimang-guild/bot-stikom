@@ -87,9 +87,12 @@ module.exports = function (provider) {
         (method === 'GET' && path === '/me') ||
         (method === 'GET' && path === '/stats') ||
         (method === 'GET' && path === '/docs') ||
+        (method === 'GET' && path === '/chats') ||
+        (method === 'GET' && path === '/analytics/engagement') ||
+        (method === 'GET' && path === '/analytics/handover') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
-        (method === 'POST' && (path === '/training/upload' || path === '/training/upload-bulk' || path === '/training/manual' || path === '/training/url' || path === '/rag/query'));
+        (method === 'POST' && (path === '/rag/query'));
 
       if (allowed) return next();
 
