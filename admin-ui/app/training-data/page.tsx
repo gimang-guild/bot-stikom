@@ -5,6 +5,8 @@ import { Upload, Trash2, Plus, CheckCircle, AlertCircle } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Textarea } from '@/components/ui/textarea'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   Table,
   TableBody,
@@ -28,6 +30,23 @@ type TrainingItem = {
     displayName?: string | null
     role?: string
   } | null
+}
+
+type UploadSingleResponse = {
+  ok?: boolean
+  trainingDataId?: string
+  filename?: string
+  contentPreview?: string
+}
+
+type UploadBulkResponse = {
+  ok?: boolean
+  results?: Array<{
+    ok?: boolean
+    trainingDataId?: string
+    filename?: string
+    contentPreview?: string
+  }>
 }
 
 const fallbackTrainingData = [
@@ -72,6 +91,12 @@ export default function TrainingDataPage() {
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
 
+  const [ragQuestion, setRagQuestion] = useState('')
+  const [ragResult, setRagResult] = useState<any>(null)
+  const [ragError, setRagError] = useState<string | null>(null)
+  const [isRagRunning, setIsRagRunning] = useState(false)
+  const [lastUploaded, setLastUploaded] = useState<{ filename: string; trainingDataId?: string } | null>(null)
+
   const PAGE_SIZE = 5
 
   useEffect(() => {
@@ -102,6 +127,28 @@ export default function TrainingDataPage() {
     }
   }
 
+  async function runRagTest(question: string) {
+    const q = String(question || '').trim()
+    if (!q) return
+
+    setIsRagRunning(true)
+    setRagError(null)
+
+    try {
+      const res = await adminFetchJson('/admin/rag/query', {
+        method: 'POST',
+        body: JSON.stringify({ question: q, topK: 3 }),
+      })
+      setRagResult(res)
+    } catch (e: any) {
+      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'RAG query failed')
+      setRagError(msg)
+      setRagResult(null)
+    } finally {
+      setIsRagRunning(false)
+    }
+  }
+
   async function uploadFiles(files: FileList) {
     const list = Array.from(files || [])
     if (!list.length) return
@@ -110,17 +157,41 @@ export default function TrainingDataPage() {
     setUploadError(null)
 
     try {
+      let uploaded: { filename: string; trainingDataId?: string } | null = null
+
       if (list.length === 1) {
         const fd = new FormData()
         fd.append('file', list[0])
-        await adminFetchJson('/admin/training/upload', { method: 'POST', body: fd })
+        const resp = await adminFetchJson<UploadSingleResponse>('/admin/training/upload', { method: 'POST', body: fd })
+        if (resp && resp.filename) {
+          uploaded = { filename: resp.filename, trainingDataId: resp.trainingDataId }
+        } else {
+          uploaded = { filename: list[0].name }
+        }
       } else {
         const fd = new FormData()
         for (const f of list) fd.append('files', f)
-        await adminFetchJson('/admin/training/upload-bulk', { method: 'POST', body: fd })
+        const resp = await adminFetchJson<UploadBulkResponse>('/admin/training/upload-bulk', { method: 'POST', body: fd })
+        const firstOk = resp && Array.isArray(resp.results)
+          ? resp.results.find((r) => r && r.ok && r.filename)
+          : null
+        if (firstOk && firstOk.filename) {
+          uploaded = { filename: firstOk.filename, trainingDataId: firstOk.trainingDataId }
+        } else {
+          uploaded = { filename: `${list.length} files` }
+        }
       }
 
       await refresh()
+
+      if (uploaded) {
+        setLastUploaded(uploaded)
+        const autoQuestion = uploaded.filename
+          ? `Ringkas isi data training dari file "${uploaded.filename}".`
+          : 'Ringkas isi data training yang baru diupload.'
+        setRagQuestion(autoQuestion)
+        void runRagTest(autoQuestion)
+      }
     } catch (e: any) {
       const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Upload failed')
       setUploadError(msg)
@@ -227,6 +298,77 @@ export default function TrainingDataPage() {
 
           {uploadError ? (
             <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
+          ) : null}
+        </div>
+      </Card>
+
+      {/* Test RAG */}
+      <Card className="p-6">
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Test RAG</h2>
+              <p className="text-sm text-muted-foreground">
+                Otomatis terisi setelah upload, dan bisa dijalankan ulang.
+              </p>
+            </div>
+            {lastUploaded ? (
+              <Badge variant="secondary" className="shrink-0">
+                Last: {lastUploaded.filename}
+              </Badge>
+            ) : null}
+          </div>
+
+          <Textarea
+            placeholder="Tulis pertanyaan untuk test RAG..."
+            value={ragQuestion}
+            onChange={(e) => setRagQuestion(e.target.value)}
+            rows={4}
+          />
+
+          <div className="flex items-center gap-2">
+            <Button
+              onClick={() => void runRagTest(ragQuestion)}
+              disabled={isRagRunning || !ragQuestion.trim()}
+            >
+              {isRagRunning ? 'Running...' : 'Run Test'}
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setRagResult(null)
+                setRagError(null)
+              }}
+              disabled={isRagRunning}
+            >
+              Clear
+            </Button>
+          </div>
+
+          {ragError ? (
+            <p className="text-sm text-destructive whitespace-pre-wrap">{ragError}</p>
+          ) : null}
+
+          {ragResult ? (
+            <div className="rounded-lg border border-border p-4">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm font-medium">Result</p>
+                <Badge variant="outline">
+                  {typeof ragResult?.source === 'string' ? ragResult.source : 'rag'}
+                </Badge>
+              </div>
+              <div className="mt-3">
+                {typeof ragResult?.answer === 'string' && ragResult.answer.trim() ? (
+                  <pre className="text-sm whitespace-pre-wrap">{ragResult.answer}</pre>
+                ) : (
+                  <ScrollArea className="h-40">
+                    <pre className="text-xs whitespace-pre-wrap text-muted-foreground">
+                      {JSON.stringify(ragResult, null, 2)}
+                    </pre>
+                  </ScrollArea>
+                )}
+              </div>
+            </div>
           ) : null}
         </div>
       </Card>

@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { usePathname, useRouter } from 'next/navigation'
+import { usePathname } from 'next/navigation'
 import {
   LayoutDashboard,
   KeyRound,
@@ -14,10 +14,8 @@ import {
   Phone,
   TestTube,
   ChevronRight,
-  LogOut,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { Button } from '@/components/ui/button'
 
 const navItems = [
   {
@@ -74,16 +72,6 @@ const navItems = [
 
 export function Sidebar() {
   const pathname = usePathname()
-  const router = useRouter()
-
-  function handleLogout() {
-    try {
-      window.localStorage.removeItem('admin_token')
-    } catch {
-      // ignore
-    }
-    router.push('/login')
-  }
 
   return (
     <aside className="fixed left-0 top-0 z-40 h-screen w-64 border-r border-border bg-background pt-20">
@@ -113,17 +101,6 @@ export function Sidebar() {
             )
           })}
         </nav>
-
-        <div className="border-t border-border pt-4">
-          <Button
-            variant="ghost"
-            className="w-full justify-start gap-3 text-muted-foreground hover:text-foreground"
-            onClick={handleLogout}
-          >
-            <LogOut className="h-5 w-5" />
-            <span>Logout</span>
-          </Button>
-        </div>
       </div>
     </aside>
   )

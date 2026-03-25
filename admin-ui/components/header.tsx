@@ -1,7 +1,8 @@
 'use client'
 
-import { Bell, Search, User } from 'lucide-react'
+import { Bell, Moon, Search, Sun, User } from 'lucide-react'
 import { useRouter } from 'next/navigation'
+import { useTheme } from 'next-themes'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import {
@@ -16,6 +17,9 @@ import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 
 export function Header() {
   const router = useRouter()
+  const { resolvedTheme, setTheme } = useTheme()
+
+  const isDark = resolvedTheme === 'dark'
 
   function handleLogout() {
     try {
@@ -78,6 +82,19 @@ export function Header() {
               </DropdownMenuItem>
               <DropdownMenuItem>
                 <span>Settings</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={(e) => {
+                  e.preventDefault()
+                  setTheme(isDark ? 'light' : 'dark')
+                }}
+              >
+                {isDark ? (
+                  <Sun className="mr-2 h-4 w-4" />
+                ) : (
+                  <Moon className="mr-2 h-4 w-4" />
+                )}
+                <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem
