@@ -91,6 +91,8 @@ export default function TrainingDataPage() {
   const [isUploading, setIsUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
+  const [selectedFiles, setSelectedFiles] = useState<string[]>([])
+  const [lastUploadResults, setLastUploadResults] = useState<Array<{ ok: boolean; filename: string; trainingDataId?: string }> | null>(null)
 
   const ident = getAdminIdentity()
   const role = ident && ident.role ? String(ident.role) : null
@@ -160,6 +162,7 @@ export default function TrainingDataPage() {
 
     setIsUploading(true)
     setUploadError(null)
+    setLastUploadResults(null)
 
     try {
       let uploaded: { filename: string; trainingDataId?: string } | null = null
@@ -168,6 +171,13 @@ export default function TrainingDataPage() {
         const fd = new FormData()
         fd.append('file', list[0])
         const resp = await adminFetchJson<UploadSingleResponse>('/admin/training/upload', { method: 'POST', body: fd })
+        setLastUploadResults([
+          {
+            ok: true,
+            filename: resp && resp.filename ? resp.filename : list[0].name,
+            trainingDataId: resp && resp.trainingDataId ? resp.trainingDataId : undefined,
+          },
+        ])
         if (resp && resp.filename) {
           uploaded = { filename: resp.filename, trainingDataId: resp.trainingDataId }
         } else {
@@ -177,6 +187,22 @@ export default function TrainingDataPage() {
         const fd = new FormData()
         for (const f of list) fd.append('files', f)
         const resp = await adminFetchJson<UploadBulkResponse>('/admin/training/upload-bulk', { method: 'POST', body: fd })
+
+        const results = resp && Array.isArray(resp.results) ? resp.results : []
+        if (results.length) {
+          setLastUploadResults(
+            results
+              .filter((r): r is NonNullable<typeof r> => !!r)
+              .map((r) => ({
+                ok: !!r.ok,
+                filename: r.filename ? String(r.filename) : '(unknown)',
+                trainingDataId: r.trainingDataId ? String(r.trainingDataId) : undefined,
+              }))
+          )
+        } else {
+          setLastUploadResults(list.map((f) => ({ ok: true, filename: f.name })))
+        }
+
         const firstOk = resp && Array.isArray(resp.results)
           ? resp.results.find((r) => r && r.ok && r.filename)
           : null
@@ -207,6 +233,7 @@ export default function TrainingDataPage() {
       } catch {
         // ignore
       }
+      setSelectedFiles([])
     }
   }
 
@@ -293,18 +320,44 @@ export default function TrainingDataPage() {
               </Button>
               <Button variant="outline">Learn Format</Button>
             </div>
+            {selectedFiles.length ? (
+              <p className="mt-3 text-xs text-muted-foreground">
+                Selected: {selectedFiles.join(', ')}
+              </p>
+            ) : null}
             <input
               ref={fileInputRef}
               type="file"
               multiple
               className="hidden"
               onChange={(e) => {
-                if (e.target.files) void uploadFiles(e.target.files)
+                if (e.target.files) {
+                  setSelectedFiles(Array.from(e.target.files).map((f) => f.name))
+                  void uploadFiles(e.target.files)
+                }
               }}
             />
 
             {uploadError ? (
               <p className="mt-4 text-sm text-destructive whitespace-pre-wrap">{uploadError}</p>
+            ) : null}
+
+            {lastUploadResults && lastUploadResults.length ? (
+              <div className="mt-4 text-left mx-auto max-w-xl">
+                <p className="text-xs font-medium mb-2">Upload results</p>
+                <div className="space-y-2">
+                  {lastUploadResults.map((r, idx) => (
+                    <div key={`${r.filename}-${idx}`} className="flex items-center justify-between gap-3">
+                      <span className="text-xs text-muted-foreground truncate" title={r.filename}>
+                        {r.filename}
+                      </span>
+                      <Badge variant={r.ok ? 'default' : 'secondary'} className="shrink-0">
+                        {r.ok ? 'OK' : 'FAILED'}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
             ) : null}
           </div>
         </Card>
