@@ -218,6 +218,20 @@ const server = app.listen(PORT, async () => {
   await initializeRedis();
 });
 
+// Prevent Node from crashing on unhandled server 'error' events (e.g., EADDRINUSE)
+server.on('error', (err) => {
+  const code = err && err.code ? String(err.code) : 'UNKNOWN';
+
+  if (code === 'EADDRINUSE') {
+    logger.error({ port: PORT }, '[Server] Port already in use (EADDRINUSE). Another instance may be running.');
+    logger.info('[Server] Stop the existing process or set PORT to a different value.');
+    process.exit(1);
+  }
+
+  logger.error({ err }, '[Server] Server error');
+  process.exit(1);
+});
+
 // === Mode development: helper untuk simulasi pesan masuk ===
 // Endpoint: POST /_simulate  { chatId, text }
 // - Memudahkan pengujian tanpa integrasi WhatsApp nyata.

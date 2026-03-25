@@ -2313,7 +2313,33 @@ module.exports = function (provider) {
       logger.error({ err }, '[ProviderRoute] sendBotMessage failed');
       // Record attempt in chat log so operator can see the bot tried to reply
       try {
-        await appendChatMessage(chatId, 'bot', `(failed to send): ${outboundText}`);
+        let reason = '';
+        try {
+          const msg = err && err.message ? String(err.message) : '';
+          // If upstream throws JSON stringified errors, extract the most useful bits.
+          let parsed = null;
+          try { parsed = msg ? JSON.parse(msg) : null; } catch { parsed = null; }
+
+          if (parsed && typeof parsed === 'object') {
+            const status = parsed.status ? String(parsed.status) : '';
+            const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : null;
+            const bodyErr = body && (body.error || body.message) ? String(body.error || body.message) : '';
+            reason = [status && `HTTP ${status}`, bodyErr].filter(Boolean).join(' - ');
+          }
+
+          if (!reason && msg) reason = msg;
+        } catch {
+          reason = '';
+        }
+
+        // Keep it compact to avoid bloating Session.data.messages
+        if (reason && reason.length > 220) reason = reason.slice(0, 220) + '…';
+
+        await appendChatMessage(
+          chatId,
+          'bot',
+          `(failed to send${reason ? `: ${reason}` : ''}): ${outboundText}`
+        );
       } catch (e) {
         logger.warn({ err: e.message }, '[ProviderRoute] Failed to append failed-send log');
       }
