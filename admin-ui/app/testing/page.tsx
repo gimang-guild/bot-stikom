@@ -32,6 +32,9 @@ type TestResult = {
   status: 'success' | 'error'
   scenario?: string
   ms?: number
+  source?: string
+  handover?: boolean
+  flowSteps?: number
 }
 
 export default function TestingPage() {
@@ -97,6 +100,9 @@ export default function TestingPage() {
         timestamp: new Date().toLocaleTimeString(),
         status: 'success',
         ms: Math.max(0, Math.round(ended - started)),
+        source: typeof res?.source === 'string' ? res.source : undefined,
+        handover: typeof res?.handover === 'boolean' ? res.handover : undefined,
+        flowSteps: Array.isArray(res?.processingFlow) ? res.processingFlow.length : undefined,
       }
       setTestResults((prev) => [newResult, ...prev])
       setTestMessage('')
@@ -138,6 +144,9 @@ export default function TestingPage() {
           status: 'success',
           scenario: sample.label || 'Scenario',
           ms: Math.max(0, Math.round(ended - started)),
+          source: typeof res?.source === 'string' ? res.source : undefined,
+          handover: typeof res?.handover === 'boolean' ? res.handover : undefined,
+          flowSteps: Array.isArray(res?.processingFlow) ? res.processingFlow.length : undefined,
         })
       } catch (e: any) {
         const ended = typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -275,6 +284,17 @@ export default function TestingPage() {
                     <div className="bg-muted p-3 rounded-lg">
                       <p className="text-sm text-muted-foreground">Response:</p>
                       <p className="text-sm mt-2">{result.output}</p>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {result.source && (
+                          <Badge variant="outline">source: {result.source}</Badge>
+                        )}
+                        {typeof result.handover === 'boolean' && (
+                          <Badge variant="outline">handover: {result.handover ? 'yes' : 'no'}</Badge>
+                        )}
+                        {typeof result.flowSteps === 'number' && (
+                          <Badge variant="outline">flow: {result.flowSteps} steps</Badge>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between">

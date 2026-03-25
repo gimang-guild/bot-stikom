@@ -23,6 +23,7 @@ type KeywordReply = {
   matchType: string
   priority?: number
   active?: boolean
+  createdAt?: string
 }
 
 const fallbackKeywords = [
@@ -95,7 +96,9 @@ export default function KeywordPage() {
       keyword: kw.keyword,
       response: kw.response,
       type: kw.matchType,
-      count: typeof kw.priority === 'number' ? kw.priority : 0,
+      priority: typeof kw.priority === 'number' ? kw.priority : 0,
+      active: kw.active !== false,
+      createdAt: kw.createdAt || '',
     }))
   }, [items])
 
@@ -131,7 +134,9 @@ export default function KeywordPage() {
                   <TableHead>Keyword</TableHead>
                   <TableHead>Response</TableHead>
                   <TableHead>Type</TableHead>
-                  <TableHead>Matches</TableHead>
+                  <TableHead>Priority</TableHead>
+                  <TableHead>Active</TableHead>
+                  <TableHead>Created</TableHead>
                   <TableHead className="w-24">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -145,7 +150,21 @@ export default function KeywordPage() {
                     <TableCell>
                       <Badge variant="secondary">{kw.type}</Badge>
                     </TableCell>
-                    <TableCell>{kw.count}</TableCell>
+                    <TableCell>{'priority' in kw ? kw.priority : kw.count}</TableCell>
+                    <TableCell>
+                      {'active' in kw ? (
+                        <Badge variant={kw.active ? 'default' : 'secondary'}>
+                          {kw.active ? 'true' : 'false'}
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary">—</Badge>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {'createdAt' in kw && kw.createdAt
+                        ? new Date(kw.createdAt).toISOString().slice(0, 10)
+                        : '—'}
+                    </TableCell>
                     <TableCell>
                       <div className="flex gap-2">
                         <Button variant="ghost" size="sm">

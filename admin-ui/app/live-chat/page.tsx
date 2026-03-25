@@ -19,6 +19,7 @@ type LiveChatItem = {
   chatId: string
   status?: string
   lastSeenAt?: string
+  optIn?: boolean | null
   lastMessage?: ChatMessage | null
 }
 
@@ -26,6 +27,8 @@ type UiChat = {
   id: string
   name: string
   status: 'online' | 'away' | 'offline'
+  chatStatus?: string
+  optIn?: boolean | null
   lastMsg: string
   time: string
 }
@@ -62,6 +65,8 @@ export default function LiveChatPage() {
         id: c.chatId,
         name: c.chatId,
         status: computePresence(c.lastSeenAt),
+        chatStatus: c.status,
+        optIn: typeof c.optIn === 'boolean' ? c.optIn : null,
         lastMsg: c.lastMessage && c.lastMessage.message ? c.lastMessage.message : '',
         time,
       }
@@ -217,6 +222,9 @@ export default function LiveChatPage() {
                       <p className="text-sm truncate opacity-75">
                         {chat.lastMsg}
                       </p>
+                      <p className="text-xs opacity-60">
+                        {(chat.chatStatus || 'HUMAN')}{chat.optIn == null ? '' : chat.optIn ? ' • opt-in' : ' • opt-out'}
+                      </p>
                       <p className="text-xs opacity-60">{chat.time}</p>
                     </div>
                   </div>
@@ -246,6 +254,10 @@ export default function LiveChatPage() {
                 </div>
                 <p className="text-sm text-muted-foreground capitalize">
                   {selectedChat.status}
+                  <span className="ml-2">
+                    {(selectedChat.chatStatus || 'HUMAN')}
+                    {selectedChat.optIn == null ? '' : selectedChat.optIn ? ' • opt-in' : ' • opt-out'}
+                  </span>
                 </p>
               </div>
             </div>

@@ -117,8 +117,21 @@ app.get('/', (req, res) => {
   return res.sendFile(adminPanelPath);
 });
 
+function sendAdminUiRoute(res, routeFolder) {
+  // Next.js static export output can be either:
+  // - out/<route>.html  (common)
+  // - out/<route>/index.html
+  const htmlFile = path.join(adminUiOutDir, `${routeFolder}.html`);
+  const indexFile = path.join(adminUiOutDir, routeFolder, 'index.html');
+  const notFoundFile = path.join(adminUiOutDir, '404.html');
+
+  if (fs.existsSync(htmlFile)) return res.sendFile(htmlFile);
+  if (fs.existsSync(indexFile)) return res.sendFile(indexFile);
+  if (fs.existsSync(notFoundFile)) return res.status(404).sendFile(notFoundFile);
+  return res.sendFile(path.join(adminUiOutDir, 'index.html'));
+}
+
 // v0 UI uses sidebar links like /dashboard, /keyword, etc.
-// For now they all serve the same static HTML shell.
 [
   '/dashboard',
   '/keyword',
@@ -131,13 +144,17 @@ app.get('/', (req, res) => {
   '/whatsapp',
   '/testing'
 ].forEach((routePath) => {
-  app.get(routePath, (req, res) => {
+  const handler = (req, res) => {
     if (hasAdminUiOut) {
       const routeFolder = routePath.replace(/^\//, '');
-      return res.sendFile(path.join(adminUiOutDir, routeFolder, 'index.html'));
+      return sendAdminUiRoute(res, routeFolder);
     }
     return res.sendFile(adminPanelPath);
-  });
+  };
+
+  // Register both with and without trailing slash.
+  app.get(routePath, handler);
+  app.get(`${routePath}/`, handler);
 });
 
 app.get('/admin-panel.html', (req, res) => {

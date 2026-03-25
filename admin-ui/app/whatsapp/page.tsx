@@ -67,6 +67,10 @@ export default function WhatsAppPage() {
     ? config.webhookVerifyToken
     : 'your_verify_token_here'
 
+  const isConfigured = !!(config && config.isConfigured)
+  const provider = config && typeof config.provider === 'string' ? config.provider : ''
+  const credentialHint = isConfigured ? 'Configured on server' : 'Not configured'
+
   async function copyText(text: string) {
     try {
       await navigator.clipboard.writeText(text)
@@ -96,11 +100,15 @@ export default function WhatsAppPage() {
           <div className="space-y-2">
             <p className="font-semibold text-lg">Connection Status</p>
             <div className="flex items-center gap-2">
-              <div className="h-3 w-3 rounded-full bg-green-500 animate-pulse" />
-              <span className="text-sm">Connected</span>
+              <div className={`h-3 w-3 rounded-full ${isConfigured ? 'bg-green-500 animate-pulse' : 'bg-gray-500'}`} />
+              <span className="text-sm">{isConfigured ? 'Connected' : 'Not configured'}</span>
             </div>
           </div>
-          <Badge className="bg-green-500/20 text-green-500 hover:bg-green-500/30">Active</Badge>
+          {isConfigured ? (
+            <Badge className="bg-green-500/20 text-green-500 hover:bg-green-500/30">Active</Badge>
+          ) : (
+            <Badge variant="secondary">Inactive</Badge>
+          )}
         </div>
       </Card>
 
@@ -137,6 +145,11 @@ export default function WhatsAppPage() {
               <h3 className="font-semibold">Phone Configuration</h3>
 
               <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor="provider">Provider</Label>
+                  <Input id="provider" value={provider || '—'} disabled />
+                </div>
+
                 <div className="space-y-2">
                   <Label htmlFor="phone">WhatsApp Phone Number</Label>
                   <Input
@@ -226,10 +239,10 @@ export default function WhatsAppPage() {
                     <Input
                       id="api-key"
                       type="password"
-                      defaultValue="sk_test_51234567890"
+                      value={credentialHint}
                       readOnly
                     />
-                    <Button variant="outline" size="sm" onClick={() => copyText('sk_test_51234567890')}>
+                    <Button variant="outline" size="sm" disabled>
                       <Copy className="h-4 w-4" />
                     </Button>
                   </div>
@@ -241,16 +254,16 @@ export default function WhatsAppPage() {
                     <Input
                       id="access-token"
                       type="password"
-                      defaultValue="EAABsZA..."
+                      value={credentialHint}
                       readOnly
                     />
-                    <Button variant="outline" size="sm" onClick={() => copyText('EAABsZA...')}>
+                    <Button variant="outline" size="sm" disabled>
                       <Copy className="h-4 w-4" />
                     </Button>
                   </div>
                 </div>
 
-                <Button variant="outline" className="w-full">
+                <Button variant="outline" className="w-full" disabled>
                   Regenerate Keys
                 </Button>
               </div>

@@ -8,6 +8,14 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { adminFetchJson } from '@/lib/adminApi'
 
 type SettingItem = {
@@ -30,29 +38,38 @@ export default function SettingPage() {
 
   const [saving, setSaving] = useState(false)
 
+  const [allSettings, setAllSettings] = useState<SettingItem[] | null>(null)
+
+  async function loadSettings() {
+    const res = await adminFetchJson<SettingItem[]>('/admin/settings')
+
+    const normalized = Array.isArray(res) ? res : []
+    setAllSettings(normalized)
+
+    const map = new Map<string, string>()
+    for (const s of normalized) {
+      if (s && typeof s.key === 'string') map.set(s.key, String(s.value ?? ''))
+    }
+
+    if (map.has('bot_name')) setBotName(map.get('bot_name') || '')
+    if (map.has('bot_description')) setBotDescription(map.get('bot_description') || '')
+    if (map.has('default_language')) setLanguage(map.get('default_language') || 'English')
+    if (map.has('webhook_url')) setWebhookUrl(map.get('webhook_url') || '')
+    if (map.has('api_endpoint')) setApiEndpoint(map.get('api_endpoint') || '')
+
+    if (map.has('feature_auto_response')) setAutoResponse(map.get('feature_auto_response') === 'true')
+    if (map.has('feature_analytics')) setAnalyticsEnabled(map.get('feature_analytics') === 'true')
+    if (map.has('feature_human_handoff')) setHumanHandoff(map.get('feature_human_handoff') === 'true')
+    if (map.has('feature_typing_indicator')) setTypingIndicator(map.get('feature_typing_indicator') === 'true')
+  }
+
   useEffect(() => {
     let cancelled = false
 
     async function load() {
       try {
-        const res = await adminFetchJson<SettingItem[]>('/admin/settings')
+        await loadSettings()
         if (cancelled) return
-
-        const map = new Map<string, string>()
-        for (const s of Array.isArray(res) ? res : []) {
-          if (s && typeof s.key === 'string') map.set(s.key, String(s.value ?? ''))
-        }
-
-        if (map.has('bot_name')) setBotName(map.get('bot_name') || '')
-        if (map.has('bot_description')) setBotDescription(map.get('bot_description') || '')
-        if (map.has('default_language')) setLanguage(map.get('default_language') || 'English')
-        if (map.has('webhook_url')) setWebhookUrl(map.get('webhook_url') || '')
-        if (map.has('api_endpoint')) setApiEndpoint(map.get('api_endpoint') || '')
-
-        if (map.has('feature_auto_response')) setAutoResponse(map.get('feature_auto_response') === 'true')
-        if (map.has('feature_analytics')) setAnalyticsEnabled(map.get('feature_analytics') === 'true')
-        if (map.has('feature_human_handoff')) setHumanHandoff(map.get('feature_human_handoff') === 'true')
-        if (map.has('feature_typing_indicator')) setTypingIndicator(map.get('feature_typing_indicator') === 'true')
       } catch {
         // Keep defaults.
       }
@@ -63,6 +80,12 @@ export default function SettingPage() {
       cancelled = true
     }
   }, [])
+
+  const sortedSettings = useMemo(() => {
+    const list = allSettings ? [...allSettings] : []
+    list.sort((a, b) => a.key.localeCompare(b.key))
+    return list
+  }, [allSettings])
 
   const saveItems = useMemo(() => {
     return [
@@ -99,6 +122,12 @@ export default function SettingPage() {
           })
         )
       )
+
+      try {
+        await loadSettings()
+      } catch {
+        // Ignore refresh errors.
+      }
     } catch {
       // Ignore UI changes; keep form.
     } finally {
@@ -276,6 +305,45 @@ export default function SettingPage() {
                   <Switch checked={typingIndicator} onCheckedChange={setTypingIndicator} />
                 </div>
               </div>
+            </div>
+          </Card>
+
+          {/* All settings (DB) */}
+          <Card className="p-6">
+            <div className="space-y-4">
+              <div>
+                <h2 className="text-xl font-semibold">All Settings (Database)</h2>
+                <p className="text-sm text-muted-foreground mt-1">
+                  Read-only view of every setting row stored in the database.
+                </p>
+              </div>
+
+              {sortedSettings.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No settings found.</p>
+              ) : (
+                <div className="rounded-md border border-border overflow-hidden">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Key</TableHead>
+                        <TableHead>Value</TableHead>
+                        <TableHead>ID</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {sortedSettings.map((s) => (
+                        <TableRow key={s.id}>
+                          <TableCell className="font-medium">{s.key}</TableCell>
+                          <TableCell className="text-muted-foreground max-w-[360px] truncate" title={String(s.value ?? '')}>
+                            {String(s.value ?? '')}
+                          </TableCell>
+                          <TableCell className="text-muted-foreground">{s.id.slice(0, 8)}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
             </div>
           </Card>
 

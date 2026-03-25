@@ -15,32 +15,50 @@ type MenuItem = {
   order?: number
 }
 
-const fallbackMenuItems = [
+type MenuRow = {
+  id: string
+  title: string
+  key: string
+  order: number
+  parentId: string | null
+  submenu: number
+  status: 'active'
+}
+
+const fallbackMenuItems: MenuRow[] = [
   {
     id: '1',
     title: 'Products',
-    description: 'View our product catalog',
+    key: 'products',
+    order: 0,
+    parentId: null,
     submenu: 5,
     status: 'active',
   },
   {
     id: '2',
     title: 'Support',
-    description: 'Get help and support',
+    key: 'support',
+    order: 1,
+    parentId: null,
     submenu: 3,
     status: 'active',
   },
   {
     id: '3',
     title: 'About Us',
-    description: 'Learn about our company',
+    key: 'about',
+    order: 2,
+    parentId: null,
     submenu: 0,
     status: 'active',
   },
   {
     id: '4',
     title: 'Contact',
-    description: 'Contact information',
+    key: 'contact',
+    order: 3,
+    parentId: null,
     submenu: 2,
     status: 'inactive',
   },
@@ -68,7 +86,7 @@ export default function MenuPage() {
     }
   }, [])
 
-  const menuItems = useMemo(() => {
+  const menuItems = useMemo<MenuRow[]>(() => {
     if (!items) return fallbackMenuItems
 
     const childrenCount = new Map<string, number>()
@@ -83,7 +101,9 @@ export default function MenuPage() {
     return topLevel.map((it) => ({
       id: it.id,
       title: it.text,
-      description: it.key,
+      key: it.key,
+      order: it.order || 0,
+      parentId: it.parentId ?? null,
       submenu: childrenCount.get(it.id) || 0,
       status: 'active',
     }))
@@ -113,18 +133,19 @@ export default function MenuPage() {
                 <div className="flex items-center gap-3">
                   <div>
                     <h3 className="text-lg font-semibold">{item.title}</h3>
-                    <p className="text-sm text-muted-foreground">
-                      {item.description}
-                    </p>
+                    <p className="text-sm text-muted-foreground">{item.key}</p>
                   </div>
                 </div>
-                {item.submenu > 0 && (
-                  <div className="mt-3 ml-0">
-                    <Badge variant="outline">
-                      {item.submenu} sub-items
-                    </Badge>
-                  </div>
-                )}
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Badge variant="outline">order {item.order}</Badge>
+                  <Badge variant="outline">
+                    parent {item.parentId ? item.parentId.slice(0, 8) : '—'}
+                  </Badge>
+                  <Badge variant="outline">id {item.id.slice(0, 8)}</Badge>
+                  {item.submenu > 0 && (
+                    <Badge variant="outline">{item.submenu} sub-items</Badge>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center gap-3">

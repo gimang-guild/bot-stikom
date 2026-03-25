@@ -26,6 +26,8 @@ type ChatListItem = {
   chatId: string
   updatedAt?: string
   status?: string
+  lastSeenAt?: string | null
+  optIn?: boolean | null
   lastMessage?: ChatMessage | null
 }
 
@@ -117,13 +119,21 @@ export default function HistoryPage() {
           ? `${updatedAt.toISOString().slice(0, 10)} ${updatedAt.toTimeString().slice(0, 5)}`
           : ''
 
+        const lastSeen = c.lastSeenAt ? new Date(c.lastSeenAt) : null
+        const lastSeenStr = lastSeen && !Number.isNaN(lastSeen.getTime())
+          ? `${lastSeen.toISOString().slice(0, 10)} ${lastSeen.toTimeString().slice(0, 5)}`
+          : ''
+
         return {
           id: `${idx}-${c.chatId}`,
           sender: isIncoming ? c.chatId : 'Bot',
           message: c.lastMessage && c.lastMessage.message ? c.lastMessage.message : '',
           type: isIncoming ? 'incoming' : 'outgoing',
           timestamp,
-          status: 'delivered',
+          chatId: c.chatId,
+          chatStatus: c.status || 'UNKNOWN',
+          optIn: typeof c.optIn === 'boolean' ? c.optIn : null,
+          lastSeenAt: lastSeenStr,
         }
       })
 
@@ -137,10 +147,10 @@ export default function HistoryPage() {
 
   const stats = useMemo(() => {
     const total = rows.length
-    const incoming = rows.filter((r) => r.type === 'incoming').length
-    const outgoing = rows.filter((r) => r.type === 'outgoing').length
-    const failed = rows.filter((r) => r.status === 'failed').length
-    return { total, incoming, outgoing, failed }
+    const bot = rows.filter((r: any) => (r.chatStatus || '').toUpperCase() === 'BOT').length
+    const human = rows.filter((r: any) => (r.chatStatus || '').toUpperCase() === 'HUMAN').length
+    const optedOut = rows.filter((r: any) => r.optIn === false).length
+    return { total, bot, human, optedOut }
   }, [rows])
 
   return (
@@ -184,17 +194,19 @@ export default function HistoryPage() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>From</TableHead>
+                  <TableHead>Chat</TableHead>
                   <TableHead>Message</TableHead>
-                  <TableHead>Type</TableHead>
-                  <TableHead>Time</TableHead>
-                  <TableHead>Status</TableHead>
+                  <TableHead>Direction</TableHead>
+                  <TableHead>Updated</TableHead>
+                  <TableHead>Chat Status</TableHead>
+                  <TableHead>Opt-In</TableHead>
+                  <TableHead>Last Seen</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {rows.map((msg) => (
                   <TableRow key={msg.id}>
-                    <TableCell className="font-medium">{msg.sender}</TableCell>
+                    <TableCell className="font-medium">{(msg as any).chatId || msg.sender}</TableCell>
                     <TableCell className="text-muted-foreground max-w-xs truncate">
                       {msg.message}
                     </TableCell>
@@ -215,15 +227,19 @@ export default function HistoryPage() {
                     <TableCell>
                       <Badge
                         variant={
-                          msg.status === 'delivered'
-                            ? 'default'
-                            : msg.status === 'read'
-                              ? 'secondary'
-                              : 'outline'
+                          ((msg as any).chatStatus || '').toUpperCase() === 'HUMAN'
+                            ? 'secondary'
+                            : 'default'
                         }
                       >
-                        {msg.status}
+                        {(msg as any).chatStatus || 'UNKNOWN'}
                       </Badge>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {(msg as any).optIn == null ? '—' : (msg as any).optIn ? 'yes' : 'no'}
+                    </TableCell>
+                    <TableCell className="text-sm text-muted-foreground">
+                      {(msg as any).lastSeenAt || '—'}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -236,20 +252,20 @@ export default function HistoryPage() {
       {/* Stats */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Total Messages</p>
+          <p className="text-sm text-muted-foreground">Total Chats</p>
           <p className="text-2xl font-bold mt-2">{stats.total.toLocaleString()}</p>
         </Card>
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Incoming</p>
-          <p className="text-2xl font-bold mt-2">{stats.incoming.toLocaleString()}</p>
+          <p className="text-sm text-muted-foreground">BOT</p>
+          <p className="text-2xl font-bold mt-2">{stats.bot.toLocaleString()}</p>
         </Card>
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Outgoing</p>
-          <p className="text-2xl font-bold mt-2">{stats.outgoing.toLocaleString()}</p>
+          <p className="text-sm text-muted-foreground">HUMAN</p>
+          <p className="text-2xl font-bold mt-2">{stats.human.toLocaleString()}</p>
         </Card>
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Failed</p>
-          <p className="text-2xl font-bold mt-2">{stats.failed.toLocaleString()}</p>
+          <p className="text-sm text-muted-foreground">Opted Out</p>
+          <p className="text-2xl font-bold mt-2">{stats.optedOut.toLocaleString()}</p>
         </Card>
       </div>
     </div>

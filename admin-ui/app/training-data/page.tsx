@@ -92,26 +92,34 @@ export default function TrainingDataPage() {
 
     return items.map((it) => {
       const created = it.createdAt ? new Date(it.createdAt) : null
-      const uploaded = created && !Number.isNaN(created.getTime())
+      const createdDate = created && !Number.isNaN(created.getTime())
         ? created.toISOString().slice(0, 10)
         : ''
+
+      const uploadedBy = it.uploadedBy
+        ? (it.uploadedBy.displayName || it.uploadedBy.username || it.uploadedBy.id)
+        : ''
+
+      const status = it.active === false ? 'inactive' : 'active'
 
       return {
         id: it.id,
         name: it.filename,
-        samples: 0,
-        uploaded,
-        status: it.active === false ? 'processing' : 'validated',
-        accuracy: '—',
+        source: it.source || '',
+        divisionKey: it.divisionKey || '',
+        uploadedBy,
+        createdDate,
+        status,
       }
     })
   }, [items])
 
   const stats = useMemo(() => {
     const total = rows.length
-    const validated = rows.filter((r) => r.status === 'validated').length
-    const processing = rows.filter((r) => r.status !== 'validated').length
-    return { total, validated, processing }
+    const active = rows.filter((r) => (r as any).status === 'active').length
+    const inactive = rows.filter((r) => (r as any).status === 'inactive').length
+    const sources = new Set(rows.map((r: any) => (r.source || '').toString()).filter(Boolean)).size
+    return { total, active, inactive, sources }
   }, [rows])
 
   return (
@@ -145,20 +153,20 @@ export default function TrainingDataPage() {
       {/* Stats */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Total Samples</p>
+          <p className="text-sm text-muted-foreground">Total Datasets</p>
           <p className="text-2xl font-bold mt-2">{stats.total}</p>
         </Card>
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Validated</p>
-          <p className="text-2xl font-bold mt-2">{stats.validated}</p>
+          <p className="text-sm text-muted-foreground">Active</p>
+          <p className="text-2xl font-bold mt-2">{stats.active}</p>
         </Card>
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Processing</p>
-          <p className="text-2xl font-bold mt-2">{stats.processing}</p>
+          <p className="text-sm text-muted-foreground">Inactive</p>
+          <p className="text-2xl font-bold mt-2">{stats.inactive}</p>
         </Card>
         <Card className="p-4">
-          <p className="text-sm text-muted-foreground">Avg Accuracy</p>
-          <p className="text-2xl font-bold mt-2">98.3%</p>
+          <p className="text-sm text-muted-foreground">Sources</p>
+          <p className="text-2xl font-bold mt-2">{stats.sources}</p>
         </Card>
       </div>
 
@@ -176,11 +184,12 @@ export default function TrainingDataPage() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Dataset Name</TableHead>
-                  <TableHead>Samples</TableHead>
-                  <TableHead>Uploaded</TableHead>
+                  <TableHead>Filename</TableHead>
+                  <TableHead>Source</TableHead>
+                  <TableHead>Division</TableHead>
+                  <TableHead>Uploaded By</TableHead>
+                  <TableHead>Created</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>Accuracy</TableHead>
                   <TableHead className="w-24">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -188,29 +197,26 @@ export default function TrainingDataPage() {
                 {rows.map((data) => (
                   <TableRow key={data.id}>
                     <TableCell className="font-medium">{data.name}</TableCell>
-                    <TableCell>{data.samples}</TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {data.uploaded}
-                    </TableCell>
+                    <TableCell className="text-muted-foreground">{(data as any).source || '—'}</TableCell>
+                    <TableCell className="text-muted-foreground">{(data as any).divisionKey || '—'}</TableCell>
+                    <TableCell className="text-muted-foreground max-w-[220px] truncate">{(data as any).uploadedBy || '—'}</TableCell>
+                    <TableCell className="text-muted-foreground">{(data as any).createdDate || '—'}</TableCell>
                     <TableCell>
                       <Badge
                         variant={
-                          data.status === 'validated'
+                          (data as any).status === 'active'
                             ? 'default'
                             : 'secondary'
                         }
                         className="gap-1"
                       >
-                        {data.status === 'validated' ? (
+                        {(data as any).status === 'active' ? (
                           <CheckCircle className="h-3 w-3" />
                         ) : (
                           <AlertCircle className="h-3 w-3" />
                         )}
-                        {data.status}
+                        {(data as any).status}
                       </Badge>
-                    </TableCell>
-                    <TableCell className="font-semibold">
-                      {data.accuracy}
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-2">

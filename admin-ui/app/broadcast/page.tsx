@@ -25,6 +25,8 @@ type BroadcastItem = {
   sentCount?: number
   failedCount?: number
   createdAt?: string
+  completedAt?: string | null
+  updatedAt?: string
 }
 
 const fallbackBroadcasts = [
@@ -95,34 +97,50 @@ export default function BroadcastPage() {
       const sent = typeof b.sentCount === 'number' ? b.sentCount : 0
       const failed = typeof b.failedCount === 'number' ? b.failedCount : 0
 
-      let recipients = sent + failed
+      let recipients: number | null = sent + failed
+      let target: string = ''
       if (Array.isArray(b.recipientList)) {
         recipients = b.recipientList.length
+        target = `${b.recipientList.length}`
+      } else if (typeof b.recipientList === 'string') {
+        recipients = null
+        target = b.recipientList
+      } else if (b.recipientList != null) {
+        recipients = null
+        target = 'custom'
       }
 
-      const dateSource = b.scheduledAt || b.createdAt || ''
-      const date = dateSource ? new Date(dateSource) : null
-      const dateStr = date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(0, 10) : ''
+      const toDate = (value?: string | null) => {
+        if (!value) return ''
+        const d = new Date(value)
+        return !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 10) : ''
+      }
 
-      const status = (b.status || '').toLowerCase() === 'completed' ? 'sent' : 'scheduled'
+      const statusRaw = (b.status || '').toLowerCase()
+      const status = statusRaw || 'unknown'
 
       return {
         id: b.id,
         title: b.title,
         message: b.body,
         status,
+        target,
         recipients,
         sent,
-        date: dateStr,
+        failed,
+        scheduledAt: toDate(b.scheduledAt || null),
+        createdAt: toDate(b.createdAt || ''),
+        completedAt: toDate(b.completedAt || null),
+        updatedAt: toDate(b.updatedAt || ''),
       }
     })
   }, [items])
 
   const summary = useMemo(() => {
     const total = broadcasts.length
-    const scheduled = broadcasts.filter((b) => b.status === 'scheduled').length
-    const sentTotal = broadcasts.reduce((acc, b) => acc + (typeof b.sent === 'number' ? b.sent : 0), 0)
-    const recipientsTotal = broadcasts.reduce((acc, b) => acc + (typeof b.recipients === 'number' ? b.recipients : 0), 0)
+    const scheduled = broadcasts.filter((b) => ['queued', 'scheduled', 'in_progress'].includes(b.status)).length
+    const sentTotal = broadcasts.reduce((acc, b) => acc + (typeof (b as any).sent === 'number' ? (b as any).sent : 0), 0)
+    const recipientsTotal = broadcasts.reduce((acc, b) => acc + (typeof (b as any).recipients === 'number' ? ((b as any).recipients as number) : 0), 0)
     const successRate = recipientsTotal > 0 ? ((sentTotal / recipientsTotal) * 100) : 0
     return { total, scheduled, successRate }
   }, [broadcasts])
@@ -175,8 +193,11 @@ export default function BroadcastPage() {
                   <TableHead>Title</TableHead>
                   <TableHead>Message</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>Recipients</TableHead>
-                  <TableHead>Date</TableHead>
+                  <TableHead>Target</TableHead>
+                  <TableHead>Sent</TableHead>
+                  <TableHead>Failed</TableHead>
+                  <TableHead>Scheduled</TableHead>
+                  <TableHead>Created</TableHead>
                   <TableHead className="w-24">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -190,13 +211,13 @@ export default function BroadcastPage() {
                     <TableCell>
                       <Badge
                         variant={
-                          broadcast.status === 'sent'
+                          broadcast.status === 'completed'
                             ? 'default'
                             : 'secondary'
                         }
                         className="gap-1"
                       >
-                        {broadcast.status === 'sent' ? (
+                        {broadcast.status === 'completed' ? (
                           <CheckCircle className="h-3 w-3" />
                         ) : (
                           <Clock className="h-3 w-3" />
@@ -205,14 +226,22 @@ export default function BroadcastPage() {
                       </Badge>
                     </TableCell>
                     <TableCell>
-                      {broadcast.sent}/{broadcast.recipients}
+                      {(broadcast as any).target || (typeof (broadcast as any).recipients === 'number' ? String((broadcast as any).recipients) : '—')}
+                    </TableCell>
+                    <TableCell>
+                      {(broadcast as any).sent}
+                      {typeof (broadcast as any).recipients === 'number' ? `/${(broadcast as any).recipients}` : ''}
+                    </TableCell>
+                    <TableCell>{(broadcast as any).failed}</TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {(broadcast as any).scheduledAt || '—'}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {broadcast.date}
+                      {(broadcast as any).createdAt || '—'}
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-2">
-                        {broadcast.status === 'scheduled' && (
+                        {['queued', 'scheduled', 'in_progress'].includes(broadcast.status) && (
                           <Button variant="ghost" size="sm">
                             <Edit2 className="h-4 w-4" />
                           </Button>

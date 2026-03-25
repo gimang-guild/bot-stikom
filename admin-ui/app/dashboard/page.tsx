@@ -137,6 +137,13 @@ export default function DashboardPage() {
     ? `${Math.max(0, Math.min(100, 100 - handover.handoverRate)).toFixed(1)}%`
     : '—'
 
+  const messagesReceived = totalSessions !== null ? totalSessions : 1234
+  const successPct = handover && typeof handover.handoverRate === 'number'
+    ? Math.max(0, Math.min(100, 100 - handover.handoverRate))
+    : null
+  const successfulResponses = successPct !== null ? Math.round(messagesReceived * (successPct / 100)) : 1215
+  const failedResponses = successPct !== null ? Math.max(0, messagesReceived - successfulResponses) : 19
+
   return (
     <div className="space-y-8 p-8">
       <div>
@@ -191,10 +198,10 @@ export default function DashboardPage() {
                   <div className="h-2 w-2 rounded-full bg-blue-500" />
                   <span>Messages Received</span>
                 </div>
-                <span className="font-semibold">1,234</span>
+                <span className="font-semibold">{messagesReceived.toLocaleString()}</span>
               </div>
               <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
-                <div className="h-full w-3/4 bg-blue-500" />
+                <div className="h-full bg-blue-500" style={{ width: '100%' }} />
               </div>
             </div>
 
@@ -204,10 +211,13 @@ export default function DashboardPage() {
                   <div className="h-2 w-2 rounded-full bg-green-500" />
                   <span>Successful Responses</span>
                 </div>
-                <span className="font-semibold">1,215</span>
+                <span className="font-semibold">{successfulResponses.toLocaleString()}</span>
               </div>
               <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
-                <div className="h-full w-5/6 bg-green-500" />
+                <div
+                  className="h-full bg-green-500"
+                  style={{ width: `${successPct !== null ? successPct : 83.3}%` }}
+                />
               </div>
             </div>
 
@@ -217,10 +227,13 @@ export default function DashboardPage() {
                   <div className="h-2 w-2 rounded-full bg-amber-500" />
                   <span>Failed Responses</span>
                 </div>
-                <span className="font-semibold">19</span>
+                <span className="font-semibold">{failedResponses.toLocaleString()}</span>
               </div>
               <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
-                <div className="h-full w-1/12 bg-amber-500" />
+                <div
+                  className="h-full bg-amber-500"
+                  style={{ width: `${successPct !== null ? Math.max(0, 100 - successPct) : 8.7}%` }}
+                />
               </div>
             </div>
           </div>
