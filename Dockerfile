@@ -21,6 +21,9 @@ RUN npm ci --omit=dev
 
 COPY . .
 
+# Build Next.js admin UI (static export) so `/setting` etc include latest features.
+RUN cd admin-ui; npm ci; npm run build
+
 ENV NODE_ENV=production
 
 # Expose default port

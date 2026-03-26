@@ -8,6 +8,7 @@
     "dev": "node --max-old-space-size=2048 src/index.js",
     "start": "node --max-old-space-size=2048 src/index.js",
     "start:prod": "node --max-old-space-size=4096 src/index.js",
+    "build:admin-ui": "npm --prefix admin-ui run build",
     "build:admin-css": "tailwindcss --input admin-panel.input.css --output admin-panel-legacy.css --minify",
     "dev:admin-css": "tailwindcss --input admin-panel.input.css --output admin-panel-legacy.css --watch",
     "build": "npx prisma generate",

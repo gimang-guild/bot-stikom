@@ -27,6 +27,7 @@ type SettingItem = {
 export default function SettingPage() {
   const [botName, setBotName] = useState('WhatsApp Assistant')
   const [botDescription, setBotDescription] = useState('This bot helps with customer support and information queries.')
+  const [welcomeMessage, setWelcomeMessage] = useState('')
   const [language, setLanguage] = useState('English')
   const [webhookUrl, setWebhookUrl] = useState('https://api.example.com/webhook')
   const [apiEndpoint, setApiEndpoint] = useState('https://api.whatsapp.com/v1')
@@ -53,6 +54,7 @@ export default function SettingPage() {
 
     if (map.has('bot_name')) setBotName(map.get('bot_name') || '')
     if (map.has('bot_description')) setBotDescription(map.get('bot_description') || '')
+    if (map.has('welcome_message')) setWelcomeMessage(map.get('welcome_message') || '')
     if (map.has('default_language')) setLanguage(map.get('default_language') || 'English')
     if (map.has('webhook_url')) setWebhookUrl(map.get('webhook_url') || '')
     if (map.has('api_endpoint')) setApiEndpoint(map.get('api_endpoint') || '')
@@ -91,6 +93,7 @@ export default function SettingPage() {
     return [
       { key: 'bot_name', value: botName },
       { key: 'bot_description', value: botDescription },
+      { key: 'welcome_message', value: welcomeMessage },
       { key: 'default_language', value: language },
       { key: 'webhook_url', value: webhookUrl },
       { key: 'api_endpoint', value: apiEndpoint },
@@ -102,6 +105,7 @@ export default function SettingPage() {
   }, [
     botName,
     botDescription,
+    welcomeMessage,
     language,
     webhookUrl,
     apiEndpoint,
@@ -190,6 +194,20 @@ export default function SettingPage() {
                     onChange={(e) => setBotDescription(e.target.value)}
                     rows={4}
                   />
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="welcome-message">Welcome Message</Label>
+                  <Textarea
+                    id="welcome-message"
+                    placeholder="Message sent when a user chats for the first time (or after the threshold)."
+                    value={welcomeMessage}
+                    onChange={(e) => setWelcomeMessage(e.target.value)}
+                    rows={4}
+                  />
+                  <p className="text-sm text-muted-foreground">
+                    Stored as setting key <span className="font-mono">welcome_message</span>.
+                  </p>
                 </div>
 
                 <div className="space-y-2">
