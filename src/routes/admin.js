@@ -91,6 +91,7 @@ module.exports = function (provider) {
         (method === 'GET' && path === '/stats') ||
         (method === 'GET' && path === '/docs') ||
         (method === 'GET' && path === '/chats') ||
+        (method === 'GET' && /^\/chats\/[^/]+\/messages$/.test(path)) ||
         (method === 'GET' && path === '/analytics/engagement') ||
         (method === 'GET' && path === '/analytics/handover') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||

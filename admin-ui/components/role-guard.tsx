@@ -4,7 +4,7 @@ import { useEffect } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import { getAdminIdentity, isAdminRole } from '@/lib/adminIdentity'
 
-const ALLOWED_NON_ADMIN_PATHS = new Set<string>(['/dashboard', '/training-data'])
+const ALLOWED_NON_ADMIN_PATHS = new Set<string>(['/dashboard', '/training-data', '/history'])
 
 function normalizePath(pathname: string) {
   let p = String(pathname || '')

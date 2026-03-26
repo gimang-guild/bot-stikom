@@ -85,7 +85,7 @@ export function Sidebar() {
     ? navItems
     : (isAdminRole(role)
       ? navItems
-      : navItems.filter((it) => it.href === '/dashboard' || it.href === '/training-data'))
+      : navItems.filter((it) => it.href === '/dashboard' || it.href === '/training-data' || it.href === '/history'))
 
   return (
     <aside className="fixed left-0 top-0 z-40 h-screen w-64 border-r border-border bg-background pt-20">
