@@ -25,6 +25,8 @@ type SettingItem = {
 }
 
 export default function SettingPage() {
+  const [activeSection, setActiveSection] = useState<'general' | 'api' | 'notifications' | 'advanced'>('general')
+
   const [botName, setBotName] = useState('WhatsApp Assistant')
   const [botDescription, setBotDescription] = useState('This bot helps with customer support and information queries.')
   const [welcomeMessage, setWelcomeMessage] = useState('')
@@ -139,6 +141,34 @@ export default function SettingPage() {
     }
   }
 
+  function jumpTo(section: 'general' | 'api' | 'notifications' | 'advanced') {
+    setActiveSection(section)
+
+    const sectionId =
+      section === 'general'
+        ? 'settings-general'
+        : section === 'api'
+          ? 'settings-api'
+          : section === 'notifications'
+            ? 'settings-notifications'
+            : 'settings-advanced'
+
+    try {
+      requestAnimationFrame(() => {
+        const el = document.getElementById(sectionId)
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      })
+    } catch {
+      // ignore
+    }
+  }
+
+  const navBtnBase =
+    'w-full px-4 py-3 text-left hover:bg-muted border-b border-border'
+
+  const navBtnActive = 'font-medium text-foreground bg-muted'
+  const navBtnInactive = 'text-muted-foreground'
+
   return (
     <div className="space-y-8 p-8">
       <div>
@@ -150,16 +180,42 @@ export default function SettingPage() {
         {/* Sidebar navigation */}
         <div className="space-y-2">
           <div className="rounded-lg border border-border">
-            <button className="w-full px-4 py-3 text-left hover:bg-muted rounded-t-lg border-b border-border font-medium">
+            <button
+              type="button"
+              aria-current={activeSection === 'general' ? 'true' : 'false'}
+              onClick={() => jumpTo('general')}
+              className={`${navBtnBase} rounded-t-lg ${
+                activeSection === 'general' ? navBtnActive : navBtnInactive
+              }`}
+            >
               General
             </button>
-            <button className="w-full px-4 py-3 text-left hover:bg-muted border-b border-border text-muted-foreground">
+            <button
+              type="button"
+              aria-current={activeSection === 'api' ? 'true' : 'false'}
+              onClick={() => jumpTo('api')}
+              className={`${navBtnBase} ${activeSection === 'api' ? navBtnActive : navBtnInactive}`}
+            >
               API Keys
             </button>
-            <button className="w-full px-4 py-3 text-left hover:bg-muted border-b border-border text-muted-foreground">
+            <button
+              type="button"
+              aria-current={activeSection === 'notifications' ? 'true' : 'false'}
+              onClick={() => jumpTo('notifications')}
+              className={`${navBtnBase} ${
+                activeSection === 'notifications' ? navBtnActive : navBtnInactive
+              }`}
+            >
               Notifications
             </button>
-            <button className="w-full px-4 py-3 text-left hover:bg-muted rounded-b-lg text-muted-foreground">
+            <button
+              type="button"
+              aria-current={activeSection === 'advanced' ? 'true' : 'false'}
+              onClick={() => jumpTo('advanced')}
+              className={`w-full px-4 py-3 text-left hover:bg-muted rounded-b-lg ${
+                activeSection === 'advanced' ? navBtnActive : navBtnInactive
+              }`}
+            >
               Advanced
             </button>
           </div>
@@ -168,7 +224,7 @@ export default function SettingPage() {
         {/* Main settings content */}
         <div className="lg:col-span-2 space-y-6">
           {/* General Settings */}
-          <Card className="p-6">
+          <Card id="settings-general" className="p-6 scroll-mt-24">
             <div className="space-y-6">
               <div>
                 <h2 className="text-xl font-semibold mb-4">General Settings</h2>
@@ -228,7 +284,7 @@ export default function SettingPage() {
           </Card>
 
           {/* API Configuration */}
-          <Card className="p-6">
+          <Card id="settings-api" className="p-6 scroll-mt-24">
             <div className="space-y-6">
               <div>
                 <h2 className="text-xl font-semibold mb-4">API Configuration</h2>
@@ -276,7 +332,7 @@ export default function SettingPage() {
           </Card>
 
           {/* Features & Preferences */}
-          <Card className="p-6">
+          <Card id="settings-notifications" className="p-6 scroll-mt-24">
             <div className="space-y-6">
               <div>
                 <h2 className="text-xl font-semibold mb-4">Features & Preferences</h2>
@@ -327,7 +383,7 @@ export default function SettingPage() {
           </Card>
 
           {/* All settings (DB) */}
-          <Card className="p-6">
+          <Card id="settings-advanced" className="p-6 scroll-mt-24">
             <div className="space-y-4">
               <div>
                 <h2 className="text-xl font-semibold">All Settings (Database)</h2>

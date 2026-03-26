@@ -88,5 +88,21 @@ Catatan akses:
 - Untuk masalah webhook verification, pastikan `WHATSAPP_WEBHOOK_VERIFY_TOKEN` sama di server dan di Facebook Developers.
 - Jika RAG tidak mengembalikan hasil, cek `OPENAI_API_KEY` (jika ingin embeddings OpenAI) atau cek log untuk proses ingest.
 
+9) Deploy / Update (PM2)
+
+Jika Anda menjalankan server dengan PM2 (contoh process name: `bot-stikom`), langkah aman untuk update di VPS:
+
+1. `cd ~/bot-stikom`
+2. `git pull`
+3. Install dependencies backend: `npm ci --omit=dev`
+4. Build admin UI (agar halaman seperti `/setting` memakai UI terbaru):
+  - `npm --prefix admin-ui ci`
+  - `npm --prefix admin-ui run build`
+5. Restart proses: `pm2 restart bot-stikom --update-env`
+
+Catatan:
+- Server akan menggunakan UI terbaru jika folder `admin-ui/out` ada.
+- Jika sebelumnya UI baru belum pernah ter-build di VPS, restart PM2 diperlukan setelah build agar server mendeteksi `admin-ui/out`.
+
 ----
 Jika ingin, saya bisa menambahkan tab 'Docs' pada `admin-panel.html` untuk menampilkan dokumentasi ini secara langsung di UI.
