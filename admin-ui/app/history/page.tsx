@@ -32,6 +32,53 @@ type ChatListItem = {
   lastMessage?: ChatMessage | null
 }
 
+const DEMO_CHAT_ITEMS: ChatListItem[] = [
+  {
+    chatId: '628123450001',
+    updatedAt: new Date(Date.now() - 1000 * 60 * 8).toISOString(),
+    status: 'BOT',
+    lastSeenAt: new Date(Date.now() - 1000 * 60 * 8).toISOString(),
+    optIn: true,
+    lastMessage: { direction: 'user', message: 'Halo kak, saya mau tanya biaya kuliah.', at: new Date(Date.now() - 1000 * 60 * 8).toISOString() },
+  },
+  {
+    chatId: '628123450002',
+    updatedAt: new Date(Date.now() - 1000 * 60 * 35).toISOString(),
+    status: 'HUMAN',
+    lastSeenAt: new Date(Date.now() - 1000 * 60 * 35).toISOString(),
+    optIn: true,
+    lastMessage: { direction: 'agent', message: 'Baik kak, saya bantu ya. Mau prodi apa?', at: new Date(Date.now() - 1000 * 60 * 35).toISOString() },
+  },
+  {
+    chatId: '628123450003',
+    updatedAt: new Date(Date.now() - 1000 * 60 * 120).toISOString(),
+    status: 'BOT',
+    lastSeenAt: new Date(Date.now() - 1000 * 60 * 120).toISOString(),
+    optIn: false,
+    lastMessage: { direction: 'bot', message: 'Baik kak, kami tidak akan mengirim pesan lagi. Terima kasih.', at: new Date(Date.now() - 1000 * 60 * 120).toISOString() },
+  },
+]
+
+const DEMO_MESSAGES_BY_CHAT: Record<string, ChatMessage[]> = {
+  '628123450001': [
+    { direction: 'user', message: 'Halo kak, saya mau tanya biaya kuliah.', at: new Date(Date.now() - 1000 * 60 * 12).toISOString() },
+    { direction: 'bot', message: 'Halo kak! Boleh ya, kak. Untuk biaya kuliah, biasanya tergantung prodi & jalur masuk. Kakak minat prodi apa?', at: new Date(Date.now() - 1000 * 60 * 11).toISOString() },
+    { direction: 'user', message: 'Sistem Informasi. Ada cicilan?', at: new Date(Date.now() - 1000 * 60 * 10).toISOString() },
+    { direction: 'bot', message: 'Ada kak. Bisa dicicil per bulan/semester (tergantung kebijakan kampus). Kak mau info pendaftaran juga?', at: new Date(Date.now() - 1000 * 60 * 9).toISOString() },
+  ],
+  '628123450002': [
+    { direction: 'user', message: 'Admin, saya mau daftar. Bisa dibantu?', at: new Date(Date.now() - 1000 * 60 * 40).toISOString() },
+    { direction: 'bot', message: 'Bisa kak. Saya hubungkan ke admin ya.', at: new Date(Date.now() - 1000 * 60 * 39).toISOString() },
+    { direction: 'system', message: 'Handover dimulai oleh sistem.', at: new Date(Date.now() - 1000 * 60 * 39).toISOString() },
+    { direction: 'agent', message: 'Baik kak, saya bantu ya. Mau prodi apa?', at: new Date(Date.now() - 1000 * 60 * 35).toISOString() },
+  ],
+  '628123450003': [
+    { direction: 'user', message: 'STOP', at: new Date(Date.now() - 1000 * 60 * 125).toISOString() },
+    { direction: 'system', message: 'User opted out from messages.', at: new Date(Date.now() - 1000 * 60 * 124).toISOString() },
+    { direction: 'bot', message: 'Baik kak, kami tidak akan mengirim pesan lagi. Terima kasih.', at: new Date(Date.now() - 1000 * 60 * 120).toISOString() },
+  ],
+}
+
 export default function HistoryPage() {
   const [query, setQuery] = useState('')
   const [items, setItems] = useState<ChatListItem[] | null>(null)
@@ -59,7 +106,7 @@ export default function HistoryPage() {
           if (e.status === 500) msg = 'Server error (500) while loading chats.'
         }
         setItemsError(msg)
-        // Important: do NOT show dummy sample data in production.
+        // When DB/API is down, show a clearly-labeled demo table so users can still preview the UI.
         setItems([])
       }
     }
@@ -70,66 +117,79 @@ export default function HistoryPage() {
     }
   }, [])
 
+  const isDemoMode = Boolean(itemsError) || (Array.isArray(items) && items.length === 0)
+  const effectiveItems = isDemoMode ? DEMO_CHAT_ITEMS : (items || [])
+
+  const buildTopQuestions = (list: ChatMessage[]) => {
+    const normalizeQuestion = (text: string) => {
+      let s = String(text || '').toLowerCase()
+      s = s.replace(/\s+/g, ' ').trim()
+      if (!s) return ''
+      s = s
+        .replace(/^(halo|hai|hi|ass?alam(u)?alaikum|pagi|siang|sore|malam)\b\s*/g, '')
+        .replace(/^(kak|min|admin|gan|bro|sis|pak|bu)\b\s*/g, '')
+        .replace(/^(saya\s+(ingin|mau)\s+)?(tanya|bertanya|nanya|mau\s+nanya)\b\s*/g, '')
+        .replace(/^(mohon|tolong|boleh|bisa)\b\s*/g, '')
+        .trim()
+      s = s
+        .replace(/\bprogram\s+studi\b/g, 'prodi')
+        .replace(/\bsistem\s+informasi\b/g, 'si')
+        .replace(/\bteknologi\s+informasi\b/g, 'ti')
+        .replace(/\bbisnis\s+digital\b/g, 'bd')
+        .replace(/\bsistem\s+komputer\b/g, 'sk')
+      s = s
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      return s
+    }
+
+    const shouldInclude = (raw: string) => {
+      const t = String(raw || '').trim()
+      if (!t) return false
+      if (t.length >= 6) return true
+      if (/[?]/.test(t)) return true
+      const low = t.toLowerCase()
+      if (/^(apa|siapa|kapan|dimana|di\s+mana|berapa|bagaimana|gimana|kenapa|mengapa)\b/.test(low)) return true
+      return false
+    }
+
+    const counts = new Map<string, number>()
+    for (const m of list) {
+      if (!m || m.direction !== 'user') continue
+      const raw = String(m.message || '').trim()
+      if (!shouldInclude(raw)) continue
+      const key = normalizeQuestion(raw)
+      if (!key) continue
+      counts.set(key, (counts.get(key) || 0) + 1)
+    }
+
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([question, count]) => ({ question, count }))
+  }
+
   useEffect(() => {
     let cancelled = false
 
     async function loadMessages() {
       if (!selectedChatId) return
+
+      if (isDemoMode) {
+        const demo = DEMO_MESSAGES_BY_CHAT[selectedChatId] || []
+        setSelectedMessages(demo)
+        setSelectedTopQuestions(buildTopQuestions(demo))
+        return
+      }
+
       try {
         const res = await adminFetchJson<ChatMessage[]>(`/admin/chats/${encodeURIComponent(selectedChatId)}/messages`)
         if (cancelled) return
         const list = Array.isArray(res) ? res : []
         setSelectedMessages(list)
 
-        const normalizeQuestion = (text: string) => {
-          let s = String(text || '').toLowerCase()
-          s = s.replace(/\s+/g, ' ').trim()
-          if (!s) return ''
-          s = s
-            .replace(/^(halo|hai|hi|ass?alam(u)?alaikum|pagi|siang|sore|malam)\b\s*/g, '')
-            .replace(/^(kak|min|admin|gan|bro|sis|pak|bu)\b\s*/g, '')
-            .replace(/^(saya\s+(ingin|mau)\s+)?(tanya|bertanya|nanya|mau\s+nanya)\b\s*/g, '')
-            .replace(/^(mohon|tolong|boleh|bisa)\b\s*/g, '')
-            .trim()
-          s = s
-            .replace(/\bprogram\s+studi\b/g, 'prodi')
-            .replace(/\bsistem\s+informasi\b/g, 'si')
-            .replace(/\bteknologi\s+informasi\b/g, 'ti')
-            .replace(/\bbisnis\s+digital\b/g, 'bd')
-            .replace(/\bsistem\s+komputer\b/g, 'sk')
-          s = s
-            .replace(/[^a-z0-9\s]/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-          return s
-        }
-
-        const shouldInclude = (raw: string) => {
-          const t = String(raw || '').trim()
-          if (!t) return false
-          if (t.length >= 6) return true
-          if (/[?]/.test(t)) return true
-          const low = t.toLowerCase()
-          if (/^(apa|siapa|kapan|dimana|di\s+mana|berapa|bagaimana|gimana|kenapa|mengapa)\b/.test(low)) return true
-          return false
-        }
-
-        const counts = new Map<string, number>()
-        for (const m of list) {
-          if (!m || m.direction !== 'user') continue
-          const raw = String(m.message || '').trim()
-          if (!shouldInclude(raw)) continue
-          const key = normalizeQuestion(raw)
-          if (!key) continue
-          counts.set(key, (counts.get(key) || 0) + 1)
-        }
-
-        const top = Array.from(counts.entries())
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 10)
-          .map(([question, count]) => ({ question, count }))
-
-        setSelectedTopQuestions(top)
+        setSelectedTopQuestions(buildTopQuestions(list))
       } catch {
         if (cancelled) return
         setSelectedMessages(null)
@@ -141,12 +201,13 @@ export default function HistoryPage() {
     return () => {
       cancelled = true
     }
-  }, [selectedChatId])
+  }, [selectedChatId, isDemoMode])
 
   const rows = useMemo(() => {
-    if (!items) return []
+    const base = effectiveItems
+    if (!base) return []
 
-    const mapped = items
+    const mapped = base
       .filter((c) => c && c.lastMessage && c.lastMessage.message)
       .map((c, idx) => {
         const dir = c.lastMessage && c.lastMessage.direction ? c.lastMessage.direction : 'system'
@@ -182,7 +243,7 @@ export default function HistoryPage() {
       (m.sender || '').toLowerCase().includes(q) ||
       (m.message || '').toLowerCase().includes(q)
     )
-  }, [items, query])
+  }, [effectiveItems, query])
 
   const tableRows = useMemo(() => {
     const list = rows as any[]
@@ -268,7 +329,15 @@ export default function HistoryPage() {
                   </TableRow>
                 ) : null}
 
-                {items && items.length === 0 && !itemsError ? (
+                {isDemoMode ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">
+                      Showing demo (dummy) data so you can preview the History UI. This will be replaced automatically when real chat history is available.
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
+                {items && items.length === 0 && !itemsError && !isDemoMode ? (
                   <TableRow>
                     <TableCell colSpan={7} className="text-sm text-muted-foreground">
                       No chats found yet. If you expect chats, verify the bot is receiving messages and that this UI points to the correct backend.
