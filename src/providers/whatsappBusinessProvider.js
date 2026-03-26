@@ -34,12 +34,11 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
    */
   async sendMessage(chatId, message, options = {}) {
     try {
-      if (!this.apiKey || !this.phoneNumberId) {
+      const isWati = (process.env.WHATSAPP_API_ENDPOINT || '').includes('wati');
+      if (!this.apiKey || (!isWati && !this.phoneNumberId)) {
         console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
         throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
       }
-
-      const isWati = (process.env.WHATSAPP_API_ENDPOINT || '').includes('wati');
 
       // Normalize chatId to digits-only and ensure it has country code
       // (most providers use E.164 without '+', e.g. 62812xxxxxxx)

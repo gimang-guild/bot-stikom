@@ -211,20 +211,33 @@ app.use('/auth', createAuthRoute());
 // === INITIALIZE WHATSAPP PROVIDER ===
 let provider = new MockWhatsAppProvider();
 
+const whatsappProvider = String(process.env.WHATSAPP_PROVIDER || '').toLowerCase();
 const isWatiMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati') ||
-  String(process.env.WHATSAPP_PROVIDER || '').toLowerCase() === 'wati';
+  whatsappProvider === 'wati';
 
-if (process.env.WHATSAPP_PROVIDER === 'business') {
+if (whatsappProvider === 'business' || whatsappProvider === 'wati') {
   const { WhatsAppBusinessProvider } = require('./providers/whatsappBusinessProvider');
   
-  if (!process.env.WHATSAPP_API_KEY || !process.env.WHATSAPP_PHONE_NUMBER_ID) {
-    logger.error('[Server] ✗ WhatsApp Business API: Missing credentials (API_KEY or PHONE_NUMBER_ID)');
+  const apiKey = process.env.WHATSAPP_API_KEY;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const businessAccountId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+
+  const missingForMeta = !apiKey || !phoneNumberId;
+  const missingForWati = !apiKey;
+  const missingCreds = isWatiMode ? missingForWati : missingForMeta;
+
+  if (missingCreds) {
+    logger.error(
+      isWatiMode
+        ? '[Server] ✗ WATI mode: Missing credentials (WHATSAPP_API_KEY)'
+        : '[Server] ✗ WhatsApp Business API: Missing credentials (API_KEY or PHONE_NUMBER_ID)'
+    );
     logger.warn('[Server] Falling back to Mock provider');
   } else {
     provider = new WhatsAppBusinessProvider(
-      process.env.WHATSAPP_API_KEY,
-      process.env.WHATSAPP_PHONE_NUMBER_ID,
-      process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
+      apiKey,
+      phoneNumberId || 'wati',
+      businessAccountId
     );
     
     // Setup webhook untuk incoming messages
@@ -237,7 +250,9 @@ if (process.env.WHATSAPP_PROVIDER === 'business') {
       logger.info('[Server] WATI mode detected: skipping /webhook (Meta) handler; using /wati/webhook');
     }
     
-    logger.info('[Server] ✓ WhatsApp Provider: Business API (production)');
+    logger.info(isWatiMode
+      ? '[Server] ✓ WhatsApp Provider: WATI (production)'
+      : '[Server] ✓ WhatsApp Provider: Business API (production)');
   }
 } else {
   logger.info('[Server] WhatsApp Provider: Mock (development)');
