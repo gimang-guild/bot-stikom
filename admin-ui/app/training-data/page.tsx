@@ -15,7 +15,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
 import { getAdminIdentity, getAdminToken } from '@/lib/adminIdentity'
 
 type TrainingItem = {
@@ -50,43 +50,9 @@ type UploadBulkResponse = {
   }>
 }
 
-const fallbackTrainingData = [
-  {
-    id: '1',
-    name: 'Customer Support QA',
-    samples: 250,
-    uploaded: '2024-03-20',
-    status: 'validated',
-    accuracy: '98.5%',
-  },
-  {
-    id: '2',
-    name: 'Product Information',
-    samples: 180,
-    uploaded: '2024-03-18',
-    status: 'validated',
-    accuracy: '97.2%',
-  },
-  {
-    id: '3',
-    name: 'Common Queries',
-    samples: 320,
-    uploaded: '2024-03-15',
-    status: 'processing',
-    accuracy: '—',
-  },
-  {
-    id: '4',
-    name: 'Order Related',
-    samples: 150,
-    uploaded: '2024-03-10',
-    status: 'validated',
-    accuracy: '99.1%',
-  },
-]
-
 export default function TrainingDataPage() {
   const [items, setItems] = useState<TrainingItem[] | null>(null)
+  const [itemsError, setItemsError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const validationFileInputRef = useRef<HTMLInputElement | null>(null)
   const [isUploading, setIsUploading] = useState(false)
@@ -128,8 +94,16 @@ export default function TrainingDataPage() {
         const res = await adminFetchJson<TrainingItem[]>('/admin/training')
         if (cancelled) return
         setItems(Array.isArray(res) ? res : [])
-      } catch {
-        // Keep fallback UI on errors.
+        setItemsError(null)
+      } catch (e) {
+        if (cancelled) return
+        if (e instanceof AdminApiError) {
+          const snippet = e.bodyText ? ` ${String(e.bodyText).slice(0, 180)}` : ''
+          setItemsError(`Failed to load training data (${e.status}).${snippet}`)
+        } else {
+          setItemsError('Failed to load training data.')
+        }
+        setItems([])
       }
     }
 
@@ -329,7 +303,7 @@ export default function TrainingDataPage() {
   }
 
   const rows = useMemo(() => {
-    if (!items) return fallbackTrainingData
+    if (!items) return []
 
     return items.map((it) => {
       const created = it.createdAt ? new Date(it.createdAt) : null
@@ -685,6 +659,24 @@ export default function TrainingDataPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
+                {itemsError ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">{itemsError}</TableCell>
+                  </TableRow>
+                ) : null}
+
+                {!itemsError && items === null ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">Loading…</TableCell>
+                  </TableRow>
+                ) : null}
+
+                {!itemsError && items !== null && pagedRows.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">No training datasets yet.</TableCell>
+                  </TableRow>
+                ) : null}
+
                 {pagedRows.map((data) => (
                   <TableRow key={data.id}>
                     <TableCell className="font-medium">{data.name}</TableCell>
@@ -694,11 +686,7 @@ export default function TrainingDataPage() {
                     <TableCell className="text-muted-foreground">{(data as any).createdDate || '—'}</TableCell>
                     <TableCell>
                       <Badge
-                        variant={
-                          (data as any).status === 'active'
-                            ? 'default'
-                            : 'secondary'
-                        }
+                        variant={(data as any).status === 'active' ? 'default' : 'secondary'}
                         className="gap-1"
                       >
                         {(data as any).status === 'active' ? (
@@ -753,40 +741,47 @@ export default function TrainingDataPage() {
         <div className="space-y-4">
           <h2 className="text-lg font-semibold">Recent Activity</h2>
 
-          <div className="space-y-3">
-            <div className="flex items-start gap-4 pb-3 border-b border-border">
-              <div className="h-2 w-2 rounded-full bg-green-500 mt-2" />
-              <div className="flex-1">
-                <p className="font-medium">Model retraining completed</p>
-                <p className="text-sm text-muted-foreground">
-                  New accuracy: 98.7%
-                </p>
-                <p className="text-xs text-muted-foreground">2 hours ago</p>
-              </div>
-            </div>
+          {lastUploaded || lastValidationUpload || lastUploadResults ? (
+            <div className="space-y-3">
+              {lastUploaded ? (
+                <div className="flex items-start gap-4 pb-3 border-b border-border">
+                  <div className="h-2 w-2 rounded-full bg-blue-500 mt-2" />
+                  <div className="flex-1">
+                    <p className="font-medium">Dataset uploaded</p>
+                    <p className="text-sm text-muted-foreground">
+                      {lastUploaded.filename}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
 
-            <div className="flex items-start gap-4 pb-3 border-b border-border">
-              <div className="h-2 w-2 rounded-full bg-blue-500 mt-2" />
-              <div className="flex-1">
-                <p className="font-medium">New dataset uploaded</p>
-                <p className="text-sm text-muted-foreground">
-                  Common Queries - 320 samples
-                </p>
-                <p className="text-xs text-muted-foreground">1 day ago</p>
-              </div>
-            </div>
+              {lastValidationUpload ? (
+                <div className="flex items-start gap-4 pb-3 border-b border-border">
+                  <div className="h-2 w-2 rounded-full bg-green-500 mt-2" />
+                  <div className="flex-1">
+                    <p className="font-medium">Validation file uploaded</p>
+                    <p className="text-sm text-muted-foreground">
+                      {lastValidationUpload.filename}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
 
-            <div className="flex items-start gap-4">
-              <div className="h-2 w-2 rounded-full bg-amber-500 mt-2" />
-              <div className="flex-1">
-                <p className="font-medium">Validation issues found</p>
-                <p className="text-sm text-muted-foreground">
-                  5 samples failed validation
-                </p>
-                <p className="text-xs text-muted-foreground">3 days ago</p>
-              </div>
+              {lastUploadResults ? (
+                <div className="flex items-start gap-4">
+                  <div className="h-2 w-2 rounded-full bg-amber-500 mt-2" />
+                  <div className="flex-1">
+                    <p className="font-medium">Last upload results</p>
+                    <p className="text-sm text-muted-foreground">
+                      {lastUploadResults.filter((r) => r.ok).length} succeeded, {lastUploadResults.filter((r) => !r.ok).length} failed
+                    </p>
+                  </div>
+                </div>
+              ) : null}
             </div>
-          </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">No recent activity yet.</p>
+          )}
         </div>
       </Card>
     </div>

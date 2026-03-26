@@ -91,5 +91,33 @@ export async function adminFetchJson<T = JsonValue>(
     throw new AdminApiError(`Request failed: ${res.status} ${res.statusText}`, res.status, bodyText);
   }
 
-  return (await res.json()) as T;
+  // Ensure we actually received JSON.
+  // Common production misconfig: reverse-proxy serves HTML for /admin/* routes.
+  // That would otherwise throw later or silently break UIs.
+  const contentType = res.headers.get('content-type') || '';
+  if (!/application\/json/i.test(contentType)) {
+    let bodyText: string | undefined;
+    try {
+      bodyText = await res.text();
+    } catch {
+      bodyText = undefined;
+    }
+    throw new AdminApiError(
+      `Expected JSON but received '${contentType || 'unknown'}'`,
+      res.status,
+      bodyText
+    );
+  }
+
+  try {
+    return (await res.json()) as T;
+  } catch (e) {
+    let bodyText: string | undefined;
+    try {
+      bodyText = await res.text();
+    } catch {
+      bodyText = undefined;
+    }
+    throw new AdminApiError('Failed to parse JSON response', res.status, bodyText);
+  }
 }

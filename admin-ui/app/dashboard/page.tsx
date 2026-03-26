@@ -15,7 +15,7 @@ import {
 } from '@/components/ui/table'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
 
 type AdminStatsResponse = {
   ok?: boolean
@@ -80,11 +80,17 @@ export default function DashboardPage() {
   const [recentChats, setRecentChats] = useState<ChatListItem[]>([])
   const [questionsRecap, setQuestionsRecap] = useState<QuestionsRecap | null>(null)
 
+  const [statsError, setStatsError] = useState<string | null>(null)
+  const [recentChatsError, setRecentChatsError] = useState<string | null>(null)
+
   useEffect(() => {
     let cancelled = false
 
     async function load() {
       try {
+        setStatsError(null)
+        setRecentChatsError(null)
+
         const results = await Promise.allSettled([
           adminFetchJson<AdminStatsResponse>('/admin/stats'),
           adminFetchJson<EngagementSummary>('/admin/analytics/engagement'),
@@ -101,10 +107,31 @@ export default function DashboardPage() {
         const chatsRes = results[3].status === 'fulfilled' ? results[3].value : null
         const recapRes = results[4].status === 'fulfilled' ? results[4].value : null
 
-        if (statsRes) setStats(statsRes)
+        if (statsRes) {
+          setStats(statsRes)
+        } else {
+          const reason = results[0].status === 'rejected' ? results[0].reason : null
+          let msg = 'Failed to load /admin/stats.'
+          if (reason instanceof AdminApiError) {
+            msg = `Failed to load /admin/stats (${reason.status}).`
+            if (reason.bodyText) msg = `${msg} ${reason.bodyText.slice(0, 180)}`
+          }
+          setStatsError(msg)
+        }
         if (engagementRes) setEngagement(engagementRes)
         if (handoverRes) setHandover(handoverRes)
-        if (Array.isArray(chatsRes)) setRecentChats(chatsRes)
+        if (Array.isArray(chatsRes)) {
+          setRecentChats(chatsRes)
+        } else {
+          const reason = results[3].status === 'rejected' ? results[3].reason : null
+          let msg = 'Failed to load /admin/chats.'
+          if (reason instanceof AdminApiError) {
+            msg = `Failed to load /admin/chats (${reason.status}).`
+            if (reason.bodyText) msg = `${msg} ${reason.bodyText.slice(0, 180)}`
+          }
+          setRecentChatsError(msg)
+          setRecentChats([])
+        }
         if (recapRes) setQuestionsRecap(recapRes)
       } catch {
         // Keep the UI stable if API/token is not available.
@@ -209,11 +236,23 @@ export default function DashboardPage() {
   const successfulResponses = successPct !== null ? Math.round(messagesReceived * (successPct / 100)) : 0
   const failedResponses = successPct !== null ? Math.max(0, messagesReceived - successfulResponses) : 0
 
+  const lastSyncText = useMemo(() => {
+    const ts = stats && stats.latestSession && stats.latestSession.updatedAt ? new Date(stats.latestSession.updatedAt) : null
+    if (!ts || Number.isNaN(ts.getTime())) return '—'
+    return formatDistanceToNow(ts, { addSuffix: true })
+  }, [stats])
+
+  const apiOk = !!(stats && stats.ok)
+  const dbHealthy = apiOk && stats && stats.databaseUrlPresent === true
+
   return (
     <div className="space-y-8 p-8">
       <div>
         <h1 className="text-3xl font-bold">Dashboard</h1>
         <p className="text-muted-foreground mt-2">Welcome back! Here's your bot performance overview.</p>
+        {statsError ? (
+          <p className="text-sm text-muted-foreground mt-2">{statsError}</p>
+        ) : null}
       </div>
 
       {/* Stats Grid */}
@@ -304,22 +343,28 @@ export default function DashboardPage() {
             <div className="space-y-3 pt-2">
               <div className="flex items-center justify-between">
                 <span className="text-sm text-muted-foreground">Bot Status</span>
-                <Badge className="bg-green-500/20 text-green-500 hover:bg-green-500/30">Online</Badge>
+                <Badge className={apiOk ? "bg-green-500/20 text-green-500 hover:bg-green-500/30" : "bg-amber-500/20 text-amber-500 hover:bg-amber-500/30"}>
+                  {apiOk ? 'Online' : 'Unknown'}
+                </Badge>
               </div>
               
               <div className="flex items-center justify-between">
                 <span className="text-sm text-muted-foreground">API Connection</span>
-                <Badge className="bg-green-500/20 text-green-500 hover:bg-green-500/30">Connected</Badge>
+                <Badge className={apiOk ? "bg-green-500/20 text-green-500 hover:bg-green-500/30" : "bg-amber-500/20 text-amber-500 hover:bg-amber-500/30"}>
+                  {apiOk ? 'Connected' : 'Error'}
+                </Badge>
               </div>
               
               <div className="flex items-center justify-between">
                 <span className="text-sm text-muted-foreground">Database</span>
-                <Badge className="bg-green-500/20 text-green-500 hover:bg-green-500/30">Healthy</Badge>
+                <Badge className={dbHealthy ? "bg-green-500/20 text-green-500 hover:bg-green-500/30" : "bg-amber-500/20 text-amber-500 hover:bg-amber-500/30"}>
+                  {dbHealthy ? 'Healthy' : 'Unknown'}
+                </Badge>
               </div>
 
               <div className="flex items-center justify-between">
                 <span className="text-sm text-muted-foreground">Last Sync</span>
-                <span className="text-xs text-muted-foreground">2 minutes ago</span>
+                <span className="text-xs text-muted-foreground">{lastSyncText}</span>
               </div>
             </div>
           </div>
@@ -345,6 +390,22 @@ export default function DashboardPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
+                {recentChatsError ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="text-sm text-muted-foreground">
+                      {recentChatsError}
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
+                {!recentChatsError && recentMessages.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="text-sm text-muted-foreground">
+                      No recent messages yet.
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
                 {recentMessages.map((msg) => (
                   <TableRow key={msg.id}>
                     <TableCell className="font-medium">{msg.sender}</TableCell>

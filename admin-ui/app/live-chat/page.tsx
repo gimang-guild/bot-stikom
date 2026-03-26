@@ -7,7 +7,7 @@ import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
 
 type ChatMessage = {
   direction?: 'user' | 'bot' | 'agent' | 'system' | string
@@ -33,6 +33,14 @@ type UiChat = {
   time: string
 }
 
+type UiMessage = {
+  id: string
+  sender: 'user' | 'bot'
+  name: string
+  message: string
+  time: string
+}
+
 function computePresence(lastSeenAt?: string): 'online' | 'away' | 'offline' {
   if (!lastSeenAt) return 'offline'
   const d = new Date(lastSeenAt)
@@ -43,17 +51,20 @@ function computePresence(lastSeenAt?: string): 'online' | 'away' | 'offline' {
   return 'offline'
 }
 
+function errorToText(prefix: string, e: unknown): string {
+  if (e instanceof AdminApiError) {
+    const snippet = e.bodyText ? ` ${e.bodyText.slice(0, 180)}` : ''
+    return `${prefix} (${e.status}).${snippet}`
+  }
+  return prefix
+}
+
 export default function LiveChatPage() {
   const [rawChats, setRawChats] = useState<LiveChatItem[] | null>(null)
+  const [chatsError, setChatsError] = useState<string | null>(null)
+
   const chats = useMemo<UiChat[]>(() => {
-    if (!rawChats) {
-      return [
-        { id: '1', name: 'John Doe', status: 'online', lastMsg: 'Thanks for the help!', time: '2m ago' },
-        { id: '2', name: 'Jane Smith', status: 'online', lastMsg: 'When will it be ready?', time: '5m ago' },
-        { id: '3', name: 'Mike Wilson', status: 'away', lastMsg: 'See you tomorrow', time: '1h ago' },
-        { id: '4', name: 'Sarah Johnson', status: 'offline', lastMsg: 'Got it, thanks', time: '3h ago' },
-      ]
-    }
+    if (!rawChats) return []
 
     return rawChats.map((c) => {
       const lastSeen = c.lastSeenAt ? new Date(c.lastSeenAt) : null
@@ -73,9 +84,17 @@ export default function LiveChatPage() {
     })
   }, [rawChats])
 
-  const [selectedChat, setSelectedChat] = useState<UiChat>(chats[0])
-  const [inputValue, setInputValue] = useState('')
+  const [selectedChatId, setSelectedChatId] = useState<string | null>(null)
+
+  const selectedChat = useMemo(() => {
+    if (!selectedChatId) return null
+    return chats.find((c) => c.id === selectedChatId) || null
+  }, [chats, selectedChatId])
+
   const [rawMessages, setRawMessages] = useState<ChatMessage[] | null>(null)
+  const [messagesError, setMessagesError] = useState<string | null>(null)
+  const [inputValue, setInputValue] = useState('')
+  const [isSending, setIsSending] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -85,8 +104,11 @@ export default function LiveChatPage() {
         const res = await adminFetchJson<LiveChatItem[]>('/admin/live-chats')
         if (cancelled) return
         setRawChats(Array.isArray(res) ? res : [])
-      } catch {
-        // Keep fallback UI.
+        setChatsError(null)
+      } catch (e) {
+        if (cancelled) return
+        setChatsError(errorToText('Failed to load live chats', e))
+        setRawChats([])
       }
     }
 
@@ -97,47 +119,50 @@ export default function LiveChatPage() {
   }, [])
 
   useEffect(() => {
-    // Keep selected chat stable when loading real data.
-    if (!rawChats) return
-    if (rawChats.length === 0) return
-
-    const exists = chats.some((c) => c.id === selectedChat.id)
-    if (!exists) setSelectedChat(chats[0])
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rawChats, chats])
+    if (rawChats === null) return
+    if (chats.length === 0) {
+      setSelectedChatId(null)
+      return
+    }
+    if (selectedChatId && chats.some((c) => c.id === selectedChatId)) return
+    setSelectedChatId(chats[0].id)
+  }, [rawChats, chats, selectedChatId])
 
   useEffect(() => {
     let cancelled = false
 
-    async function loadMessages() {
-      if (!selectedChat || !selectedChat.id) return
+    async function loadMessages(chatId: string) {
+      setRawMessages(null)
+      setMessagesError(null)
 
       try {
-        const res = await adminFetchJson<ChatMessage[]>(`/admin/live-chats/${encodeURIComponent(selectedChat.id)}/messages`)
+        const res = await adminFetchJson<ChatMessage[]>(
+          `/admin/live-chats/${encodeURIComponent(chatId)}/messages`
+        )
         if (cancelled) return
         setRawMessages(Array.isArray(res) ? res : [])
-      } catch {
-        // Keep fallback UI.
+        setMessagesError(null)
+      } catch (e) {
+        if (cancelled) return
+        setMessagesError(errorToText('Failed to load messages', e))
+        setRawMessages([])
       }
     }
 
-    loadMessages()
+    if (selectedChatId) {
+      loadMessages(selectedChatId)
+    } else {
+      setRawMessages([])
+      setMessagesError(null)
+    }
+
     return () => {
       cancelled = true
     }
-  }, [selectedChat])
+  }, [selectedChatId])
 
-  const messages = useMemo(() => {
-    if (!rawMessages) {
-      return [
-        { id: '1', sender: 'user', name: 'John Doe', message: 'Hi, do you have this product in stock?', time: '10:30' },
-        { id: '2', sender: 'bot', message: 'Yes, we do! Which color would you like?', time: '10:31' },
-        { id: '3', sender: 'user', name: 'John Doe', message: 'I prefer blue', time: '10:32' },
-        { id: '4', sender: 'bot', message: 'Great! Blue is a popular choice. Let me check availability...', time: '10:33' },
-        { id: '5', sender: 'bot', message: 'We have 5 units in stock. Would you like to proceed with the purchase?', time: '10:34' },
-        { id: '6', sender: 'user', name: 'John Doe', message: 'Yes please!', time: '10:35' },
-      ]
-    }
+  const messages = useMemo<UiMessage[]>(() => {
+    if (!rawMessages || !selectedChat) return []
 
     return rawMessages.map((m, idx) => {
       const at = m.at ? new Date(m.at) : null
@@ -145,7 +170,7 @@ export default function LiveChatPage() {
         ? at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         : ''
 
-      const sender = m.direction === 'user' ? 'user' : 'bot'
+      const sender: UiMessage['sender'] = m.direction === 'user' ? 'user' : 'bot'
 
       return {
         id: `${idx}-${m.at || ''}`,
@@ -155,30 +180,47 @@ export default function LiveChatPage() {
         time,
       }
     })
-  }, [rawMessages, selectedChat.name])
+  }, [rawMessages, selectedChat])
+
+  async function refreshMessages(chatId: string) {
+    try {
+      const res = await adminFetchJson<ChatMessage[]>(
+        `/admin/live-chats/${encodeURIComponent(chatId)}/messages`
+      )
+      setRawMessages(Array.isArray(res) ? res : [])
+      setMessagesError(null)
+    } catch (e) {
+      setMessagesError(errorToText('Failed to refresh messages', e))
+    }
+  }
 
   async function handleSend() {
     const text = inputValue.trim()
     if (!text) return
+    if (!selectedChatId) return
 
+    setIsSending(true)
     try {
-      await adminFetchJson(`/admin/live-chats/${encodeURIComponent(selectedChat.id)}/reply`, {
+      await adminFetchJson(`/admin/live-chats/${encodeURIComponent(selectedChatId)}/reply`, {
         method: 'POST',
         body: JSON.stringify({ message: text }),
       })
-
       setInputValue('')
-      // Refresh message list
-      try {
-        const res = await adminFetchJson<ChatMessage[]>(`/admin/live-chats/${encodeURIComponent(selectedChat.id)}/messages`)
-        setRawMessages(Array.isArray(res) ? res : [])
-      } catch {
-        // ignore
-      }
-    } catch {
-      // ignore
+      await refreshMessages(selectedChatId)
+    } catch (e) {
+      setMessagesError(errorToText('Failed to send message', e))
+    } finally {
+      setIsSending(false)
     }
   }
+
+  const selectedStatus = selectedChat?.status
+  const selectedDotClass =
+    selectedStatus === 'online'
+      ? 'bg-green-500'
+      : selectedStatus === 'away'
+        ? 'bg-yellow-500'
+        : 'bg-gray-500'
 
   return (
     <div className="space-y-8 p-8">
@@ -193,14 +235,27 @@ export default function LiveChatPage() {
           <div className="mb-4">
             <Input placeholder="Search chats..." />
           </div>
+
           <ScrollArea className="flex-1">
             <div className="space-y-2">
+              {chatsError ? (
+                <div className="text-sm text-muted-foreground p-3">{chatsError}</div>
+              ) : null}
+
+              {!chatsError && rawChats === null ? (
+                <div className="text-sm text-muted-foreground p-3">Loading…</div>
+              ) : null}
+
+              {!chatsError && rawChats !== null && chats.length === 0 ? (
+                <div className="text-sm text-muted-foreground p-3">No live chats (HUMAN) right now.</div>
+              ) : null}
+
               {chats.map((chat) => (
                 <button
                   key={chat.id}
-                  onClick={() => setSelectedChat(chat)}
+                  onClick={() => setSelectedChatId(chat.id)}
                   className={`w-full text-left p-3 rounded-lg transition-colors ${
-                    selectedChat.id === chat.id
+                    selectedChatId === chat.id
                       ? 'bg-primary text-primary-foreground'
                       : 'hover:bg-muted'
                   }`}
@@ -219,11 +274,10 @@ export default function LiveChatPage() {
                           }`}
                         />
                       </div>
-                      <p className="text-sm truncate opacity-75">
-                        {chat.lastMsg}
-                      </p>
+                      <p className="text-sm truncate opacity-75">{chat.lastMsg}</p>
                       <p className="text-xs opacity-60">
-                        {(chat.chatStatus || 'HUMAN')}{chat.optIn == null ? '' : chat.optIn ? ' • opt-in' : ' • opt-out'}
+                        {(chat.chatStatus || 'HUMAN')}
+                        {chat.optIn == null ? '' : chat.optIn ? ' • opt-in' : ' • opt-out'}
                       </p>
                       <p className="text-xs opacity-60">{chat.time}</p>
                     </div>
@@ -241,31 +295,23 @@ export default function LiveChatPage() {
             <div className="flex items-center gap-3">
               <div>
                 <div className="flex items-center gap-2">
-                  <p className="font-semibold">{selectedChat.name}</p>
-                  <div
-                    className={`h-2 w-2 rounded-full ${
-                      selectedChat.status === 'online'
-                        ? 'bg-green-500'
-                        : selectedChat.status === 'away'
-                          ? 'bg-yellow-500'
-                          : 'bg-gray-500'
-                    }`}
-                  />
+                  <p className="font-semibold">{selectedChat ? selectedChat.name : 'Select a chat'}</p>
+                  <div className={`h-2 w-2 rounded-full ${selectedDotClass}`} />
                 </div>
                 <p className="text-sm text-muted-foreground capitalize">
-                  {selectedChat.status}
+                  {selectedChat ? selectedChat.status : '—'}
                   <span className="ml-2">
-                    {(selectedChat.chatStatus || 'HUMAN')}
-                    {selectedChat.optIn == null ? '' : selectedChat.optIn ? ' • opt-in' : ' • opt-out'}
+                    {(selectedChat?.chatStatus || 'HUMAN')}
+                    {selectedChat?.optIn == null ? '' : selectedChat?.optIn ? ' • opt-in' : ' • opt-out'}
                   </span>
                 </p>
               </div>
             </div>
             <div className="flex gap-2">
-              <Button variant="ghost" size="sm">
+              <Button variant="ghost" size="sm" disabled={!selectedChatId}>
                 <Phone className="h-4 w-4" />
               </Button>
-              <Button variant="ghost" size="sm">
+              <Button variant="ghost" size="sm" disabled={!selectedChatId}>
                 <MoreVertical className="h-4 w-4" />
               </Button>
             </div>
@@ -274,12 +320,26 @@ export default function LiveChatPage() {
           {/* Messages */}
           <ScrollArea className="flex-1 p-4">
             <div className="space-y-4">
+              {!selectedChatId ? (
+                <div className="text-sm text-muted-foreground p-3">Select a chat to view messages.</div>
+              ) : null}
+
+              {selectedChatId && messagesError ? (
+                <div className="text-sm text-muted-foreground p-3">{messagesError}</div>
+              ) : null}
+
+              {selectedChatId && !messagesError && rawMessages === null ? (
+                <div className="text-sm text-muted-foreground p-3">Loading messages…</div>
+              ) : null}
+
+              {selectedChatId && !messagesError && rawMessages !== null && messages.length === 0 ? (
+                <div className="text-sm text-muted-foreground p-3">No messages yet.</div>
+              ) : null}
+
               {messages.map((msg) => (
                 <div
                   key={msg.id}
-                  className={`flex ${
-                    msg.sender === 'user' ? 'justify-end' : 'justify-start'
-                  }`}
+                  className={`flex ${msg.sender === 'user' ? 'justify-end' : 'justify-start'}`}
                 >
                   <div
                     className={`max-w-xs px-4 py-2 rounded-lg ${
@@ -288,11 +348,7 @@ export default function LiveChatPage() {
                         : 'bg-muted text-muted-foreground'
                     }`}
                   >
-                    {msg.sender === 'user' && (
-                      <p className="text-xs font-semibold mb-1">
-                        {msg.name}
-                      </p>
-                    )}
+                    {msg.sender === 'user' && <p className="text-xs font-semibold mb-1">{msg.name}</p>}
                     <p className="text-sm">{msg.message}</p>
                     <p className="text-xs opacity-70 mt-1">{msg.time}</p>
                   </div>
@@ -305,11 +361,16 @@ export default function LiveChatPage() {
           <div className="border-t border-border p-4">
             <div className="flex gap-2">
               <Input
-                placeholder="Type a message..."
+                placeholder={selectedChatId ? 'Type a message...' : 'Select a chat to reply'}
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
+                disabled={!selectedChatId || isSending}
               />
-              <Button className="gap-2" onClick={handleSend} disabled={!inputValue.trim()}>
+              <Button
+                className="gap-2"
+                onClick={handleSend}
+                disabled={!selectedChatId || isSending || !inputValue.trim()}
+              >
                 <Send className="h-4 w-4" />
               </Button>
             </div>

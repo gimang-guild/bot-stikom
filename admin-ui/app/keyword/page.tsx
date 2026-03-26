@@ -25,7 +25,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Badge } from '@/components/ui/badge'
-import { adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
 
 type KeywordReply = {
   id: string
@@ -37,47 +37,10 @@ type KeywordReply = {
   createdAt?: string
 }
 
-const fallbackKeywords = [
-  {
-    id: '1',
-    keyword: 'hello',
-    response: 'Hello! How can I help you?',
-    type: 'greeting',
-    count: 234,
-  },
-  {
-    id: '2',
-    keyword: 'help',
-    response: 'I can help you with...',
-    type: 'support',
-    count: 156,
-  },
-  {
-    id: '3',
-    keyword: 'price',
-    response: 'Our pricing is...',
-    type: 'information',
-    count: 89,
-  },
-  {
-    id: '4',
-    keyword: 'thank you',
-    response: 'You are welcome!',
-    type: 'greeting',
-    count: 124,
-  },
-  {
-    id: '5',
-    keyword: 'status',
-    response: 'Your status is...',
-    type: 'information',
-    count: 67,
-  },
-]
-
 export default function KeywordPage() {
   const [query, setQuery] = useState('')
   const [items, setItems] = useState<KeywordReply[] | null>(null)
+  const [itemsError, setItemsError] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -91,6 +54,7 @@ export default function KeywordPage() {
     const url = trimmed ? `/admin/keywords?q=${encodeURIComponent(trimmed)}` : '/admin/keywords'
     const res = await adminFetchJson<KeywordReply[]>(url)
     setItems(Array.isArray(res) ? res : [])
+    setItemsError(null)
   }
 
   useEffect(() => {
@@ -99,8 +63,15 @@ export default function KeywordPage() {
       try {
         await fetchItems(query)
         if (cancelled) return
-      } catch {
-        // Keep fallback UI on errors.
+      } catch (e) {
+        if (cancelled) return
+        let msg = 'Failed to load keywords from API.'
+        if (e instanceof AdminApiError) {
+          msg = `Failed to load keywords (${e.status}).`
+          if (e.bodyText) msg = `${msg} ${e.bodyText.slice(0, 180)}`
+        }
+        setItemsError(msg)
+        setItems([])
       }
     }, 250)
 
@@ -150,7 +121,7 @@ export default function KeywordPage() {
   }
 
   const rows = useMemo(() => {
-    if (!items) return fallbackKeywords
+    if (!items) return []
 
     return items.map((kw) => ({
       id: kw.id,
@@ -278,6 +249,30 @@ export default function KeywordPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
+                {itemsError ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">
+                      {itemsError}
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
+                {!itemsError && items && items.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">
+                      No keywords found.
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
+                {!itemsError && items === null ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">
+                      Loading…
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
                 {rows.map((kw) => (
                   <TableRow key={kw.id}>
                     <TableCell className="font-medium">{kw.keyword}</TableCell>

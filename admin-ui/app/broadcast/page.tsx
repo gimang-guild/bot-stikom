@@ -25,7 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
 
 type BroadcastItem = {
   id: string
@@ -41,47 +41,9 @@ type BroadcastItem = {
   updatedAt?: string
 }
 
-const fallbackBroadcasts = [
-  {
-    id: '1',
-    title: 'Product Launch Announcement',
-    message: 'Check out our new product features!',
-    status: 'sent',
-    recipients: 1234,
-    sent: 1234,
-    date: '2024-03-24',
-  },
-  {
-    id: '2',
-    title: 'Special Offer',
-    message: 'Limited time offer: 50% off!',
-    status: 'scheduled',
-    recipients: 2500,
-    sent: 0,
-    date: '2024-03-26',
-  },
-  {
-    id: '3',
-    title: 'System Maintenance',
-    message: 'Scheduled maintenance on Sunday',
-    status: 'scheduled',
-    recipients: 1000,
-    sent: 0,
-    date: '2024-03-25',
-  },
-  {
-    id: '4',
-    title: 'Thank You Message',
-    message: 'Thank you for being our customer!',
-    status: 'sent',
-    recipients: 5000,
-    sent: 4998,
-    date: '2024-03-20',
-  },
-]
-
 export default function BroadcastPage() {
   const [items, setItems] = useState<BroadcastItem[] | null>(null)
+  const [itemsError, setItemsError] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -97,8 +59,11 @@ export default function BroadcastPage() {
         const res = await adminFetchJson<BroadcastItem[]>('/admin/broadcast')
         if (cancelled) return
         setItems(Array.isArray(res) ? res : [])
+        setItemsError(null)
       } catch {
-        // Keep fallback UI on errors.
+        if (cancelled) return
+        setItems([])
+        setItemsError('Failed to load broadcasts from API.')
       }
     }
 
@@ -112,8 +77,10 @@ export default function BroadcastPage() {
     try {
       const res = await adminFetchJson<BroadcastItem[]>('/admin/broadcast')
       setItems(Array.isArray(res) ? res : [])
+      setItemsError(null)
     } catch {
-      // ignore
+      setItems([])
+      setItemsError('Failed to load broadcasts from API.')
     }
   }
 
@@ -156,7 +123,7 @@ export default function BroadcastPage() {
   }
 
   const broadcasts = useMemo(() => {
-    if (!items) return fallbackBroadcasts
+    if (!items) return []
 
     return items.map((b) => {
       const sent = typeof b.sentCount === 'number' ? b.sentCount : 0
@@ -289,21 +256,21 @@ export default function BroadcastPage() {
           <div className="space-y-2">
             <p className="text-sm text-muted-foreground">Total Broadcasts</p>
             <p className="text-3xl font-bold">{summary.total}</p>
-            <p className="text-xs text-muted-foreground">+3 this month</p>
+            <p className="text-xs text-muted-foreground">From database</p>
           </div>
         </Card>
         <Card className="p-6">
           <div className="space-y-2">
             <p className="text-sm text-muted-foreground">Scheduled</p>
             <p className="text-3xl font-bold">{summary.scheduled}</p>
-            <p className="text-xs text-muted-foreground">Next: in 2 hours</p>
+            <p className="text-xs text-muted-foreground">From database</p>
           </div>
         </Card>
         <Card className="p-6">
           <div className="space-y-2">
             <p className="text-sm text-muted-foreground">Success Rate</p>
             <p className="text-3xl font-bold">{summary.successRate.toFixed(1)}%</p>
-            <p className="text-xs text-muted-foreground">Average delivery</p>
+            <p className="text-xs text-muted-foreground">From database</p>
           </div>
         </Card>
       </div>
@@ -328,6 +295,30 @@ export default function BroadcastPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
+                {itemsError ? (
+                  <TableRow>
+                    <TableCell colSpan={9} className="text-sm text-muted-foreground">
+                      {itemsError}
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
+                {!itemsError && items === null ? (
+                  <TableRow>
+                    <TableCell colSpan={9} className="text-sm text-muted-foreground">
+                      Loading…
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
+                {!itemsError && items && items.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={9} className="text-sm text-muted-foreground">
+                      No broadcasts yet.
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
                 {broadcasts.map((broadcast) => (
                   <TableRow key={broadcast.id}>
                     <TableCell className="font-medium">{broadcast.title}</TableCell>

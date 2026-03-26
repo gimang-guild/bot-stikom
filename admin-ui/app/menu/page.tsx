@@ -16,7 +16,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@/components/ui/dialog'
-import { adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
 
 type MenuItem = {
   id: string
@@ -36,47 +36,9 @@ type MenuRow = {
   status: 'active'
 }
 
-const fallbackMenuItems: MenuRow[] = [
-  {
-    id: '1',
-    title: 'Products',
-    key: 'products',
-    order: 0,
-    parentId: null,
-    submenu: 5,
-    status: 'active',
-  },
-  {
-    id: '2',
-    title: 'Support',
-    key: 'support',
-    order: 1,
-    parentId: null,
-    submenu: 3,
-    status: 'active',
-  },
-  {
-    id: '3',
-    title: 'About Us',
-    key: 'about',
-    order: 2,
-    parentId: null,
-    submenu: 0,
-    status: 'active',
-  },
-  {
-    id: '4',
-    title: 'Contact',
-    key: 'contact',
-    order: 3,
-    parentId: null,
-    submenu: 2,
-    status: 'inactive',
-  },
-]
-
 export default function MenuPage() {
   const [items, setItems] = useState<MenuItem[] | null>(null)
+  const [itemsError, setItemsError] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -92,8 +54,11 @@ export default function MenuPage() {
         const res = await adminFetchJson<MenuItem[]>('/admin/menu')
         if (cancelled) return
         setItems(Array.isArray(res) ? res : [])
+        setItemsError(null)
       } catch {
-        // Keep fallback UI on errors.
+        if (cancelled) return
+        setItems([])
+        setItemsError('Failed to load menu from API.')
       }
     }
 
@@ -107,8 +72,10 @@ export default function MenuPage() {
     try {
       const res = await adminFetchJson<MenuItem[]>('/admin/menu')
       setItems(Array.isArray(res) ? res : [])
+      setItemsError(null)
     } catch {
-      // ignore
+      setItems([])
+      setItemsError('Failed to load menu from API.')
     }
   }
 
@@ -148,7 +115,7 @@ export default function MenuPage() {
   }
 
   const menuItems = useMemo<MenuRow[]>(() => {
-    if (!items) return fallbackMenuItems
+    if (!items) return []
 
     const childrenCount = new Map<string, number>()
     for (const it of items) {
@@ -243,6 +210,24 @@ export default function MenuPage() {
       </div>
 
       <div className="space-y-3">
+        {itemsError ? (
+          <Card className="p-6">
+            <p className="text-sm text-muted-foreground">{itemsError}</p>
+          </Card>
+        ) : null}
+
+        {!itemsError && items === null ? (
+          <Card className="p-6">
+            <p className="text-sm text-muted-foreground">Loading…</p>
+          </Card>
+        ) : null}
+
+        {!itemsError && items && items.length === 0 ? (
+          <Card className="p-6">
+            <p className="text-sm text-muted-foreground">No menu items found.</p>
+          </Card>
+        ) : null}
+
         {menuItems.map((item) => (
           <Card
             key={item.id}
