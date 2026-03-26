@@ -117,6 +117,7 @@ module.exports = function (provider) {
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
         (method === 'POST' && (path === '/training/upload')) ||
         (method === 'POST' && (path === '/training/upload-bulk')) ||
+        (method === 'POST' && (path === '/training/validation/upload')) ||
         (method === 'POST' && (path === '/training/manual')) ||
         (method === 'POST' && (path === '/training/url')) ||
         (method === 'POST' && (path === '/rag/query'));
@@ -197,6 +198,11 @@ module.exports = function (provider) {
       next(err);
     }
   });
+
+  async function isValidationFileUploadEnabled() {
+    const s = await prisma.setting.findUnique({ where: { key: VALIDATION_FILE_FLAG_KEY } }).catch(() => null);
+    return parseBooleanSetting(s && s.value, false);
+  }
 
   // Admin docs (markdown)
   // - Whitelisted, not user-controlled paths (avoid leaking secrets)
@@ -927,6 +933,77 @@ router.post(
           '💡 Atau hubungi administrator untuk bantuan'
         ]
       });
+    }
+  }
+);
+
+// Upload validation file (controlled via feature flag)
+router.post(
+  '/training/validation/upload',
+  validateUploadRequest,
+  upload.single('file'),
+  handleMulterError,
+  handleUploadResponse,
+  async (req, res, next) => {
+    let uploadedPath = null;
+    try {
+      const role = req.user && req.user.role ? String(req.user.role) : null;
+      if (!canManageFeatureFlags(role)) {
+        return res.status(403).send({
+          error: 'Forbidden: role not allowed to upload validation file',
+          role: role || null,
+        });
+      }
+
+      const enabled = await isValidationFileUploadEnabled();
+      if (!enabled) {
+        if (req.uploadInfo && req.uploadInfo.path) {
+          await cleanupUploadedFile(req.uploadInfo.path);
+        }
+        return res.status(409).send({ error: 'Validation file upload is disabled by feature flag' });
+      }
+
+      if (!req.uploadInfo) {
+        return res.status(400).send({ error: 'File wajib diunggah' });
+      }
+
+      uploadedPath = req.uploadInfo.path;
+
+      const uploaderId = await resolveUploaderId(req);
+
+      // Move file into uploads/validation/ for easier management
+      const projectRoot = path.join(__dirname, '..', '..');
+      const validationDir = path.join(projectRoot, 'uploads', 'validation');
+      await fs.mkdir(validationDir, { recursive: true });
+
+      const destPath = path.join(validationDir, req.uploadInfo.filename);
+      try {
+        await fs.rename(uploadedPath, destPath);
+        uploadedPath = destPath;
+      } catch {
+        // If move fails, keep original path
+      }
+
+      await logAdminAction(req, 'upload_validation_file', 'ValidationFile', {
+        originalname: req.uploadInfo.originalname,
+        filename: req.uploadInfo.filename,
+        size: req.uploadInfo.size,
+        mimetype: req.uploadInfo.mimetype,
+        uploadedById: uploaderId,
+      });
+
+      res.status(201).send({
+        ok: true,
+        filename: req.uploadInfo.originalname,
+        storedAs: req.uploadInfo.filename,
+        fileSize: req.uploadInfo.size,
+        mimetype: req.uploadInfo.mimetype,
+      });
+    } catch (err) {
+      if (uploadedPath) {
+        await cleanupUploadedFile(uploadedPath);
+      }
+      next(err);
     }
   }
 );

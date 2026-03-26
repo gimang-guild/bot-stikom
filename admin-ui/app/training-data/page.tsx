@@ -88,6 +88,7 @@ const fallbackTrainingData = [
 export default function TrainingDataPage() {
   const [items, setItems] = useState<TrainingItem[] | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const validationFileInputRef = useRef<HTMLInputElement | null>(null)
   const [isUploading, setIsUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
@@ -107,6 +108,9 @@ export default function TrainingDataPage() {
   const [validationFileEnabled, setValidationFileEnabled] = useState<boolean | null>(null)
   const [isValidationFlagLoading, setIsValidationFlagLoading] = useState(false)
   const [validationFlagError, setValidationFlagError] = useState<string | null>(null)
+  const [isValidationUploading, setIsValidationUploading] = useState(false)
+  const [validationUploadError, setValidationUploadError] = useState<string | null>(null)
+  const [lastValidationUpload, setLastValidationUpload] = useState<{ filename: string; storedAs?: string } | null>(null)
 
   const [ragQuestion, setRagQuestion] = useState('')
   const [ragResult, setRagResult] = useState<any>(null)
@@ -179,6 +183,36 @@ export default function TrainingDataPage() {
       setValidationFlagError(msg)
     } finally {
       setIsValidationFlagLoading(false)
+    }
+  }
+
+  async function uploadValidationFile(file: File) {
+    if (!file) return
+    setIsValidationUploading(true)
+    setValidationUploadError(null)
+    setLastValidationUpload(null)
+
+    try {
+      const fd = new FormData()
+      fd.append('file', file)
+      const resp = await adminFetchJson<{ ok?: boolean; filename?: string; storedAs?: string }>('/admin/training/validation/upload', {
+        method: 'POST',
+        body: fd,
+      })
+      setLastValidationUpload({
+        filename: resp?.filename ? String(resp.filename) : file.name,
+        storedAs: resp?.storedAs ? String(resp.storedAs) : undefined,
+      })
+    } catch (e: any) {
+      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Validation upload failed')
+      setValidationUploadError(msg)
+    } finally {
+      setIsValidationUploading(false)
+      try {
+        if (validationFileInputRef.current) validationFileInputRef.current.value = ''
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -421,15 +455,44 @@ export default function TrainingDataPage() {
                   </p>
                 </div>
               </div>
-              <Button variant="secondary" disabled>
-                Browse Validation File
-              </Button>
+              {canManageValidationFlag ? (
+                <>
+                  <Button
+                    variant="secondary"
+                    onClick={() => validationFileInputRef.current?.click()}
+                    disabled={isValidationUploading || isValidationFlagLoading}
+                  >
+                    {isValidationUploading ? 'Uploading...' : 'Upload Validation File'}
+                  </Button>
+                  <input
+                    ref={validationFileInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files && e.target.files[0]
+                      if (f) void uploadValidationFile(f)
+                    }}
+                  />
+                </>
+              ) : (
+                <Badge variant="secondary">No permission</Badge>
+              )}
             </div>
           ) : (
             <p className="mt-4 text-sm text-muted-foreground">
               Fitur validation file sedang dimatikan.
             </p>
           )}
+
+          {lastValidationUpload ? (
+            <p className="mt-3 text-sm text-muted-foreground">
+              Uploaded: <span className="font-medium">{lastValidationUpload.filename}</span>
+            </p>
+          ) : null}
+
+          {validationUploadError ? (
+            <p className="mt-3 text-sm text-destructive whitespace-pre-wrap">{validationUploadError}</p>
+          ) : null}
 
           {validationFlagError ? (
             <p className="mt-3 text-sm text-destructive whitespace-pre-wrap">{validationFlagError}</p>
