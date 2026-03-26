@@ -57,6 +57,23 @@ module.exports = function (provider) {
     return r === 'admin' || r === 'superadmin';
   }
 
+  function isMarketingRole(role) {
+    const r = String(role || '').toLowerCase();
+    return r === 'marketing';
+  }
+
+  function canManageFeatureFlags(role) {
+    return isAdminRole(role) || isMarketingRole(role);
+  }
+
+  function parseBooleanSetting(value, fallback = false) {
+    if (typeof value === 'boolean') return value;
+    if (value === null || typeof value === 'undefined') return fallback;
+    const s = String(value).trim().toLowerCase();
+    if (!s) return fallback;
+    return s === '1' || s === 'true' || s === 'yes' || s === 'on' || s === 'enabled';
+  }
+
   function roleToDivisionKey(role) {
     const r = String(role || '').toLowerCase().trim();
     if (!r || isAdminRole(r)) return null;
@@ -95,6 +112,8 @@ module.exports = function (provider) {
         (method === 'GET' && path === '/analytics/engagement') ||
         (method === 'GET' && path === '/analytics/handover') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||
+        (method === 'GET' && path === '/feature-flags/validation-file') ||
+        (method === 'PUT' && path === '/feature-flags/validation-file') ||
         (method === 'GET' && (path === '/training' || /^\/training\//.test(path))) ||
         (method === 'POST' && (path === '/training/upload')) ||
         (method === 'POST' && (path === '/training/upload-bulk')) ||
@@ -129,6 +148,54 @@ module.exports = function (provider) {
         divisionKey
       }
     });
+  });
+
+  // Feature flags (persistent via Setting)
+  const VALIDATION_FILE_FLAG_KEY = 'feature.validationFileUpload.enabled';
+
+  router.get('/feature-flags/validation-file', async (req, res, next) => {
+    try {
+      const s = await prisma.setting.findUnique({ where: { key: VALIDATION_FILE_FLAG_KEY } }).catch(() => null);
+      const enabled = parseBooleanSetting(s && s.value, false);
+      res.send({ ok: true, key: VALIDATION_FILE_FLAG_KEY, enabled });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.put('/feature-flags/validation-file', async (req, res, next) => {
+    try {
+      const role = req.user && req.user.role ? String(req.user.role) : null;
+      if (!canManageFeatureFlags(role)) {
+        return res.status(403).send({
+          error: 'Forbidden: role not allowed to manage feature flags',
+          role: role || null,
+        });
+      }
+
+      const enabledRaw = req && req.body ? req.body.enabled : undefined;
+      if (typeof enabledRaw === 'undefined') {
+        return res.status(400).send({ error: "Field 'enabled' wajib diisi" });
+      }
+
+      const enabled = parseBooleanSetting(enabledRaw, false);
+
+      const s = await prisma.setting.upsert({
+        where: { key: VALIDATION_FILE_FLAG_KEY },
+        create: { key: VALIDATION_FILE_FLAG_KEY, value: enabled ? 'true' : 'false' },
+        update: { value: enabled ? 'true' : 'false' },
+      });
+
+      await logAdminAction(req, 'set_feature_flag_validation_file', 'Setting', {
+        key: VALIDATION_FILE_FLAG_KEY,
+        enabled,
+        settingId: s.id,
+      });
+
+      res.send({ ok: true, key: VALIDATION_FILE_FLAG_KEY, enabled });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Admin docs (markdown)

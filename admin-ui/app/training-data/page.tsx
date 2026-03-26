@@ -99,6 +99,15 @@ export default function TrainingDataPage() {
   const role = ident && ident.role ? String(ident.role) : null
   const canUpload = !!getAdminToken()
 
+  const canManageValidationFlag = useMemo(() => {
+    const r = String(role || '').toLowerCase().trim()
+    return r === 'admin' || r === 'superadmin' || r === 'marketing'
+  }, [role])
+
+  const [validationFileEnabled, setValidationFileEnabled] = useState<boolean | null>(null)
+  const [isValidationFlagLoading, setIsValidationFlagLoading] = useState(false)
+  const [validationFlagError, setValidationFlagError] = useState<string | null>(null)
+
   const [ragQuestion, setRagQuestion] = useState('')
   const [ragResult, setRagResult] = useState<any>(null)
   const [ragError, setRagError] = useState<string | null>(null)
@@ -125,6 +134,53 @@ export default function TrainingDataPage() {
       cancelled = true
     }
   }, [])
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadFlag() {
+      if (!getAdminToken()) return
+
+      setIsValidationFlagLoading(true)
+      setValidationFlagError(null)
+
+      try {
+        const res = await adminFetchJson<{ ok?: boolean; enabled?: boolean }>('/admin/feature-flags/validation-file')
+        if (cancelled) return
+        setValidationFileEnabled(!!res?.enabled)
+      } catch (e: any) {
+        if (cancelled) return
+        setValidationFileEnabled(false)
+        const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Failed to load feature flag')
+        setValidationFlagError(msg)
+      } finally {
+        if (!cancelled) setIsValidationFlagLoading(false)
+      }
+    }
+
+    loadFlag()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  async function toggleValidationFileEnabled(nextEnabled: boolean) {
+    setIsValidationFlagLoading(true)
+    setValidationFlagError(null)
+
+    try {
+      const res = await adminFetchJson<{ ok?: boolean; enabled?: boolean }>('/admin/feature-flags/validation-file', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: nextEnabled }),
+      })
+      setValidationFileEnabled(!!res?.enabled)
+    } catch (e: any) {
+      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Failed to update feature flag')
+      setValidationFlagError(msg)
+    } finally {
+      setIsValidationFlagLoading(false)
+    }
+  }
 
   async function refresh() {
     try {
@@ -325,6 +381,61 @@ export default function TrainingDataPage() {
           Upload Dataset
         </Button>
       </div>
+
+      {validationFileEnabled === true || canManageValidationFlag ? (
+        <Card className="p-6">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="text-lg font-semibold">Upload Validation File</h2>
+              <p className="text-sm text-muted-foreground mt-1">
+                Fitur ini masih belum final. Bisa di-enable/disable oleh Admin/Marketing.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {validationFileEnabled !== null ? (
+                <Badge variant={validationFileEnabled ? 'default' : 'secondary'}>
+                  {validationFileEnabled ? 'Enabled' : 'Disabled'}
+                </Badge>
+              ) : null}
+              {canManageValidationFlag ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void toggleValidationFileEnabled(!validationFileEnabled)}
+                  disabled={isValidationFlagLoading || validationFileEnabled === null}
+                >
+                  {validationFileEnabled ? 'Disable' : 'Enable'}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+
+          {validationFileEnabled ? (
+            <div className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-border p-4">
+              <div className="flex items-center gap-3">
+                <Upload className="h-5 w-5 text-muted-foreground" />
+                <div>
+                  <p className="text-sm font-medium">Validation upload</p>
+                  <p className="text-xs text-muted-foreground">
+                    (Coming soon) Upload untuk kebutuhan validasi internal.
+                  </p>
+                </div>
+              </div>
+              <Button variant="secondary" disabled>
+                Browse Validation File
+              </Button>
+            </div>
+          ) : (
+            <p className="mt-4 text-sm text-muted-foreground">
+              Fitur validation file sedang dimatikan.
+            </p>
+          )}
+
+          {validationFlagError ? (
+            <p className="mt-3 text-sm text-destructive whitespace-pre-wrap">{validationFlagError}</p>
+          ) : null}
+        </Card>
+      ) : null}
 
       <Card className="p-12 border-2 border-dashed">
         <div className="text-center">
