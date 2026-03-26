@@ -15,7 +15,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
 
 type ChatMessage = {
   direction?: 'user' | 'bot' | 'agent' | 'system' | string
@@ -32,60 +32,10 @@ type ChatListItem = {
   lastMessage?: ChatMessage | null
 }
 
-const fallbackHistory = [
-  {
-    id: '1',
-    sender: 'John Doe',
-    message: 'Hello, can you help me?',
-    type: 'incoming',
-    timestamp: '2024-03-24 10:30',
-    status: 'delivered',
-  },
-  {
-    id: '2',
-    sender: 'Bot',
-    message: 'Sure! What do you need help with?',
-    type: 'outgoing',
-    timestamp: '2024-03-24 10:31',
-    status: 'delivered',
-  },
-  {
-    id: '3',
-    sender: 'Jane Smith',
-    message: 'I need information about pricing',
-    type: 'incoming',
-    timestamp: '2024-03-24 10:45',
-    status: 'delivered',
-  },
-  {
-    id: '4',
-    sender: 'Bot',
-    message: 'Check our pricing page for more details',
-    type: 'outgoing',
-    timestamp: '2024-03-24 10:46',
-    status: 'failed',
-  },
-  {
-    id: '5',
-    sender: 'Mike Wilson',
-    message: 'Thanks for the help!',
-    type: 'incoming',
-    timestamp: '2024-03-24 11:00',
-    status: 'read',
-  },
-  {
-    id: '6',
-    sender: 'Bot',
-    message: 'You are welcome!',
-    type: 'outgoing',
-    timestamp: '2024-03-24 11:01',
-    status: 'delivered',
-  },
-]
-
 export default function HistoryPage() {
   const [query, setQuery] = useState('')
   const [items, setItems] = useState<ChatListItem[] | null>(null)
+  const [itemsError, setItemsError] = useState<string | null>(null)
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null)
   const [selectedMessages, setSelectedMessages] = useState<ChatMessage[] | null>(null)
   const [selectedTopQuestions, setSelectedTopQuestions] = useState<Array<{ question: string; count: number }>>([])
@@ -95,11 +45,22 @@ export default function HistoryPage() {
 
     async function load() {
       try {
+        setItemsError(null)
         const res = await adminFetchJson<ChatListItem[]>('/admin/chats?limit=200')
         if (cancelled) return
         setItems(Array.isArray(res) ? res : [])
-      } catch {
-        // Keep fallback UI on errors.
+      } catch (e) {
+        if (cancelled) return
+        let msg = 'Failed to load chat history from API.'
+        if (e instanceof AdminApiError) {
+          msg = `Failed to load chat history (${e.status}).`
+          if (e.status === 404) msg = 'History API not found (404). This usually means the UI is not served by the Node backend or reverse-proxy is not forwarding /admin/* to the bot server.'
+          if (e.status === 403) msg = 'Forbidden (403). Your admin role may not have access to view chats.'
+          if (e.status === 500) msg = 'Server error (500) while loading chats.'
+        }
+        setItemsError(msg)
+        // Important: do NOT show dummy sample data in production.
+        setItems([])
       }
     }
 
@@ -183,7 +144,7 @@ export default function HistoryPage() {
   }, [selectedChatId])
 
   const rows = useMemo(() => {
-    if (!items) return fallbackHistory
+    if (!items) return []
 
     const mapped = items
       .filter((c) => c && c.lastMessage && c.lastMessage.message)
@@ -299,6 +260,22 @@ export default function HistoryPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
+                {itemsError ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">
+                      {itemsError}
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
+                {items && items.length === 0 && !itemsError ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-sm text-muted-foreground">
+                      No chats found yet. If you expect chats, verify the bot is receiving messages and that this UI points to the correct backend.
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+
                 {tableRows.map((row) => {
                   if (row.kind === 'day') {
                     return (
