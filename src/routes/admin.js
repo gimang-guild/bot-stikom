@@ -1630,27 +1630,39 @@ router.post('/upload', upload.single('file'), async (req, res, next) => {
       }
 
       const chatIds = chats.map(c => c.chatId);
-      const sessions = await prisma.session.findMany({
-        where: { chatId: { in: chatIds } }
-      });
 
-      const sessionMap = new Map();
-      sessions.forEach(s => {
-        sessionMap.set(s.chatId, s);
-      });
+      // IMPORTANT: avoid selecting Session.data in bulk.
+      // Large/malformed JSON or DB-provider differences can cause 500s.
+      const sessions = await prisma.session.findMany({
+        where: { chatId: { in: chatIds } },
+        select: { chatId: true, updatedAt: true }
+      }).catch(() => []);
+
+      const sessionUpdatedAtMap = new Map();
+      (sessions || []).forEach(s => sessionUpdatedAtMap.set(s.chatId, s.updatedAt));
+
+      const lastMessagePairs = await Promise.all(
+        chatIds.map(async (chatId) => {
+          try {
+            const messages = await getChatMessages(chatId);
+            const lastMessage = Array.isArray(messages) && messages.length > 0 ? messages[messages.length - 1] : null;
+            return [chatId, lastMessage];
+          } catch {
+            return [chatId, null];
+          }
+        })
+      );
+      const lastMessageMap = new Map(lastMessagePairs);
 
       const result = chats.map(chat => {
-        const session = sessionMap.get(chat.chatId);
-        const data = session && session.data ? session.data : {};
-        const messages = Array.isArray(data.messages) ? data.messages : [];
-        const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
-
+        const updatedAt = sessionUpdatedAtMap.get(chat.chatId) || chat.lastSeenAt;
         return {
           chatId: chat.chatId,
           status: chat.status,
+          updatedAt,
           lastSeenAt: chat.lastSeenAt,
           optIn: chat.optIn,
-          lastMessage
+          lastMessage: lastMessageMap.get(chat.chatId) || null
         };
       });
 
