@@ -16,6 +16,7 @@ const path = require('path');
 const fs = require('fs');
 const helmet = require('helmet');
 const cors = require('cors');
+const crypto = require('crypto');
 const logger = require('./logger');
 
 // Provider adapter: saat ini kita menggunakan mock untuk mode lokal/dev
@@ -107,6 +108,20 @@ app.use(express.json({
     }
   }
 }));
+
+// 3.25. Attach a requestId for correlation (useful in production where error messages are hidden)
+app.use((req, res, next) => {
+  try {
+    const requestId = (typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    req.requestId = requestId;
+    res.setHeader('x-request-id', requestId);
+  } catch (e) {
+    // ignore
+  }
+  next();
+});
 
 // 3.5. Serve static files (admin panel HTML)
 // NOTE: Avoid serving the entire project root as static files in production.
@@ -317,9 +332,10 @@ if (!disableScheduler) {
 
 // === ERROR HANDLING MIDDLEWARE ===
 app.use((err, req, res, next) => {
-  logger.error({ err }, '[Error Handler]');
+  logger.error({ requestId: req && req.requestId ? req.requestId : undefined, err }, '[Error Handler]');
   res.status(err.status || 500).send({
-    error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message
+    error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
+    requestId: req && req.requestId ? req.requestId : undefined
   });
 });
 
