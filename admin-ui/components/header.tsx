@@ -3,7 +3,7 @@
 import { Bell, Moon, Search, Sun, User } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { useTheme } from 'next-themes'
-import { getAdminIdentity, initialsFromName } from '@/lib/adminIdentity'
+import { clearAdminToken, getAdminIdentity, initialsFromName, onAdminTokenChanged } from '@/lib/adminIdentity'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import {
@@ -15,6 +15,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { useEffect, useMemo, useState } from 'react'
 
 export function Header() {
   const router = useRouter()
@@ -22,17 +23,29 @@ export function Header() {
 
   const isDark = resolvedTheme === 'dark'
 
-  const ident = getAdminIdentity()
-  const displayName = (ident && (ident.displayName || ident.username)) ? String(ident.displayName || ident.username) : 'User'
-  const role = ident && ident.role ? String(ident.role) : null
-  const avatarText = initialsFromName(displayName)
+  const [ident, setIdent] = useState(() => getAdminIdentity())
+
+  useEffect(() => {
+    // Keep header identity in sync with token changes.
+    return onAdminTokenChanged(() => {
+      setIdent(getAdminIdentity())
+    })
+  }, [])
+
+  const displayName = useMemo(() => {
+    return (ident && (ident.displayName || ident.username))
+      ? String(ident.displayName || ident.username)
+      : 'User'
+  }, [ident])
+
+  const role = useMemo(() => {
+    return ident && ident.role ? String(ident.role) : null
+  }, [ident])
+
+  const avatarText = useMemo(() => initialsFromName(displayName), [displayName])
 
   function handleLogout() {
-    try {
-      window.localStorage.removeItem('admin_token')
-    } catch {
-      // ignore
-    }
+    clearAdminToken()
     router.push('/login')
   }
 

@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { setAdminToken } from '@/lib/adminIdentity'
 
 function getAdminToken(): string | null {
   try {
@@ -78,7 +79,7 @@ export default function LoginPage() {
       }
 
       try {
-        window.localStorage.setItem('admin_token', data.token)
+        setAdminToken(data.token)
       } catch {
         // ignore
       }

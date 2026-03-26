@@ -1,5 +1,10 @@
 'use client'
 
+const ADMIN_TOKEN_STORAGE_KEY = 'admin_token'
+
+// Fired when the token is changed within the same tab.
+const ADMIN_TOKEN_CHANGED_EVENT = 'admin_token_changed'
+
 export type AdminIdentity = {
   adminId?: string | null
   username?: string | null
@@ -17,10 +22,53 @@ function base64UrlDecode(input: string) {
 
 export function getAdminToken(): string | null {
   try {
-    const t = window.localStorage.getItem('admin_token')
+    const t = window.localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY)
     return t && t.trim() ? t : null
   } catch {
     return null
+  }
+}
+
+export function setAdminToken(token: string) {
+  try {
+    window.localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, String(token || ''))
+  } catch {
+    // ignore
+  }
+
+  try {
+    window.dispatchEvent(new Event(ADMIN_TOKEN_CHANGED_EVENT))
+  } catch {
+    // ignore
+  }
+}
+
+export function clearAdminToken() {
+  try {
+    window.localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY)
+  } catch {
+    // ignore
+  }
+
+  try {
+    window.dispatchEvent(new Event(ADMIN_TOKEN_CHANGED_EVENT))
+  } catch {
+    // ignore
+  }
+}
+
+export function onAdminTokenChanged(listener: () => void) {
+  try {
+    window.addEventListener(ADMIN_TOKEN_CHANGED_EVENT, listener)
+    return () => {
+      try {
+        window.removeEventListener(ADMIN_TOKEN_CHANGED_EVENT, listener)
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    return () => {}
   }
 }
 
