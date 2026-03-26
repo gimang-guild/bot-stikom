@@ -2038,6 +2038,9 @@ router.get('/analytics/export/csv', async (req, res, next) => {
 router.get('/whatsapp/config', async (req, res, next) => {
   try {
     console.log('[GET /admin/whatsapp/config] Mengambil konfigurasi WhatsApp...');
+
+    const isWatiMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati') ||
+      String(process.env.WHATSAPP_PROVIDER || '').toLowerCase() === 'wati';
     
     const config = {
       provider: process.env.WHATSAPP_PROVIDER || 'mock',
@@ -2045,12 +2048,48 @@ router.get('/whatsapp/config', async (req, res, next) => {
       businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID ? '***' + process.env.WHATSAPP_BUSINESS_ACCOUNT_ID.slice(-6) : '',
       webhookVerifyToken: process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '',
       webhookUrl: process.env.WHATSAPP_WEBHOOK_URL || '',
-      isConfigured: !!(process.env.WHATSAPP_API_KEY && process.env.WHATSAPP_PHONE_NUMBER_ID)
+      isConfigured: isWatiMode
+        ? Boolean(process.env.WHATSAPP_API_KEY)
+        : Boolean(process.env.WHATSAPP_API_KEY && process.env.WHATSAPP_PHONE_NUMBER_ID),
+      isWatiMode
     };
 
     res.send(config);
   } catch (err) {
     console.error('[GET /admin/whatsapp/config] Error:', err.message);
+    next(err);
+  }
+});
+
+/**
+ * GET /admin/whatsapp/webhook-diagnostics
+ * Lightweight diagnostics to confirm whether inbound WATI webhook is hitting this server.
+ * Values are stored as Setting rows (no secrets are stored).
+ */
+router.get('/whatsapp/webhook-diagnostics', async (req, res, next) => {
+  try {
+    const keys = [
+      'wati_last_webhook_accepted_at',
+      'wati_last_webhook_rejected_at',
+      'wati_last_webhook_rejected_meta',
+      'wati_last_webhook_ignored_at',
+      'wati_last_webhook_ignored_reason',
+      'wati_last_webhook_payload_shape',
+      'wati_last_webhook_extracted',
+      'wati_last_webhook_forwarded_at',
+      'wati_last_webhook_forward_result'
+    ];
+
+    const rows = await prisma.setting.findMany({ where: { key: { in: keys } } }).catch(() => []);
+    const map = {};
+    for (const r of rows) map[r.key] = r.value;
+
+    res.send({
+      keys,
+      values: map
+    });
+  } catch (err) {
+    console.error('[GET /admin/whatsapp/webhook-diagnostics] Error:', err.message);
     next(err);
   }
 });
@@ -2176,6 +2215,23 @@ router.get('/whatsapp/webhook-setup', async (req, res, next) => {
       const basePath = String(u.pathname || '/').replace(/\/+$/, '');
       const base = basePath.replace(/\/(wati\/webhook|webhook)$/i, '');
       u.pathname = isWatiMode ? `${base}/wati/webhook` : `${base}/webhook`;
+
+      // WATI often doesn't support a separate token/secret field.
+      // In production, if verifyToken is configured and token requirement is not explicitly disabled,
+      // include the token in the URL query so requests can be authenticated.
+      const watiRequireTokenRaw = String(process.env.WATI_WEBHOOK_REQUIRE_TOKEN || '').toLowerCase().trim();
+      const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+      const hasVerifyToken = Boolean(String(verifyToken || '').trim());
+      const requireWatiToken =
+        watiRequireTokenRaw === 'true' ? true :
+        watiRequireTokenRaw === 'false' ? false :
+        (isProduction && hasVerifyToken);
+      if (isWatiMode && requireWatiToken && hasVerifyToken) {
+        if (!u.searchParams.has('token') && !u.searchParams.has('verify_token')) {
+          u.searchParams.set('token', verifyToken);
+        }
+      }
+
       suggestedWebhookUrl = u.toString();
     } catch (e) {
       // keep as-is if invalid URL
@@ -2202,7 +2258,7 @@ router.get('/whatsapp/webhook-setup', async (req, res, next) => {
         verifyToken,
         environment: process.env.NODE_ENV || 'development',
         note: isWatiMode
-          ? 'Mode WATI terdeteksi. Gunakan /wati/webhook (server juga menerima /webhook sebagai alias). Untuk development, gunakan ngrok untuk expose server lokal.'
+          ? 'Mode WATI terdeteksi. Gunakan /wati/webhook. Jika server mewajibkan token (umumnya production), dan WATI tidak punya field token/secret, tambahkan ?token=<verifyToken> di URL. Server juga menerima /webhook sebagai alias. Untuk development, gunakan ngrok untuk expose server lokal.'
           : 'Untuk development, gunakan ngrok: https://ngrok.com untuk expose server lokal'
       }
     });

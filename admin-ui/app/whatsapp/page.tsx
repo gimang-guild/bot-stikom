@@ -24,9 +24,23 @@ type WebhookSetup = {
   }
 }
 
+type WebhookDiagnostics = {
+  values?: Record<string, string>
+}
+
+function safeJsonParse<T>(value: string | undefined | null): T | null {
+  if (!value) return null
+  try {
+    return JSON.parse(value) as T
+  } catch {
+    return null
+  }
+}
+
 export default function WhatsAppPage() {
   const [config, setConfig] = useState<WhatsAppConfig | null>(null)
   const [webhookSetup, setWebhookSetup] = useState<WebhookSetup | null>(null)
+  const [diagnostics, setDiagnostics] = useState<WebhookDiagnostics | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -40,6 +54,13 @@ export default function WhatsAppPage() {
         if (cancelled) return
         setConfig(cfg || null)
         setWebhookSetup(setup || null)
+
+        try {
+          const diag = await adminFetchJson<WebhookDiagnostics>('/admin/whatsapp/webhook-diagnostics')
+          if (!cancelled) setDiagnostics(diag || null)
+        } catch {
+          // ignore diagnostics errors
+        }
       } catch {
         // Keep defaults.
       }
@@ -50,6 +71,18 @@ export default function WhatsAppPage() {
       cancelled = true
     }
   }, [])
+
+  const diagValues = diagnostics && diagnostics.values ? diagnostics.values : {}
+  const lastAcceptedAt = diagValues['wati_last_webhook_accepted_at'] || '—'
+  const lastRejectedAt = diagValues['wati_last_webhook_rejected_at'] || '—'
+  const lastRejectedMetaRaw = diagValues['wati_last_webhook_rejected_meta'] || ''
+  const lastIgnoredAt = diagValues['wati_last_webhook_ignored_at'] || '—'
+  const lastIgnoredReason = diagValues['wati_last_webhook_ignored_reason'] || '—'
+  const lastForwardedAt = diagValues['wati_last_webhook_forwarded_at'] || '—'
+  const forwardResultRaw = diagValues['wati_last_webhook_forward_result'] || ''
+
+  const rejectedMeta = safeJsonParse<{ source?: string; hasProvidedToken?: boolean; providedTokenLength?: number; expectedTokenLength?: number }>(lastRejectedMetaRaw)
+  const forwardResult = safeJsonParse<{ ok?: boolean; error?: string }>(forwardResultRaw)
 
   const phoneNumberId = config && typeof config.phoneNumberId === 'string'
     ? config.phoneNumberId
@@ -223,6 +256,48 @@ export default function WhatsAppPage() {
                 <Button variant="outline" className="w-full" onClick={handleTestWebhook}>
                   Test Webhook
                 </Button>
+              </div>
+            </div>
+          </Card>
+
+          {/* Webhook Diagnostics */}
+          <Card className="p-6">
+            <div className="space-y-4">
+              <h3 className="font-semibold">Webhook Diagnostics</h3>
+              <p className="text-sm text-muted-foreground">
+                Ini membantu memastikan webhook WATI benar-benar masuk ke server (diterima/ditolak/diabaikan) dan apakah forward ke engine berhasil.
+              </p>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Last Accepted</p>
+                  <p className="text-sm text-muted-foreground break-all">{lastAcceptedAt}</p>
+                </div>
+
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Last Rejected</p>
+                  <p className="text-sm text-muted-foreground break-all">{lastRejectedAt}</p>
+                  {rejectedMeta ? (
+                    <p className="text-xs text-muted-foreground">
+                      source: {rejectedMeta.source || '—'}; hasToken: {String(!!rejectedMeta.hasProvidedToken)}; len: {String(rejectedMeta.providedTokenLength ?? '—')} / {String(rejectedMeta.expectedTokenLength ?? '—')}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Last Ignored</p>
+                  <p className="text-sm text-muted-foreground break-all">{lastIgnoredAt}</p>
+                  <p className="text-xs text-muted-foreground">reason: {lastIgnoredReason}</p>
+                </div>
+
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Last Forward</p>
+                  <p className="text-sm text-muted-foreground break-all">{lastForwardedAt}</p>
+                  <p className="text-xs text-muted-foreground">
+                    result: {forwardResult ? (forwardResult.ok ? 'ok' : 'failed') : (forwardResultRaw ? 'unknown' : '—')}
+                    {forwardResult && !forwardResult.ok && forwardResult.error ? ` (${String(forwardResult.error).slice(0, 120)})` : ''}
+                  </p>
+                </div>
               </div>
             </div>
           </Card>

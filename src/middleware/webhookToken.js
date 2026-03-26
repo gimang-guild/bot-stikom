@@ -29,7 +29,8 @@ function requireWebhookToken(expectedToken, opts = {}) {
     headerName = 'x-webhook-token',
     queryParamNames = ['token', 'verify_token'],
     allowIfExpectedMissing = true,
-    errorStatus = 401
+    errorStatus = 401,
+    onReject = null
   } = opts;
 
   return (req, res, next) => {
@@ -46,13 +47,29 @@ function requireWebhookToken(expectedToken, opts = {}) {
 
     const bearerToken = extractBearerToken(req.headers ? req.headers.authorization : null);
 
-    const provided = firstNonEmptyString(
-      typeof headerToken === 'string' ? headerToken : null,
-      bearerToken,
-      queryToken
-    );
+    const providedFromHeader = typeof headerToken === 'string' ? headerToken : null;
+    const provided = firstNonEmptyString(providedFromHeader, bearerToken, queryToken);
 
     if (provided && constantTimeEquals(provided, expected)) return next();
+
+    if (typeof onReject === 'function') {
+      let source = null;
+      if (provided && providedFromHeader && provided === providedFromHeader) source = 'header';
+      else if (provided && bearerToken && provided === bearerToken) source = 'bearer';
+      else if (provided && queryToken && provided === queryToken) source = 'query';
+
+      try {
+        Promise.resolve(onReject({
+          path: req.originalUrl,
+          hasProvidedToken: Boolean(provided),
+          providedTokenLength: provided ? String(provided).length : 0,
+          expectedTokenLength: expected ? String(expected).length : 0,
+          source
+        })).catch(() => {});
+      } catch (e) {
+        // ignore diagnostics errors
+      }
+    }
 
     return res.status(errorStatus).send({ error: 'unauthorized' });
   };

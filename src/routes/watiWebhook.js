@@ -3,6 +3,39 @@ const axios = require('axios');
 const router = express.Router();
 const logger = require('../logger');
 const { requireWebhookToken } = require('../middleware/webhookToken');
+const prisma = require('../db');
+
+const DIAG_KEYS = {
+  acceptedAt: 'wati_last_webhook_accepted_at',
+  rejectedAt: 'wati_last_webhook_rejected_at',
+  rejectedMeta: 'wati_last_webhook_rejected_meta',
+  ignoredAt: 'wati_last_webhook_ignored_at',
+  ignoredReason: 'wati_last_webhook_ignored_reason',
+  payloadShape: 'wati_last_webhook_payload_shape',
+  extracted: 'wati_last_webhook_extracted',
+  forwardedAt: 'wati_last_webhook_forwarded_at',
+  forwardResult: 'wati_last_webhook_forward_result'
+};
+
+async function upsertSetting(key, value) {
+  try {
+    if (!key) return;
+    const v = (typeof value === 'string') ? value : JSON.stringify(value);
+    await prisma.setting.upsert({
+      where: { key },
+      create: { key, value: v },
+      update: { value: v }
+    });
+  } catch (e) {
+    // diagnostics must never break webhook
+  }
+}
+
+function truncateString(s, maxLen = 600) {
+  const raw = (typeof s === 'string') ? s : '';
+  if (raw.length <= maxLen) return raw;
+  return raw.slice(0, maxLen) + '…';
+}
 
 function getString(v) {
   return (typeof v === 'string') ? v : '';
@@ -138,7 +171,20 @@ const requireWatiToken =
   watiRequireTokenRaw === 'false' ? false :
   (isProduction && hasVerifyToken);
 if (requireWatiToken) {
-  router.post('/webhook', requireWebhookToken(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN), async (req, res) => {
+  router.post('/webhook', requireWebhookToken(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN, {
+    onReject: ({ path, hasProvidedToken, providedTokenLength, expectedTokenLength, source }) => {
+      const now = new Date().toISOString();
+      void upsertSetting(DIAG_KEYS.rejectedAt, now);
+      void upsertSetting(DIAG_KEYS.rejectedMeta, truncateString(JSON.stringify({
+        at: now,
+        path,
+        source,
+        hasProvidedToken,
+        providedTokenLength,
+        expectedTokenLength
+      })));
+    }
+  }), async (req, res) => {
     return watiWebhookHandler(req, res);
   });
 } else {
@@ -159,10 +205,23 @@ async function watiWebhookHandler(req, res) {
       logger.info({ preview: sanitizePreview(body) }, '[WATI Webhook] payload preview (missing phone/text)');
     }
 
+    const nowIso = new Date().toISOString();
+    void upsertSetting(DIAG_KEYS.acceptedAt, nowIso);
+    void upsertSetting(DIAG_KEYS.payloadShape, truncateString(JSON.stringify({ at: nowIso, path: req.originalUrl, preview: sanitizePreview(body) })));
+    void upsertSetting(DIAG_KEYS.extracted, truncateString(JSON.stringify({
+      at: nowIso,
+      hasPhone: Boolean(phone),
+      hasText: Boolean(String(text || '').trim()),
+      messageId: messageId || null,
+      phoneLast4: phone ? String(phone).slice(-4) : null
+    })));
+
     // Acknowledge immediately
     res.status(200).send('ok');
 
     if (!phone) {
+      void upsertSetting(DIAG_KEYS.ignoredAt, nowIso);
+      void upsertSetting(DIAG_KEYS.ignoredReason, 'no_phone');
       logger.warn({ preview: sanitizePreview(body) }, '[WATI Webhook] no phone found in payload');
       return;
     }
@@ -170,6 +229,8 @@ async function watiWebhookHandler(req, res) {
     // Many WATI event types are delivery/read/status updates and won't include inbound user text.
     // Only forward actual inbound messages.
     if (!String(text || '').trim()) {
+      void upsertSetting(DIAG_KEYS.ignoredAt, nowIso);
+      void upsertSetting(DIAG_KEYS.ignoredReason, 'empty_text');
       logger.info({ phone, messageId, preview: sanitizePreview(body) }, '[WATI Webhook] ignoring event with empty text (likely status update)');
       return;
     }
@@ -221,8 +282,13 @@ async function watiWebhookHandler(req, res) {
         headers: providerToken ? { 'x-webhook-token': providerToken } : undefined
       });
       logger.info('[WATI Webhook] forwarded to /provider/webhook', { phone, messageId });
+      void upsertSetting(DIAG_KEYS.forwardedAt, new Date().toISOString());
+      void upsertSetting(DIAG_KEYS.forwardResult, truncateString(JSON.stringify({ ok: true, at: new Date().toISOString() })));
     } catch (forwardErr) {
       logger.error({ err: forwardErr.response ? forwardErr.response.data || forwardErr.message : forwardErr.message }, '[WATI Webhook] forward failed');
+      const errMsg = forwardErr?.response ? (forwardErr.response.data || forwardErr.message) : forwardErr?.message;
+      void upsertSetting(DIAG_KEYS.forwardedAt, new Date().toISOString());
+      void upsertSetting(DIAG_KEYS.forwardResult, truncateString(JSON.stringify({ ok: false, at: new Date().toISOString(), error: errMsg ? String(errMsg) : 'unknown' })));
     }
   } catch (err) {
     logger.error({ err }, '[WATI Webhook] handler error');
