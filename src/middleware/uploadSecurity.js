@@ -6,7 +6,13 @@ const logger = require('../logger');
 // ===== FILE UPLOAD SECURITY CONFIGURATION =====
 
 // Allowed file types untuk training data
-const ALLOWED_FILE_TYPES = (process.env.ALLOWED_FILE_TYPES || 'txt,pdf,csv,docx,xls,xlsx,jpg,jpeg,png,gif,webp').split(',').map(t => t.trim());
+const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+// Safer production default: exclude Excel types due to known upstream `xlsx` advisories.
+// To allow Excel ingestion, explicitly set ALLOWED_FILE_TYPES to include `xls,xlsx`.
+const defaultAllowedTypes = isProduction
+  ? 'txt,pdf,csv,docx,jpg,jpeg,png,gif,webp'
+  : 'txt,pdf,csv,docx,xls,xlsx,jpg,jpeg,png,gif,webp';
+const ALLOWED_FILE_TYPES = (process.env.ALLOWED_FILE_TYPES || defaultAllowedTypes).split(',').map(t => t.trim());
 
 // Max file size (default 15MB)
 // Bisa dioverride via env MAX_FILE_SIZE (bytes)

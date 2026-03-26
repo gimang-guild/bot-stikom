@@ -93,19 +93,54 @@ function extractTitle(html) {
 async function fetchHtml(urlObj) {
   const timeoutMs = parseInt(process.env.URL_INGEST_TIMEOUT_MS || '15000', 10);
   const maxBytes = parseInt(process.env.URL_INGEST_MAX_BYTES || String(2 * 1024 * 1024), 10);
+  const maxRedirects = parseInt(process.env.URL_INGEST_MAX_REDIRECTS || '3', 10);
+  const followRedirects = String(process.env.URL_INGEST_FOLLOW_REDIRECTS || 'true').toLowerCase() !== 'false';
+  const safeMaxRedirects = Number.isFinite(maxRedirects) && maxRedirects >= 0 && maxRedirects <= 10 ? maxRedirects : 3;
 
-  const resp = await axios.get(urlObj.toString(), {
-    timeout: timeoutMs,
-    maxContentLength: maxBytes,
-    maxBodyLength: maxBytes,
-    responseType: 'text',
-    headers: {
-      'User-Agent': process.env.URL_INGEST_USER_AGENT || 'system_wa-bot/1.0 (+RAG ingest)'
-    },
-    validateStatus: (s) => s >= 200 && s < 400
-  });
+  const headers = {
+    'User-Agent': process.env.URL_INGEST_USER_AGENT || 'system_wa-bot/1.0 (+RAG ingest)'
+  };
 
-  return String(resp.data || '');
+  const requestOnce = async (u) => {
+    return await axios.get(u.toString(), {
+      timeout: timeoutMs,
+      maxContentLength: maxBytes,
+      maxBodyLength: maxBytes,
+      responseType: 'text',
+      headers,
+      // Prevent axios from auto-following redirects so we can validate each hop.
+      maxRedirects: 0,
+      validateStatus: (s) => s >= 200 && s < 400
+    });
+  };
+
+  let current = urlObj;
+  for (let i = 0; i <= (followRedirects ? safeMaxRedirects : 0); i++) {
+    if (!hostAllowed(current)) {
+      throw new Error('Host not allowed');
+    }
+
+    const resp = await requestOnce(current);
+
+    // Handle redirects manually so we can re-apply hostAllowlist/private-host checks.
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers ? resp.headers.location : null;
+      if (!loc) throw new Error('Redirect without Location header');
+      if (!followRedirects) throw new Error('Redirects disabled');
+
+      const next = new URL(String(loc), current);
+      if (!/^https?:$/.test(next.protocol)) throw new Error('Only http/https URLs are allowed');
+      next.hash = '';
+
+      if (i === safeMaxRedirects) throw new Error('Too many redirects');
+      current = next;
+      continue;
+    }
+
+    return String(resp.data || '');
+  }
+
+  throw new Error('Failed to fetch URL');
 }
 
 async function fetchRobotsTxt(siteUrl) {

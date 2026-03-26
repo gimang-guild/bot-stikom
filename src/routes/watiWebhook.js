@@ -2,6 +2,7 @@ const express = require('express');
 const axios = require('axios');
 const router = express.Router();
 const logger = require('../logger');
+const { requireWebhookToken } = require('../middleware/webhookToken');
 
 function getString(v) {
   return (typeof v === 'string') ? v : '';
@@ -123,7 +124,30 @@ router.get('/webhook', (req, res) => {
   res.status(200).send('ok');
 });
 
-router.post('/webhook', async (req, res) => {
+// Optional hardening: require token on webhook POST.
+// Recommended behavior:
+// - production: require token by default when WHATSAPP_WEBHOOK_VERIFY_TOKEN is configured
+// - non-production: keep open by default for convenience
+// Overrides:
+// - set WATI_WEBHOOK_REQUIRE_TOKEN=true/false explicitly
+const watiRequireTokenRaw = String(process.env.WATI_WEBHOOK_REQUIRE_TOKEN || '').toLowerCase().trim();
+const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+const hasVerifyToken = Boolean(String(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim());
+const requireWatiToken =
+  watiRequireTokenRaw === 'true' ? true :
+  watiRequireTokenRaw === 'false' ? false :
+  (isProduction && hasVerifyToken);
+if (requireWatiToken) {
+  router.post('/webhook', requireWebhookToken(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN), async (req, res) => {
+    return watiWebhookHandler(req, res);
+  });
+} else {
+  router.post('/webhook', async (req, res) => {
+    return watiWebhookHandler(req, res);
+  });
+}
+
+async function watiWebhookHandler(req, res) {
   try {
     const body = req.body || {};
 
@@ -186,12 +210,16 @@ router.post('/webhook', async (req, res) => {
     try {
       const internalPort = process.env.PORT || 4000;
       const timeoutMs = parseInt(process.env.WATI_FORWARD_TIMEOUT_MS || '60000', 10);
+      const providerToken = (process.env.PROVIDER_WEBHOOK_TOKEN || '').toString().trim();
       await axios.post(`http://localhost:${internalPort}/provider/webhook`, {
         chatId: phone,
         text,
         messageId,
         ts
-      }, { timeout: Number.isFinite(timeoutMs) ? timeoutMs : 60000 });
+      }, {
+        timeout: Number.isFinite(timeoutMs) ? timeoutMs : 60000,
+        headers: providerToken ? { 'x-webhook-token': providerToken } : undefined
+      });
       logger.info('[WATI Webhook] forwarded to /provider/webhook', { phone, messageId });
     } catch (forwardErr) {
       logger.error({ err: forwardErr.response ? forwardErr.response.data || forwardErr.message : forwardErr.message }, '[WATI Webhook] forward failed');
@@ -201,6 +229,6 @@ router.post('/webhook', async (req, res) => {
     // Ensure request gets acknowledged
     try { res.status(200).send('ok'); } catch (e) { /* ignore */ }
   }
-});
+}
 
 module.exports = router;

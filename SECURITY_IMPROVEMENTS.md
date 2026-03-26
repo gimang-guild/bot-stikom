@@ -29,11 +29,15 @@ JWT_EXPIRES_IN=24h
 ---
 
 ### 2. **File Upload Security** ✓
-- File type validation (whitelist: txt, pdf, csv, docx)
-- File size limit (default 10MB)
+- File type validation (whitelist, configurable via `ALLOWED_FILE_TYPES`)
+- File size limit (default 15MB; configurable)
 - Filename sanitization (prevent path traversal)
 - MIME type checking
 - Automatic cleanup uploaded file jika parsing gagal
+
+**Catatan penting (Production):**
+- Default production sekarang **tidak mengizinkan Excel (`xls/xlsx`)** kecuali di-enable eksplisit via `ALLOWED_FILE_TYPES`, karena `npm audit` melaporkan advisory high di dependency `xlsx` (no fix available).
+- Jika Excel harus diizinkan, gunakan limiter `EXCEL_MAX_SHEETS` dan `EXCEL_MAX_OUTPUT_CHARS`.
 
 **File yang dibuat:** `src/middleware/uploadSecurity.js`
 
@@ -46,8 +50,17 @@ JWT_EXPIRES_IN=24h
 
 **Configurasi di .env:**
 ```
-MAX_FILE_SIZE=10485760  # 10MB in bytes
-ALLOWED_FILE_TYPES=txt,pdf,csv,docx
+MAX_FILE_SIZE=15728640  # 15MB in bytes
+
+# Dev default biasanya lebih longgar (termasuk gambar dan Excel)
+ALLOWED_FILE_TYPES=txt,pdf,csv,docx,xls,xlsx,jpg,jpeg,png,gif,webp
+
+# Production recommended (tanpa Excel)
+# ALLOWED_FILE_TYPES=txt,pdf,csv,docx,jpg,jpeg,png,gif,webp
+
+# Excel safety limits (hanya relevan jika xls/xlsx diizinkan)
+EXCEL_MAX_SHEETS=10
+EXCEL_MAX_OUTPUT_CHARS=2097152
 ```
 
 **Update di route:** `src/routes/admin.js` - `/training/upload` endpoint
@@ -112,7 +125,49 @@ app.use(helmet({
 
 ---
 
-### 5. **Environment Configuration** ✓
+### 5. **CORS (Fail-Closed in Production)** ✓
+- Jika `ALLOWED_ORIGINS` di-set, server hanya mengizinkan origin yang ada di allowlist.
+- Jika `ALLOWED_ORIGINS` kosong:
+  - dev/test: allow any origin (convenience)
+  - production: **deny cross-origin by default** (fail-closed)
+- Escape hatch (tidak direkomendasikan): `CORS_ALLOW_ANY_ORIGIN=true`
+
+**Configurasi di .env (Production recommended):**
+```
+ALLOWED_ORIGINS=https://admin.your-domain.com
+# CORS_ALLOW_ANY_ORIGIN=false
+```
+
+---
+
+### 6. **Webhook Authentication (Recommended)** ✓
+- `/provider/webhook`: jika `PROVIDER_WEBHOOK_TOKEN` di-set, request harus menyertakan token (header `x-webhook-token` atau `Authorization: Bearer ...` atau `?token=`)
+- `/wati/webhook`: di production, token requirement otomatis aktif jika `WHATSAPP_WEBHOOK_VERIFY_TOKEN` ada (bisa override via `WATI_WEBHOOK_REQUIRE_TOKEN=true/false`)
+
+**Configurasi di .env (Production recommended):**
+```
+PROVIDER_WEBHOOK_TOKEN=CHANGE_ME_TO_RANDOM_LONG_TOKEN
+WHATSAPP_WEBHOOK_VERIFY_TOKEN=your-random-verify-token-min-32-chars
+WATI_WEBHOOK_REQUIRE_TOKEN=true
+```
+
+---
+
+### 7. **URL Ingest Hardening (SSRF via Redirect Mitigation)** ✓
+- Fetch URL untuk training via URL sekarang follow redirect secara manual dan setiap hop wajib lolos `hostAllowed`.
+- Redirect dapat dikontrol via `URL_INGEST_MAX_REDIRECTS` dan `URL_INGEST_FOLLOW_REDIRECTS`.
+- Recommended production: set `TRAINING_URL_ALLOWLIST` untuk membatasi domain yang boleh di-ingest.
+
+**Configurasi di .env (Production recommended):**
+```
+TRAINING_URL_ALLOWLIST=example.com,stikom-bali.ac.id
+URL_INGEST_MAX_REDIRECTS=3
+URL_INGEST_FOLLOW_REDIRECTS=true
+```
+
+---
+
+### 8. **Environment Configuration** ✓
 
 #### `.env` (Development)
 - Konfigurasi lokal dengan placeholder
@@ -198,6 +253,9 @@ NODE_ENV=production npm start
 - [x] File upload validation aktif
 - [x] Rate limiting dikonfigurasi proper
 - [x] Security headers (Helmet) diaktifkan
+- [x] CORS production default fail-closed (gunakan `ALLOWED_ORIGINS`)
+- [x] Webhook token available (gunakan `PROVIDER_WEBHOOK_TOKEN` + WATI token requirement)
+- [x] URL ingest redirect hardening + allowlist tersedia
 - [x] HTTPS/TLS setup di production (gunakan Nginx/Load Balancer reverse proxy)
 - [x] Database backups dijadwalkan
 - [x] Logging & monitoring disetup

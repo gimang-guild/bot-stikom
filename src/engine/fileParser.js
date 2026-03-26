@@ -412,11 +412,23 @@ class FileParser {
         throw new Error('Excel parsing requires "xlsx" package. Run: npm install xlsx');
       }
 
-      const workbook = XLSX.readFile(filePath);
+      const workbook = XLSX.readFile(filePath, {
+        // Reduce work / features we don't need.
+        cellHTML: false,
+        cellNF: false,
+        cellStyles: false,
+        cellFormula: false
+      });
+
+      const maxSheetsRaw = parseInt(process.env.EXCEL_MAX_SHEETS || '10', 10);
+      const maxSheets = (Number.isFinite(maxSheetsRaw) && maxSheetsRaw > 0) ? maxSheetsRaw : 10;
+      const maxOutputCharsRaw = parseInt(process.env.EXCEL_MAX_OUTPUT_CHARS || String(2 * 1024 * 1024), 10);
+      const maxOutputChars = (Number.isFinite(maxOutputCharsRaw) && maxOutputCharsRaw > 0) ? maxOutputCharsRaw : (2 * 1024 * 1024);
+
       let content = '';
 
       // Loop through all sheets
-      workbook.SheetNames.forEach(sheetName => {
+      workbook.SheetNames.slice(0, maxSheets).forEach(sheetName => {
         content += `\n[Sheet: ${sheetName}]\n`;
         const worksheet = workbook.Sheets[sheetName];
         
@@ -432,7 +444,15 @@ class FileParser {
           }
         });
         content += '\n';
+
+        if (content.length > maxOutputChars) {
+          content = content.slice(0, maxOutputChars) + '... [truncated]';
+        }
       });
+
+      if (workbook.SheetNames.length > maxSheets) {
+        content += `\n... [truncated: only first ${maxSheets} sheets processed]\n`;
+      }
 
       return content.trim();
     } catch (err) {

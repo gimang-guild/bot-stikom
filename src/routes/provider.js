@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const prisma = require('../db');
 const logger = require('../logger');
+const { requireWebhookToken } = require('../middleware/webhookToken');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -2346,7 +2347,12 @@ module.exports = function (provider) {
     }
   }
 
-  router.post('/webhook', async (req, res) => {
+  // Optional hardening: require token on provider webhook.
+  // Enable by setting `PROVIDER_WEBHOOK_TOKEN` (and pass it in `x-webhook-token`, `Authorization: Bearer`, or `?token=`).
+  const providerWebhookToken = (process.env.PROVIDER_WEBHOOK_TOKEN || '').toString().trim();
+  const providerWebhookAuth = requireWebhookToken(providerWebhookToken);
+
+  router.post('/webhook', providerWebhookAuth, async (req, res) => {
     const chatId = req.body.chatId;
     let text = req.body.text;
     const messageIdRaw = req.body.messageId || req.body.whatsappMessageId || req.body.id || null;

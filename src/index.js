@@ -71,11 +71,27 @@ app.use(helmet({
 // === MIDDLEWARE - PENTING: Urutan middleware penting! ===
 // 2. CORS untuk admin panel / frontend
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean);
+const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+// Backward-compat switch: explicitly allow any origin in production.
+// Recommended: keep this false and set ALLOWED_ORIGINS.
+const allowAnyOriginInProduction = String(process.env.CORS_ALLOW_ANY_ORIGIN || '').toLowerCase() === 'true';
 app.use(cors({
   origin: function (origin, callback) {
-    if (!origin || allowedOrigins.length === 0) return callback(null, true);
-    if (allowedOrigins.includes(origin)) return callback(null, true);
-    return callback(new Error('Origin not allowed by CORS'));
+    // Requests without Origin header (server-to-server, curl, supertest) should not be blocked.
+    if (!origin) return callback(null, true);
+
+    // If allowlist is configured, enforce it.
+    if (allowedOrigins.length > 0) {
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      return callback(null, false);
+    }
+
+    // If not configured:
+    // - dev/test: allow any origin (convenience)
+    // - production: fail-closed unless explicitly overridden
+    if (!isProduction) return callback(null, true);
+    if (allowAnyOriginInProduction) return callback(null, true);
+    return callback(null, false);
   },
   credentials: true
 }));
@@ -237,11 +253,14 @@ if (enableProviderForwarder && !provider.__providerForwarderAttached) {
     try {
       const axios = require('axios');
       const internalPort = process.env.PORT || 4000;
+      const providerToken = (process.env.PROVIDER_WEBHOOK_TOKEN || '').toString().trim();
       await axios.post(`http://localhost:${internalPort}/provider/webhook`, {
         chatId: msg.chatId,
         text: msg.text,
         messageId: msg.messageId,
         ts: msg.ts
+      }, {
+        headers: providerToken ? { 'x-webhook-token': providerToken } : undefined
       });
     } catch (e) {
       logger.error({ err: e.message }, '[ProviderForward] error forwarding incoming message');
