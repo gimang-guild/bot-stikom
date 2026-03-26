@@ -947,14 +947,6 @@ router.post(
   async (req, res, next) => {
     let uploadedPath = null;
     try {
-      const role = req.user && req.user.role ? String(req.user.role) : null;
-      if (!canManageFeatureFlags(role)) {
-        return res.status(403).send({
-          error: 'Forbidden: role not allowed to upload validation file',
-          role: role || null,
-        });
-      }
-
       const enabled = await isValidationFileUploadEnabled();
       if (!enabled) {
         if (req.uploadInfo && req.uploadInfo.path) {

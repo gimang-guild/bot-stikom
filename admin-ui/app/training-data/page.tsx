@@ -455,7 +455,7 @@ export default function TrainingDataPage() {
                   </p>
                 </div>
               </div>
-              {canManageValidationFlag ? (
+              {canUpload ? (
                 <>
                   <Button
                     variant="secondary"
@@ -474,9 +474,7 @@ export default function TrainingDataPage() {
                     }}
                   />
                 </>
-              ) : (
-                <Badge variant="secondary">No permission</Badge>
-              )}
+              ) : null}
             </div>
           ) : (
             <p className="mt-4 text-sm text-muted-foreground">
