@@ -1670,11 +1670,39 @@ router.post('/upload', upload.single('file'), async (req, res, next) => {
       const limitRaw = (req.query.limit || '').toString().trim();
       const limit = Math.min(Math.max(parseInt(limitRaw || '200', 10) || 200, 1), 1000);
 
-      const sessions = await prisma.session.findMany({
-        orderBy: { updatedAt: 'desc' },
-        take: limit,
-        select: { chatId: true, updatedAt: true, data: true }
-      });
+      // IMPORTANT: avoid selecting Session.data in bulk.
+      // In production, large/malformed JSON or DB provider differences can cause 500s.
+      // We only need chatId + updatedAt here; lastMessage is fetched per-chat below.
+      let sessions = null;
+      try {
+        sessions = await prisma.session.findMany({
+          orderBy: { updatedAt: 'desc' },
+          take: limit,
+          select: { chatId: true, updatedAt: true }
+        });
+      } catch (e) {
+        console.error('[GET /admin/chats] Session query failed; falling back to Chat table:', e && e.message ? e.message : String(e));
+        sessions = null;
+      }
+
+      // Fallback: if Session query fails, still return chats from Chat table (no lastMessage).
+      if (!sessions) {
+        const chats = await prisma.chat.findMany({
+          orderBy: { lastSeenAt: 'desc' },
+          take: limit,
+          select: { chatId: true, status: true, lastSeenAt: true, optIn: true }
+        }).catch(() => []);
+
+        const result = (chats || []).map(c => ({
+          chatId: c.chatId,
+          updatedAt: c.lastSeenAt,
+          status: c.status || 'UNKNOWN',
+          lastSeenAt: c.lastSeenAt || null,
+          optIn: typeof c.optIn === 'boolean' ? c.optIn : null,
+          lastMessage: null
+        }));
+        return res.send(result);
+      }
 
       if (!sessions || sessions.length === 0) {
         return res.send([]);
@@ -1689,19 +1717,30 @@ router.post('/upload', upload.single('file'), async (req, res, next) => {
       const chatMap = new Map();
       (chats || []).forEach(c => chatMap.set(c.chatId, c));
 
-      const result = sessions.map(s => {
-        const data = s && s.data ? s.data : {};
-        const messages = Array.isArray(data.messages) ? data.messages : [];
-        const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
-        const chat = chatMap.get(s.chatId);
+      // Fetch last message per chat using the same helper used elsewhere.
+      // This isolates any per-chat data issue and prevents the whole endpoint from failing.
+      const lastMessagePairs = await Promise.all(
+        chatIds.map(async (chatId) => {
+          try {
+            const messages = await getChatMessages(chatId);
+            const lastMessage = Array.isArray(messages) && messages.length > 0 ? messages[messages.length - 1] : null;
+            return [chatId, lastMessage];
+          } catch {
+            return [chatId, null];
+          }
+        })
+      );
+      const lastMessageMap = new Map(lastMessagePairs);
 
+      const result = sessions.map(s => {
+        const chat = chatMap.get(s.chatId);
         return {
           chatId: s.chatId,
           updatedAt: s.updatedAt,
           status: chat ? chat.status : 'UNKNOWN',
           lastSeenAt: chat ? chat.lastSeenAt : null,
           optIn: chat ? chat.optIn : null,
-          lastMessage
+          lastMessage: lastMessageMap.get(s.chatId) || null
         };
       });
 
