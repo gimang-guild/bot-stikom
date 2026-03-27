@@ -38,7 +38,17 @@ async function verifyPassword(password, hash) {
 function safeJsonParse(raw) {
   try {
     if (!raw) return null;
-    return JSON.parse(raw);
+    let s = String(raw).trim();
+    if (!s) return null;
+
+    // Many .env setups wrap JSON in quotes, e.g.:
+    // ADMIN_USERS_JSON='[{"username":"akademik",...}]'
+    // Strip one layer of matching quotes.
+    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+      s = s.slice(1, -1).trim();
+    }
+
+    return JSON.parse(s);
   } catch {
     return null;
   }
@@ -105,6 +115,17 @@ function parseEnvAdminUsers() {
   }
 
   return users;
+}
+
+function withTimeout(promise, ms, timeoutMessage = 'Operation timed out') {
+  const timeoutMs = Number(ms);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+    })
+  ]);
 }
 
 // Helper: generate JWT token dengan expiration yang tepat
@@ -198,10 +219,20 @@ function createAuthRoute() {
       // Prefer DB-based login (multi-role) if AdminUser exists.
       let dbUser = null;
       try {
-        dbUser = await prisma.adminUser.findUnique({
-          where: { username },
-          select: { id: true, username: true, displayName: true, role: true, passwordHash: true }
-        });
+        // If DB is down/unreachable, Prisma can take a while to error.
+        // Apply a short timeout so env-based demo users can still login quickly.
+        const skipDbLookup = String(process.env.NODE_ENV || '').toLowerCase() === 'test';
+        if (!skipDbLookup) {
+          const dbLookupTimeoutMs = parseInt(process.env.AUTH_DB_LOOKUP_TIMEOUT_MS || '800', 10);
+          dbUser = await withTimeout(
+            prisma.adminUser.findUnique({
+              where: { username },
+              select: { id: true, username: true, displayName: true, role: true, passwordHash: true }
+            }),
+            dbLookupTimeoutMs,
+            'AdminUser lookup timed out'
+          );
+        }
       } catch (err) {
         // If DB is not reachable/migrated yet, fall back to env-based auth.
         logger.warn({ err: err.message }, '[Auth] AdminUser lookup failed; falling back to env auth');
