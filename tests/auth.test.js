@@ -34,4 +34,19 @@ describe('Auth routes', () => {
 
     expect(res.status).toBe(401);
   });
+
+  test('login succeeds with env multi-user (ADMIN_USERS_JSON)', async () => {
+    process.env.ADMIN_USERS_JSON = JSON.stringify([
+      { username: 'akademik', password: 'akademik123', role: 'akademik', displayName: 'Akademik' },
+      { username: 'keuangan', password: 'keuangan123', role: 'keuangan', displayName: 'Keuangan' }
+    ]);
+
+    const res = await request(app)
+      .post('/auth/login')
+      .send({ username: 'akademik', password: 'akademik123' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.token).toBeDefined();
+  });
 });

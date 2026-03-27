@@ -35,6 +35,78 @@ async function verifyPassword(password, hash) {
   return await bcrypt.compare(password, hash);
 }
 
+function safeJsonParse(raw) {
+  try {
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseEnvAdminUsers() {
+  // Supports:
+  // - ADMIN_USERS_JSON: JSON array of users or { users: [...] }
+  //   User shape: { username, password?, passwordHash?, role?, displayName? }
+  // - ADMIN_USERS: compact string list, separated by ';' or ','
+  //   Entry format: username:password:role:displayName (role/displayName optional)
+  // Notes:
+  // - If password/passwordHash begins with '$2', it is treated as bcrypt hash.
+  // - Prefer ADMIN_USERS_JSON for passwords containing ':' / ';' / ','.
+
+  const users = [];
+
+  const jsonRaw = process.env.ADMIN_USERS_JSON;
+  if (jsonRaw && String(jsonRaw).trim()) {
+    const parsed = safeJsonParse(jsonRaw);
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : (parsed && Array.isArray(parsed.users) ? parsed.users : null);
+
+    if (Array.isArray(arr)) {
+      for (const u of arr) {
+        if (!u || typeof u !== 'object') continue;
+        const username = String(u.username || '').trim();
+        if (!username) continue;
+        const password = u.password != null ? String(u.password) : null;
+        const passwordHash = u.passwordHash != null ? String(u.passwordHash) : null;
+        const role = String(u.role || '').trim() || 'admin';
+        const displayName = u.displayName != null ? String(u.displayName) : null;
+        users.push({ username, password, passwordHash, role, displayName });
+      }
+      return users;
+    }
+  }
+
+  const compact = process.env.ADMIN_USERS;
+  if (!compact || !String(compact).trim()) return users;
+
+  const entries = String(compact)
+    .split(/[;,]/g)
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  for (const entry of entries) {
+    const parts = entry.split(':');
+    const username = String(parts[0] || '').trim();
+    if (!username) continue;
+
+    const password = parts.length >= 2 ? String(parts[1] || '') : null;
+    const role = parts.length >= 3 ? String(parts[2] || '').trim() : '';
+    const displayName = parts.length >= 4 ? parts.slice(3).join(':').trim() : null;
+
+    users.push({
+      username,
+      password,
+      passwordHash: null,
+      role: role || 'admin',
+      displayName
+    });
+  }
+
+  return users;
+}
+
 // Helper: generate JWT token dengan expiration yang tepat
 function generateToken(payload, expiresIn = process.env.JWT_EXPIRES_IN || '24h') {
   const secret = process.env.JWT_SECRET;
@@ -159,6 +231,51 @@ function createAuthRoute() {
           refreshToken,
           expiresIn: process.env.JWT_EXPIRES_IN || '24h'
         });
+      }
+
+      // Fallback #1: Multi-user from env (useful for demo when DB is down)
+      const envUsers = parseEnvAdminUsers();
+      if (envUsers.length > 0) {
+        const envUser = envUsers.find(u => String(u.username).toLowerCase() === String(username).toLowerCase());
+
+        if (envUser) {
+          const hashCandidate = envUser.passwordHash || envUser.password;
+          const looksLikeBcrypt = typeof hashCandidate === 'string' && hashCandidate.startsWith('$2');
+          let passwordValid = false;
+
+          if (looksLikeBcrypt) {
+            passwordValid = await verifyPassword(password, hashCandidate);
+          } else {
+            if (process.env.NODE_ENV === 'production' && !warnedPlaintextAdminPasswordInProd) {
+              warnedPlaintextAdminPasswordInProd = true;
+              logger.warn('[Auth] Env user password is not bcrypt-hashed in production. Strongly recommended to use bcrypt hashes via ADMIN_USERS_JSON.passwordHash.');
+            }
+            passwordValid = password === String(envUser.password || '');
+          }
+
+          if (!passwordValid) {
+            logger.warn({ username }, '[Auth] Failed login attempt: invalid password (env users)');
+            return res.status(401).send({ error: 'Username atau password salah' });
+          }
+
+          const identity = {
+            adminId: null,
+            username: envUser.username,
+            displayName: envUser.displayName || null,
+            role: envUser.role || 'admin'
+          };
+
+          const token = generateToken({ ...identity, type: 'access' });
+          const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
+
+          logger.info({ username: envUser.username, role: identity.role }, '[Auth] Successful login (env users)');
+          return res.send({
+            ok: true,
+            token,
+            refreshToken,
+            expiresIn: process.env.JWT_EXPIRES_IN || '24h'
+          });
+        }
       }
 
       // Fallback: Get credentials dari environment (legacy single-admin mode)
