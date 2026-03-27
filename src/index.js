@@ -46,6 +46,18 @@ const { disconnect: disconnectPrisma } = require('./db');
 // Buat instance Express dan middleware dasar
 const app = express();
 
+// If running behind a reverse proxy (Nginx/Cloudflare), enable trust proxy so req.ip is the real client.
+// Set TRUST_PROXY=true to force-enable. Set TRUST_PROXY=false to force-disable.
+try {
+  const trustProxyEnv = String(process.env.TRUST_PROXY || '').toLowerCase();
+  const isProdEnv = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const trustProxyEnabled = trustProxyEnv === 'true' || (isProdEnv && trustProxyEnv !== 'false');
+  if (trustProxyEnabled) {
+    app.set('trust proxy', 1);
+  }
+} catch (e) {
+  // ignore
+}
 // === SECURITY MIDDLEWARE ===
 // 1. Helmet: Set security HTTP headers
 app.use(helmet({
@@ -218,10 +230,21 @@ app.get('/admin-panel-legacy.css', (req, res) => {
 // Config dari env atau default
 const rateLimitWindow = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000', 10);
 const rateLimitMax = parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '100', 10);
-app.use(rateLimitMiddleware(rateLimitMax, rateLimitWindow));
+const globalRateLimiter = rateLimitMiddleware(rateLimitMax, rateLimitWindow);
+
+// Avoid locking out the login flow. Auth routes have their own limiter below.
+app.use((req, res, next) => {
+  try {
+    if (req.path && req.path.startsWith('/auth')) return next();
+  } catch (e) {
+    // ignore
+  }
+  return globalRateLimiter(req, res, next);
+});
 
 // 4. Auth endpoint (PUBLIC - tidak perlu token)
-app.use('/auth', createAuthRoute());
+const authRateLimitMax = parseInt(process.env.RATE_LIMIT_AUTH_MAX_REQUESTS || '30', 10);
+app.use('/auth', rateLimitMiddleware(authRateLimitMax, rateLimitWindow), createAuthRoute());
 
 // === INITIALIZE WHATSAPP PROVIDER ===
 let provider = new MockWhatsAppProvider();

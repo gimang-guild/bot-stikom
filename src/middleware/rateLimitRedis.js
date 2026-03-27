@@ -197,8 +197,12 @@ async function checkRateLimitRedis(key, maxRequests = 10, windowMs = 60000) {
 function rateLimitMiddleware(maxRequests = 100, windowMs = 60000) {
   return async (req, res, next) => {
     try {
-      // Gunakan username (jika sudah authenticated) atau IP sebagai key
-      const key = req.user?.username || req.ip || 'anonymous';
+      // Gunakan username (jika sudah authenticated) atau IP sebagai key.
+      // For login endpoint, include username to avoid one IP locking out all users.
+      const loginUsername = (req && req.path && req.path.startsWith('/auth/login') && req.body && req.body.username)
+        ? String(req.body.username)
+        : null;
+      const key = req.user?.username || (loginUsername ? `${req.ip || 'ip'}:${loginUsername}` : (req.ip || 'anonymous'));
       
       // Check rate limit
       const result = useRedis 

@@ -38,17 +38,25 @@ async function verifyPassword(password, hash) {
 function safeJsonParse(raw) {
   try {
     if (!raw) return null;
-    let s = String(raw).trim();
-    if (!s) return null;
+    const unwrapOnce = (input) => {
+      let s = String(input).trim();
+      if (!s) return s;
+      if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+        s = s.slice(1, -1).trim();
+      }
+      return s;
+    };
 
-    // Many .env setups wrap JSON in quotes, e.g.:
-    // ADMIN_USERS_JSON='[{"username":"akademik",...}]'
-    // Strip one layer of matching quotes.
-    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
-      s = s.slice(1, -1).trim();
+    // 1) Parse the raw value (tolerate wrapped quotes)
+    const first = JSON.parse(unwrapOnce(raw));
+
+    // 2) Some panels double-encode JSON into a JSON string.
+    // Example value becomes: "[{\"username\":\"akademik\",...}]"
+    if (typeof first === 'string') {
+      return JSON.parse(unwrapOnce(first));
     }
 
-    return JSON.parse(s);
+    return first;
   } catch {
     return null;
   }
