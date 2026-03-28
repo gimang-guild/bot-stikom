@@ -433,8 +433,21 @@ module.exports = function (provider) {
     if (!validation.valid) {
       return res.status(400).send({ error: validation.error });
     }
-    
-    const m = await prisma.menuItem.create({ data: { key, text, parentId, order: order || 0 } });
+
+    const normalizedParentId = parentId === '' || typeof parentId === 'undefined' ? null : parentId;
+    const parsedOrder = Number.parseInt(String(order ?? ''), 10);
+
+    let nextOrder = Number.isFinite(parsedOrder) ? parsedOrder : 0;
+    if (!Number.isFinite(nextOrder) || nextOrder <= 0) {
+      const agg = await prisma.menuItem.aggregate({
+        where: { parentId: normalizedParentId },
+        _max: { order: true },
+      });
+      const maxOrder = agg && agg._max && typeof agg._max.order === 'number' ? agg._max.order : 0;
+      nextOrder = (maxOrder || 0) + 1;
+    }
+
+    const m = await prisma.menuItem.create({ data: { key, text, parentId: normalizedParentId, order: nextOrder } });
     await logAdminAction(req, 'create_menu_item', 'MenuItem', { id: m.id, key });
     logger.info({ id: m.id }, '[POST /admin/menu] Menu item berhasil dibuat');
     res.status(201).send(m);
