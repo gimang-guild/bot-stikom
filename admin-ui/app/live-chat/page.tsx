@@ -233,7 +233,7 @@ export default function LiveChatPage() {
         {/* Chat List */}
         <Card className="lg:col-span-1 p-4 flex flex-col">
           <div className="mb-4">
-            <Input placeholder="Search chats..." />
+            <Input placeholder="Cari chat (nama / chatId)..." />
           </div>
 
           <ScrollArea className="flex-1">
@@ -361,7 +361,7 @@ export default function LiveChatPage() {
           <div className="border-t border-border p-4">
             <div className="flex gap-2">
               <Input
-                placeholder={selectedChatId ? 'Type a message...' : 'Select a chat to reply'}
+                placeholder={selectedChatId ? 'Ketik balasan untuk dikirim…' : 'Pilih chat dulu untuk membalas'}
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
                 disabled={!selectedChatId || isSending}

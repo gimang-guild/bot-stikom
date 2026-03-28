@@ -51,7 +51,7 @@ export default function MenuPage() {
   const [error, setError] = useState<string | null>(null)
   const [formKey, setFormKey] = useState('')
   const [formText, setFormText] = useState('')
-  const [formOrder, setFormOrder] = useState('0')
+  const [formOrder, setFormOrder] = useState('')
   const [formParentId, setFormParentId] = useState<string>('__root__')
 
   useEffect(() => {
@@ -90,8 +90,16 @@ export default function MenuPage() {
   async function handleAdd() {
     const key = formKey.trim()
     const text = formText.trim()
-    const orderNum = Number.parseInt(formOrder || '0', 10)
-    const order = Number.isFinite(orderNum) ? orderNum : 0
+    const orderRaw = formOrder.trim()
+    const orderNum = orderRaw === '' ? null : Number.parseInt(orderRaw, 10)
+    if (orderNum !== null && !Number.isFinite(orderNum)) {
+      setError('Order harus berupa angka')
+      return
+    }
+    if (orderNum !== null && orderNum < 0) {
+      setError('Order tidak boleh negatif')
+      return
+    }
     const parentId = formParentId === '__root__' ? null : formParentId
 
     if (!key || !text) {
@@ -104,13 +112,13 @@ export default function MenuPage() {
     try {
       await adminFetchJson('/admin/menu', {
         method: 'POST',
-        body: JSON.stringify({ key, text, order, parentId }),
+        body: JSON.stringify({ key, text, order: orderNum ?? undefined, parentId }),
       })
 
       setAddOpen(false)
       setFormKey('')
       setFormText('')
-      setFormOrder('0')
+      setFormOrder('')
       setFormParentId('__root__')
       await refresh()
     } catch (e: any) {
@@ -188,10 +196,10 @@ export default function MenuPage() {
                 <Label htmlFor="menu-parent">Parent</Label>
                 <Select value={formParentId} onValueChange={setFormParentId}>
                   <SelectTrigger id="menu-parent" className="w-full">
-                    <SelectValue placeholder="Top-level (no parent)" />
+                    <SelectValue placeholder="Top-level (tanpa parent)" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__root__">Top-level (no parent)</SelectItem>
+                    <SelectItem value="__root__">Top-level (tanpa parent)</SelectItem>
                     {parentOptions.map((it) => (
                       <SelectItem key={it.id} value={it.id}>
                         {it.text} ({it.key})
@@ -209,7 +217,7 @@ export default function MenuPage() {
                   id="menu-key"
                   value={formKey}
                   onChange={(e) => setFormKey(e.target.value)}
-                  placeholder="contoh: biaya"
+                  placeholder="mis: root.1 (top-level) atau root.1.2 (submenu)"
                 />
                 <p className="text-xs text-muted-foreground">
                   Bot membaca menu berdasarkan <b>Key</b> (contoh: <b>root.1</b>, <b>root.1.2</b>). Parent hanya untuk struktur di admin.
@@ -221,18 +229,21 @@ export default function MenuPage() {
                   id="menu-text"
                   value={formText}
                   onChange={(e) => setFormText(e.target.value)}
-                  placeholder="contoh: Info Biaya"
+                  placeholder="Teks balasan/menu yang akan dikirim bot"
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="menu-order">Order</Label>
+                <Label htmlFor="menu-order">Order (optional)</Label>
                 <Input
                   id="menu-order"
                   type="number"
                   value={formOrder}
                   onChange={(e) => setFormOrder(e.target.value)}
-                  placeholder="0"
+                  placeholder="Auto"
                 />
+                <p className="text-xs text-muted-foreground">
+                  Kosongkan untuk urutan otomatis (berdasarkan parent yang sama).
+                </p>
               </div>
 
               {error ? (

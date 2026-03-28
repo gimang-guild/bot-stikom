@@ -56,7 +56,7 @@ export function Header() {
           <div className="relative hidden md:flex flex-1 max-w-md">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
-              placeholder="Search..."
+              placeholder="Cari..."
               className="pl-9 bg-muted border-0"
             />
           </div>

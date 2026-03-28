@@ -550,7 +550,7 @@ export default function TrainingDataPage() {
           </div>
 
           <Textarea
-            placeholder="Tulis pertanyaan untuk test RAG..."
+            placeholder="Tulis pertanyaan untuk test RAG (mis: jadwal pendaftaran / biaya kuliah)…"
             value={ragQuestion}
             onChange={(e) => setRagQuestion(e.target.value)}
             rows={4}

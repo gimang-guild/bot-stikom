@@ -1078,7 +1078,7 @@
         <div class="relative hidden md:flex flex-1 max-w-md">
           <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"></i>
           <input
-            placeholder="Search..."
+            placeholder="Cari..."
             class="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-base shadow-xs transition-[color,box-shadow] outline-none placeholder:text-muted-foreground focus-visible:ring-ring/50 focus-visible:ring-[3px] md:text-sm pl-9 bg-muted border-0"
           />
         </div>
@@ -1165,7 +1165,7 @@
       <div class="form-row" style="align-items: flex-end; margin-top: 10px;">
         <div class="form-group" style="flex: 1;">
           <label for="keywordSearch">Cari Keyword</label>
-          <input type="text" id="keywordSearch" placeholder="ketik untuk mencari" oninput="loadKeywords(this.value)">
+          <input type="text" id="keywordSearch" placeholder="Cari keyword..." oninput="loadKeywords(this.value)">
         </div>
         <div class="form-group" style="width: 160px;">
           <button type="button" onclick="clearKeywordSearch()">Reset</button>
@@ -1285,7 +1285,7 @@
         
         <div class="form-group">
           <label for="menuText">Teks Menu</label>
-          <input type="text" id="menuText" placeholder="mis: Info Produk" required>
+          <input type="text" id="menuText" placeholder="Teks menu/balasan yang dikirim bot" required>
         </div>
         
         <div class="form-group">
@@ -1337,12 +1337,12 @@
       <form onsubmit="sendBroadcast(event)">
         <div class="form-group">
           <label for="broadcastTitle">Judul</label>
-          <input type="text" id="broadcastTitle" placeholder="mis: Promo Spesial" required>
+          <input type="text" id="broadcastTitle" placeholder="mis: Pengumuman UTS" required>
         </div>
         
         <div class="form-group">
           <label for="broadcastBody">Isi Pesan</label>
-          <textarea id="broadcastBody" placeholder="Masukkan isi broadcast" required></textarea>
+          <textarea id="broadcastBody" placeholder="Isi pesan broadcast yang akan dikirim..." required></textarea>
         </div>
 
         <div class="form-group">
@@ -1617,7 +1617,7 @@
 
           <div class="form-group">
             <label for="whatsappWebhookUrl">Webhook URL</label>
-            <input type="url" id="whatsappWebhookUrl" placeholder="https://yourdomain.com/webhook" style="width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 4px;">
+            <input type="url" id="whatsappWebhookUrl" placeholder="https://domainmu.com/provider/webhook" style="width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 4px;">
             <small style="color: #999;">URL callback untuk terima pesan (gunakan ngrok untuk dev)</small>
           </div>
         </div>
@@ -1748,7 +1748,7 @@
           </div>
           <div class="form-group">
             <label for="testMessage">Message</label>
-            <input type="text" id="testMessage" placeholder="halo..." value="halo" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
+            <input type="text" id="testMessage" placeholder="mis: menu / 1 / biaya kuliah" value="halo" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
           </div>
           <button onclick="testMessage()" style="padding: 8px 16px; background: #27ae60; color: white; border: none; border-radius: 4px; cursor: pointer; width: 100%;">Send Test Message</button>
         </div>

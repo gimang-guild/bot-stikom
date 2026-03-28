@@ -184,7 +184,7 @@ export default function TestingPage() {
 
               <div className="space-y-3">
                 <Textarea
-                  placeholder="Enter a message to test..."
+                  placeholder="Ketik pesan untuk test bot…"
                   value={testMessage}
                   onChange={(e) => setTestMessage(e.target.value)}
                   rows={6}

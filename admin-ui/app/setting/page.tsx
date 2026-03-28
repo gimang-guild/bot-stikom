@@ -235,7 +235,7 @@ export default function SettingPage() {
                   <Label htmlFor="bot-name">Bot Name</Label>
                   <Input
                     id="bot-name"
-                    placeholder="My Awesome Bot"
+                    placeholder="mis: Asisten Kampus STIKOM"
                     value={botName}
                     onChange={(e) => setBotName(e.target.value)}
                   />
@@ -245,7 +245,7 @@ export default function SettingPage() {
                   <Label htmlFor="bot-description">Description</Label>
                   <Textarea
                     id="bot-description"
-                    placeholder="Describe your bot..."
+                    placeholder="mis: Asisten virtual untuk informasi kampus"
                     value={botDescription}
                     onChange={(e) => setBotDescription(e.target.value)}
                     rows={4}
@@ -256,7 +256,9 @@ export default function SettingPage() {
                   <Label htmlFor="welcome-message">Welcome Message</Label>
                   <Textarea
                     id="welcome-message"
-                    placeholder="Message sent when a user chats for the first time (or after the threshold)."
+                    placeholder={
+                      'Contoh:\nHalo 👋\nSelamat datang di Layanan Informasi Kampus 🎓\n\nKetik angka menu berikut:\n1. Akademik & Kemahasiswaan\n2. Keuangan\n3. Program Internasional\n\n(Opsional) User juga bisa ketik: menu'
+                    }
                     value={welcomeMessage}
                     onChange={(e) => setWelcomeMessage(e.target.value)}
                     rows={4}
@@ -311,7 +313,7 @@ export default function SettingPage() {
                   <Input
                     id="webhook-url"
                     type="url"
-                    placeholder="https://your-domain.com/webhook"
+                    placeholder="https://domainmu.com/provider/webhook"
                     value={webhookUrl}
                     onChange={(e) => setWebhookUrl(e.target.value)}
                   />
@@ -322,7 +324,7 @@ export default function SettingPage() {
                   <Input
                     id="api-endpoint"
                     type="url"
-                    placeholder="https://api.whatsapp.com"
+                    placeholder="https://api.provider.com"
                     value={apiEndpoint}
                     onChange={(e) => setApiEndpoint(e.target.value)}
                   />

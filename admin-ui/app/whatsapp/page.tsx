@@ -196,7 +196,7 @@ export default function WhatsAppPage() {
                   <Label htmlFor="display-name">Display Name</Label>
                   <Input
                     id="display-name"
-                    placeholder="Your Bot Name"
+                    placeholder="Nama bot (tampilan)"
                     defaultValue="WhatsApp Assistant"
                   />
                 </div>

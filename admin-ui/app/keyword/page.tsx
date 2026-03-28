@@ -164,7 +164,7 @@ export default function KeywordPage() {
                   id="kw-keyword"
                   value={formKeyword}
                   onChange={(e) => setFormKeyword(e.target.value)}
-                  placeholder="contoh: biaya kuliah"
+                  placeholder="mis: biaya kuliah / jadwal kuliah / krs"
                 />
               </div>
 
@@ -188,7 +188,7 @@ export default function KeywordPage() {
                   id="kw-response"
                   value={formResponse}
                   onChange={(e) => setFormResponse(e.target.value)}
-                  placeholder="Tulis balasan bot..."
+                  placeholder="Tulis balasan bot (boleh multi-baris)…"
                   rows={5}
                 />
               </div>
@@ -200,7 +200,7 @@ export default function KeywordPage() {
                   type="number"
                   value={formPriority}
                   onChange={(e) => setFormPriority(e.target.value)}
-                  placeholder="0"
+                  placeholder="0 (default)"
                 />
               </div>
 
@@ -228,7 +228,7 @@ export default function KeywordPage() {
           <div className="relative">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
-              placeholder="Search keywords..."
+              placeholder="Cari keyword…"
               className="pl-9"
               value={query}
               onChange={(e) => setQuery(e.target.value)}

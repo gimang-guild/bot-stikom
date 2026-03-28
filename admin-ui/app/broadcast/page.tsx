@@ -207,7 +207,7 @@ export default function BroadcastPage() {
                   id="bc-title"
                   value={formTitle}
                   onChange={(e) => setFormTitle(e.target.value)}
-                  placeholder="contoh: Pengumuman"
+                  placeholder="mis: Pengumuman UTS"
                 />
               </div>
 
@@ -217,7 +217,7 @@ export default function BroadcastPage() {
                   id="bc-body"
                   value={formBody}
                   onChange={(e) => setFormBody(e.target.value)}
-                  placeholder="Tulis pesan broadcast..."
+                  placeholder="Isi pesan broadcast yang akan dikirim…"
                   rows={6}
                 />
               </div>
@@ -228,7 +228,7 @@ export default function BroadcastPage() {
                   id="bc-scheduled"
                   value={formScheduledAt}
                   onChange={(e) => setFormScheduledAt(e.target.value)}
-                  placeholder="YYYY-MM-DDTHH:mm:ssZ"
+                  placeholder="mis: 2026-03-28T10:00:00+07:00"
                 />
               </div>
 
