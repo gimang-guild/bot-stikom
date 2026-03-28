@@ -8,6 +8,13 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -45,6 +52,7 @@ export default function MenuPage() {
   const [formKey, setFormKey] = useState('')
   const [formText, setFormText] = useState('')
   const [formOrder, setFormOrder] = useState('0')
+  const [formParentId, setFormParentId] = useState<string>('__root__')
 
   useEffect(() => {
     let cancelled = false
@@ -84,6 +92,7 @@ export default function MenuPage() {
     const text = formText.trim()
     const orderNum = Number.parseInt(formOrder || '0', 10)
     const order = Number.isFinite(orderNum) ? orderNum : 0
+    const parentId = formParentId === '__root__' ? null : formParentId
 
     if (!key || !text) {
       setError('Key dan Text wajib diisi')
@@ -95,13 +104,14 @@ export default function MenuPage() {
     try {
       await adminFetchJson('/admin/menu', {
         method: 'POST',
-        body: JSON.stringify({ key, text, order, parentId: null }),
+        body: JSON.stringify({ key, text, order, parentId }),
       })
 
       setAddOpen(false)
       setFormKey('')
       setFormText('')
       setFormOrder('0')
+      setFormParentId('__root__')
       await refresh()
     } catch (e: any) {
       const body = e && e.bodyText ? String(e.bodyText) : ''
@@ -137,6 +147,16 @@ export default function MenuPage() {
     }))
   }, [items])
 
+  const parentOptions = useMemo(() => {
+    const list = Array.isArray(items) ? items.slice() : []
+    list.sort((a, b) => {
+      const byOrder = (a.order || 0) - (b.order || 0)
+      if (byOrder !== 0) return byOrder
+      return String(a.text || '').localeCompare(String(b.text || ''))
+    })
+    return list
+  }, [items])
+
   return (
     <div className="space-y-8 p-8">
       <div className="flex items-center justify-between">
@@ -146,7 +166,10 @@ export default function MenuPage() {
         </div>
         <Dialog open={addOpen} onOpenChange={(v) => {
           setAddOpen(v)
-          if (v) setError(null)
+          if (v) {
+            setError(null)
+            setFormParentId('__root__')
+          }
         }}>
           <DialogTrigger asChild>
             <Button className="gap-2">
@@ -162,6 +185,25 @@ export default function MenuPage() {
 
             <div className="space-y-4">
               <div className="space-y-2">
+                <Label htmlFor="menu-parent">Parent</Label>
+                <Select value={formParentId} onValueChange={setFormParentId}>
+                  <SelectTrigger id="menu-parent" className="w-full">
+                    <SelectValue placeholder="Top-level (no parent)" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__root__">Top-level (no parent)</SelectItem>
+                    {parentOptions.map((it) => (
+                      <SelectItem key={it.id} value={it.id}>
+                        {it.text} ({it.key})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  Untuk submenu, pilih parent lalu isi <b>Key</b> dengan pola seperti <b>root.1.2</b>.
+                </p>
+              </div>
+              <div className="space-y-2">
                 <Label htmlFor="menu-key">Key</Label>
                 <Input
                   id="menu-key"
@@ -169,6 +211,9 @@ export default function MenuPage() {
                   onChange={(e) => setFormKey(e.target.value)}
                   placeholder="contoh: biaya"
                 />
+                <p className="text-xs text-muted-foreground">
+                  Bot membaca menu berdasarkan <b>Key</b> (contoh: <b>root.1</b>, <b>root.1.2</b>). Parent hanya untuk struktur di admin.
+                </p>
               </div>
               <div className="space-y-2">
                 <Label htmlFor="menu-text">Text</Label>
