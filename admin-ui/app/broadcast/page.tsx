@@ -87,7 +87,14 @@ export default function BroadcastPage() {
   async function handleCreate() {
     const title = formTitle.trim()
     const body = formBody.trim()
-    const scheduledAt = formScheduledAt.trim()
+    const scheduledAtRaw = formScheduledAt.trim()
+    const scheduledAtDate = scheduledAtRaw ? new Date(scheduledAtRaw) : null
+    const scheduledAt = scheduledAtDate ? scheduledAtDate.toISOString() : ''
+
+    if (scheduledAtRaw && (!scheduledAtDate || Number.isNaN(scheduledAtDate.getTime()))) {
+      setError('Scheduled At tidak valid. Silakan pilih tanggal dan waktu dari picker.')
+      return
+    }
 
     if (!title || !body) {
       setError('Title dan Message wajib diisi')
@@ -226,10 +233,14 @@ export default function BroadcastPage() {
                 <Label htmlFor="bc-scheduled">Scheduled At (optional)</Label>
                 <Input
                   id="bc-scheduled"
+                  type="datetime-local"
                   value={formScheduledAt}
                   onChange={(e) => setFormScheduledAt(e.target.value)}
-                  placeholder="mis: 2026-03-28T10:00:00+07:00"
+                  placeholder="Pilih tanggal dan waktu"
                 />
+                <p className="text-xs text-muted-foreground">
+                  Kosongkan untuk kirim sekarang.
+                </p>
               </div>
 
               {error ? (
