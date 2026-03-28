@@ -179,7 +179,17 @@ export default function KeywordPage() {
                   <option value="contains">contains</option>
                   <option value="exact">exact</option>
                   <option value="starts_with">starts_with</option>
+                  <option value="regex">regex</option>
                 </select>
+                {formMatchType === 'regex' ? (
+                  <p className="text-xs text-muted-foreground">
+                    Regex pakai JavaScript RegExp (case-insensitive). Tulis pola tanpa{' '}
+                    <span className="font-mono">/ /</span>. Contoh:{' '}
+                    <span className="font-mono">^promo</span>,{' '}
+                    <span className="font-mono">^(info|help)$</span>, atau{' '}
+                    <span className="font-mono">biaya\\s+kuliah</span>.
+                  </p>
+                ) : null}
               </div>
 
               <div className="space-y-2">
