@@ -1,7 +1,17 @@
 const prisma = require('../db');
 
-async function findReplyByRules(text) {
-  const lowered = text.trim().toLowerCase();
+async function findReplyByRules(text, options) {
+  const includeFallback = !!(options && options.includeFallback);
+  const lowered = String(text || '').trim().toLowerCase();
+
+  // Defensive: some runtimes/tests may not provide keywordReply on prisma.
+  if (!prisma || !prisma.keywordReply || typeof prisma.keywordReply.findMany !== 'function') {
+    if (includeFallback && prisma && prisma.setting && typeof prisma.setting.findUnique === 'function') {
+      const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
+      return fallback ? fallback.value : null;
+    }
+    return null;
+  }
 
   // 1. Exact keyword (case-insensitive) - fetch all and compare in JS
   const allExact = await prisma.keywordReply.findMany({
@@ -16,7 +26,21 @@ async function findReplyByRules(text) {
     }
   }
 
-  // 2. Contains (substring, sorted by priority)
+  // 2. Starts with (prefix match, sorted by priority)
+  const startsWith = await prisma.keywordReply.findMany({
+    where: { matchType: 'starts_with', active: true },
+    orderBy: { priority: 'desc' },
+  });
+  for (const rule of startsWith) {
+    const ruleLower = String(rule.keyword || '').toLowerCase();
+    if (!ruleLower) continue;
+    if (lowered.startsWith(ruleLower)) {
+      console.log(`[findReplyByRules] ✓ Starts-with match: "${rule.keyword}" (priority ${rule.priority})`);
+      return rule.response;
+    }
+  }
+
+  // 3. Contains (substring, sorted by priority)
   const contains = await prisma.keywordReply.findMany({
     where: { matchType: 'contains', active: true },
     orderBy: { priority: 'desc' },
@@ -29,7 +53,7 @@ async function findReplyByRules(text) {
     }
   }
 
-  // 3. Regex (sorted by priority)
+  // 4. Regex (sorted by priority)
   const regexes = await prisma.keywordReply.findMany({
     where: { matchType: 'regex', active: true },
     orderBy: { priority: 'desc' },
@@ -47,10 +71,14 @@ async function findReplyByRules(text) {
     }
   }
 
-  // 4. Default fallback
-  console.log('[findReplyByRules] No match found, using fallback');
-  const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
-  return fallback ? fallback.value : null;
+  if (includeFallback) {
+    console.log('[findReplyByRules] No keyword match found, using fallback');
+    const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
+    return fallback ? fallback.value : null;
+  }
+
+  console.log('[findReplyByRules] No keyword match found');
+  return null;
 }
 
 module.exports = { findReplyByRules };

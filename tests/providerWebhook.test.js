@@ -8,6 +8,9 @@ jest.mock('../src/db', () => ({
     upsert: jest.fn().mockResolvedValue({ chatId: 'user1', status: 'BOT' }),
     update: jest.fn().mockResolvedValue({})
   },
+  keywordReply: {
+    findMany: jest.fn().mockResolvedValue([])
+  },
   setting: {
     findUnique: jest.fn().mockResolvedValue(null)
   },
@@ -206,6 +209,34 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toContain('JADWAL_OK');
     expect(sentText).not.toMatch(/Maaf, saya hanya bisa menjawab/i);
+  });
+
+  test('keyword rules short-circuit before RAG (starts_with match)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    prisma.keywordReply.findMany.mockImplementation(async ({ where }) => {
+      const mt = where && where.matchType ? String(where.matchType) : '';
+      if (mt === 'starts_with') {
+        return [{ keyword: 'promo', response: 'PROMO_REPLY', priority: 10, active: true }];
+      }
+      return [];
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Promo bulan ini apa ya?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('keyword_rules');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('PROMO_REPLY');
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test('first non-greeting message: sends welcome first, then main reply (2 separate messages)', async () => {

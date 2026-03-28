@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { handleFSM, upsertSession } = require('../engine/fsm');
+const { findReplyByRules } = require('../engine/replyEngine');
 const { query: ragQuery } = require('../engine/ragEngine');
 const { AnalyticsEngine } = require('../engine/analyticsEngine');
 const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
@@ -23,11 +24,10 @@ const HAS_BUNDLED_RAG_INDEX = (() => {
   }
 })();
 
-// Catatan: Untuk alur ini kita sengaja TIDAK menggunakan
-// - Rule-based keyword reply (replyEngine)
-// - AI generatif umum tanpa konteks RAG
-// Supaya jawaban bot sebisa mungkin hanya bersandar pada
-// data training (RAG) + fallback message.
+// Catatan:
+// - FSM (menu) diproses lebih dulu.
+// - Rule-based keyword reply diproses sebelum RAG untuk menghemat biaya,
+//   dan bisa dimatikan via DISABLE_KEYWORD_RULES=true.
 
 // expecting body: { chatId, text }
 module.exports = function (provider) {
@@ -4550,6 +4550,16 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
       );
       return res.send({ ok: true, handoverOffer: true, via: 'keyword_offer' });
+    }
+
+    // Keyword replies (exact / starts_with / contains / regex)
+    // Use to short-circuit before RAG/AI to save credits.
+    if (!envFlag('DISABLE_KEYWORD_RULES', false)) {
+      const keywordReply = await findReplyByRules(text);
+      if (keywordReply) {
+        await sendBotMessage(chatId, keywordReply);
+        return res.send({ ok: true, source: 'keyword_rules' });
+      }
     }
 
     // RAG-powered reply: gunakan data training sebagai sumber utama

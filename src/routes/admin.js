@@ -2430,59 +2430,64 @@ router.post('/test/simulate-message', async (req, res, next) => {
     }
     flow[2].status = 'completed';
 
-    // === STEP 4: Try Rule-Based Reply ===
-    flow.push({ step: 4, action: 'try_keywords', status: 'running' });
+    // === STEP 4: Detect Handover Keywords ===
+    // Keep this independent from keyword rules so simulate flow matches production behavior.
+    flow.push({ step: 4, action: 'detect_handover', status: 'running' });
+    if (/\b(admin|cs|complain|komplain)\b/i.test(text)) {
+      await prisma.chat.update({ where: { chatId }, data: { status: 'HUMAN' } });
+      flow[3].result = { triggered: true };
+      flow[3].note = 'Handover keyword detected';
+      flow[3].status = 'completed';
+      botReply = 'Anda akan disambungkan ke agent manusia.';
+      botReply = combineReplies(welcomeToSend, botReply);
+      return res.send({ ok: true, botReply, processingFlow: flow, source: 'handover', handover: true });
+    }
+    flow[3].result = { triggered: false };
+    flow[3].status = 'completed';
+
+    // === STEP 5: Try Rule-Based Reply ===
+    flow.push({ step: 5, action: 'try_keywords', status: 'running' });
     const { findReplyByRules } = require('../engine/replyEngine');
     const reply = await findReplyByRules(text);
     
-    flow[3].result = { keywordMatched: !!reply, reply: reply?.substring(0, 50) };
+    flow[4].result = { keywordMatched: !!reply, reply: reply?.substring(0, 50) };
     if (reply) {
-      flow[3].note = 'Keyword rule matched';
-      flow[3].status = 'completed';
-      
-      // Detect handover keywords
-      if (/\b(admin|cs|complain|komplain)\b/i.test(text)) {
-        flow.push({ step: 'handover_detect', action: 'detect_handover', status: 'completed', result: { triggered: true } });
-        
-        await prisma.chat.update({ where: { chatId }, data: { status: 'HUMAN' } });
-        botReply = 'Anda akan disambungkan ke agent manusia.';
-        handoverTriggered = true;
-      } else {
-        botReply = reply;
-      }
+      flow[4].note = 'Keyword rule matched';
+      flow[4].status = 'completed';
+      botReply = reply;
       
       botReply = combineReplies(welcomeToSend, botReply);
-      return res.send({ ok: true, botReply, processingFlow: flow, source: 'keywords', handover: handoverTriggered });
+      return res.send({ ok: true, botReply, processingFlow: flow, source: 'keywords', handover: false });
     }
-    flow[3].status = 'completed';
+    flow[4].status = 'completed';
 
-    // === STEP 5: Try RAG Reply ===
-    flow.push({ step: 5, action: 'try_rag', status: 'running' });
+    // === STEP 6: Try RAG Reply ===
+    flow.push({ step: 6, action: 'try_rag', status: 'running' });
     if (process.env.ENABLE_RAG === 'true') {
       const trainingCount = await prisma.trainingData.count();
       if (trainingCount > 0) {
         const { query: ragQuery } = require('../engine/ragEngine');
         const topK = parseInt(process.env.RAG_TOP_K || '3', 10);
         const ragResult = await ragQuery(text, topK);
-        flow[4].result = { ragEnabled: true, ragReplied: ragResult.success && !!ragResult.answer };
+        flow[5].result = { ragEnabled: true, ragReplied: ragResult.success && !!ragResult.answer };
         if (ragResult.success && ragResult.answer) {
-          flow[4].note = 'RAG engine replied';
-          flow[4].status = 'completed';
+          flow[5].note = 'RAG engine replied';
+          flow[5].status = 'completed';
           botReply = ragResult.answer;
           botReply = combineReplies(welcomeToSend, botReply);
           return res.send({ ok: true, botReply, processingFlow: flow, source: 'rag' });
         }
       } else {
-        flow[4].result = { ragEnabled: true, ragReplied: false, reason: 'no_training_data' };
+        flow[5].result = { ragEnabled: true, ragReplied: false, reason: 'no_training_data' };
       }
     } else {
-      flow[4].result = { ragEnabled: false };
-      flow[4].note = 'RAG disabled';
+      flow[5].result = { ragEnabled: false };
+      flow[5].note = 'RAG disabled';
     }
-    flow[4].status = 'completed';
+    flow[5].status = 'completed';
 
-    // === STEP 6: Try AI Reply ===
-    flow.push({ step: 6, action: 'try_ai', status: 'running' });
+    // === STEP 7: Try AI Reply ===
+    flow.push({ step: 7, action: 'try_ai', status: 'running' });
     if (process.env.ENABLE_AI === 'true') {
       const { AIReplyEngine, MockAIReplyEngine } = require('../engine/aiEngine');
       let aiEngine = null;
