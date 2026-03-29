@@ -14,6 +14,105 @@ function getMaxChats() {
   return parseInt(process.env.CHAT_LOG_INMEM_MAX_CHATS || '5000', 10);
 }
 
+function getMaxQuestionKeys() {
+  return parseInt(process.env.CHAT_LOG_MAX_QUESTION_KEYS || '200', 10);
+}
+
+function normalizeQuestion(text) {
+  let s = String(text || '').toLowerCase();
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+
+  // Similar normalization to the Admin UI History page.
+  s = s
+    .replace(/^(halo|hai|hi|ass?alam(u)?alaikum|pagi|siang|sore|malam)\b\s*/g, '')
+    .replace(/^(kak|min|admin|gan|bro|sis|pak|bu)\b\s*/g, '')
+    .replace(/^(saya\s+(ingin|mau)\s+)?(tanya|bertanya|nanya|mau\s+nanya)\b\s*/g, '')
+    .replace(/^(mohon|tolong|boleh|bisa)\b\s*/g, '')
+    .trim();
+
+  s = s
+    .replace(/\bprogram\s+studi\b/g, 'prodi')
+    .replace(/\bsistem\s+informasi\b/g, 'si')
+    .replace(/\bteknologi\s+informasi\b/g, 'ti')
+    .replace(/\bbisnis\s+digital\b/g, 'bd')
+    .replace(/\bsistem\s+komputer\b/g, 'sk');
+
+  s = s
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return s;
+}
+
+function shouldIncludeQuestion(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return false;
+  if (t.length >= 6) return true;
+  if (/[?]/.test(t)) return true;
+  const low = t.toLowerCase();
+  if (/^(apa|siapa|kapan|dimana|di\s+mana|berapa|bagaimana|gimana|kenapa|mengapa)\b/.test(low)) return true;
+  return false;
+}
+
+function pruneQuestionRollup(questionCounts, questionLastAt) {
+  const maxKeys = getMaxQuestionKeys();
+  if (!Number.isFinite(maxKeys) || maxKeys <= 0) return { questionCounts, questionLastAt };
+
+  const keys = Object.keys(questionCounts || {});
+  if (keys.length <= maxKeys) return { questionCounts, questionLastAt };
+
+  const lastAtMap = questionLastAt || {};
+  const entries = keys.map((k) => ({
+    k,
+    c: Number(questionCounts[k] || 0),
+    at: String(lastAtMap[k] || '')
+  }));
+
+  // Evict least-useful keys first: lowest count, then oldest lastSeen.
+  entries.sort((a, b) => {
+    if (a.c !== b.c) return a.c - b.c;
+    const atA = a.at || '';
+    const atB = b.at || '';
+    return atA.localeCompare(atB);
+  });
+
+  const toRemove = entries.slice(0, Math.max(0, entries.length - maxKeys));
+  const nextCounts = { ...(questionCounts || {}) };
+  const nextLastAt = { ...(lastAtMap || {}) };
+  for (const e of toRemove) {
+    delete nextCounts[e.k];
+    delete nextLastAt[e.k];
+  }
+
+  return { questionCounts: nextCounts, questionLastAt: nextLastAt };
+}
+
+function updateQuestionRollup(prevData, rawMessage) {
+  if (!shouldIncludeQuestion(rawMessage)) return prevData;
+  const key = normalizeQuestion(rawMessage);
+  if (!key) return prevData;
+
+  const prevCounts = (prevData && typeof prevData === 'object' && prevData.questionCounts && typeof prevData.questionCounts === 'object')
+    ? prevData.questionCounts
+    : {};
+  const prevLastAt = (prevData && typeof prevData === 'object' && prevData.questionLastAt && typeof prevData.questionLastAt === 'object')
+    ? prevData.questionLastAt
+    : {};
+
+  const nowIso = new Date().toISOString();
+  const nextCounts = { ...prevCounts, [key]: Number(prevCounts[key] || 0) + 1 };
+  const nextLastAt = { ...prevLastAt, [key]: nowIso };
+
+  const pruned = pruneQuestionRollup(nextCounts, nextLastAt);
+  return {
+    ...prevData,
+    questionCounts: pruned.questionCounts,
+    questionLastAt: pruned.questionLastAt,
+  };
+}
+
 function appendInMemory(chatId, direction, message) {
   const now = new Date().toISOString();
   const maxMessages = getMaxMessages();
@@ -75,10 +174,14 @@ async function appendChatMessage(chatId, direction, message) {
       ? newMessagesAll.slice(-maxMessages)
       : newMessagesAll;
 
-    const newData = {
+    let newData = {
       ...prevData,
       messages: newMessages
     };
+
+    if (String(direction || '') === 'user') {
+      newData = updateQuestionRollup(newData, message);
+    }
 
     if (session) {
       await prisma.session.update({

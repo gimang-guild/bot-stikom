@@ -109,6 +109,7 @@ module.exports = function (provider) {
         (method === 'GET' && path === '/docs') ||
         (method === 'GET' && path === '/chats') ||
         (method === 'GET' && /^\/chats\/[^/]+\/messages$/.test(path)) ||
+        (method === 'GET' && /^\/chats\/[^/]+\/recap$/.test(path)) ||
         (method === 'GET' && path === '/analytics/engagement') ||
         (method === 'GET' && path === '/analytics/handover') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||
@@ -1815,6 +1816,39 @@ router.post('/upload', upload.single('file'), async (req, res, next) => {
       res.send(messages);
     } catch (err) {
       console.error('[GET /admin/chats/:chatId/messages] Error:', err.message);
+      next(err);
+    }
+  });
+
+  // Get persisted per-chat recap (top questions rollup).
+  router.get('/chats/:chatId/recap', async (req, res, next) => {
+    try {
+      const chatId = req.params.chatId;
+      if (!chatId) {
+        return res.status(400).send({ error: 'chatId required' });
+      }
+
+      const topRaw = (req.query.top || '').toString().trim();
+      const top = Math.min(Math.max(parseInt(topRaw || '10', 10) || 10, 1), 50);
+
+      const session = await prisma.session.findUnique({ where: { chatId } }).catch(() => null);
+      const data = session && session.data ? session.data : {};
+      const questionCounts = (data && typeof data === 'object' && data.questionCounts && typeof data.questionCounts === 'object')
+        ? data.questionCounts
+        : {};
+
+      const entries = Object.entries(questionCounts || {})
+        .map(([question, count]) => ({
+          question,
+          count: Number(count || 0)
+        }))
+        .filter((x) => x.question && Number.isFinite(x.count) && x.count > 0)
+        .sort((a, b) => b.count - a.count)
+        .slice(0, top);
+
+      res.send({ chatId, top: entries });
+    } catch (err) {
+      console.error('[GET /admin/chats/:chatId/recap] Error:', err.message);
       next(err);
     }
   });

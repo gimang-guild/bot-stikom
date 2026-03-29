@@ -23,6 +23,11 @@ type ChatMessage = {
   at?: string
 }
 
+type ChatRecapResponse = {
+  chatId: string
+  top: Array<{ question: string; count: number }>
+}
+
 type ChatListItem = {
   chatId: string
   updatedAt?: string
@@ -117,7 +122,7 @@ export default function HistoryPage() {
     }
   }, [])
 
-  const isDemoMode = Boolean(itemsError) || (Array.isArray(items) && items.length === 0)
+  const isDemoMode = Boolean(itemsError)
   const effectiveItems = isDemoMode ? DEMO_CHAT_ITEMS : (items || [])
 
   const buildTopQuestions = (list: ChatMessage[]) => {
@@ -189,7 +194,18 @@ export default function HistoryPage() {
         const list = Array.isArray(res) ? res : []
         setSelectedMessages(list)
 
-        setSelectedTopQuestions(buildTopQuestions(list))
+        try {
+          const recap = await adminFetchJson<ChatRecapResponse>(`/admin/chats/${encodeURIComponent(selectedChatId)}/recap?top=10`)
+          if (cancelled) return
+          if (recap && Array.isArray(recap.top)) {
+            setSelectedTopQuestions(recap.top)
+          } else {
+            setSelectedTopQuestions(buildTopQuestions(list))
+          }
+        } catch {
+          if (cancelled) return
+          setSelectedTopQuestions(buildTopQuestions(list))
+        }
       } catch {
         if (cancelled) return
         setSelectedMessages(null)
