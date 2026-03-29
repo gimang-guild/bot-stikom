@@ -86,6 +86,8 @@ const DEMO_MESSAGES_BY_CHAT: Record<string, ChatMessage[]> = {
 
 export default function HistoryPage() {
   const [query, setQuery] = useState('')
+  const [dayFilter, setDayFilter] = useState<'today' | 'all'>('today')
+  const [directionFilter, setDirectionFilter] = useState<'all' | 'incoming' | 'outgoing'>('all')
   const [items, setItems] = useState<ChatListItem[] | null>(null)
   const [itemsError, setItemsError] = useState<string | null>(null)
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null)
@@ -223,6 +225,8 @@ export default function HistoryPage() {
     const base = effectiveItems
     if (!base) return []
 
+    const todayKey = new Date().toISOString().slice(0, 10)
+
     const mapped = base
       .filter((c) => c && c.lastMessage && c.lastMessage.message)
       .map((c, idx) => {
@@ -253,13 +257,21 @@ export default function HistoryPage() {
         }
       })
 
+    let filtered = mapped
+    if (dayFilter === 'today') {
+      filtered = filtered.filter((m) => m.dayKey === todayKey)
+    }
+    if (directionFilter !== 'all') {
+      filtered = filtered.filter((m) => m.type === directionFilter)
+    }
+
     const q = query.trim().toLowerCase()
-    if (!q) return mapped
-    return mapped.filter((m) =>
+    if (!q) return filtered
+    return filtered.filter((m) =>
       (m.sender || '').toLowerCase().includes(q) ||
       (m.message || '').toLowerCase().includes(q)
     )
-  }, [effectiveItems, query])
+  }, [effectiveItems, query, dayFilter, directionFilter])
 
   const tableRows = useMemo(() => {
     const list = rows as any[]
@@ -311,16 +323,71 @@ export default function HistoryPage() {
                 onChange={(e) => setQuery(e.target.value)}
               />
             </div>
-            <Button variant="outline" className="gap-2">
+            <Button
+              variant="outline"
+              className="gap-2"
+              onClick={() => {
+                setDayFilter('all')
+                setDirectionFilter('all')
+              }}
+              disabled={dayFilter === 'all' && directionFilter === 'all'}
+            >
               <Filter className="h-4 w-4" />
               Filter
             </Button>
           </div>
 
           <div className="flex gap-2 flex-wrap">
-            <Badge variant="secondary">Today</Badge>
-            <Badge variant="outline">Incoming</Badge>
-            <Badge variant="outline">Outgoing</Badge>
+            <Badge
+              variant={dayFilter === 'today' ? 'secondary' : 'outline'}
+              className="cursor-pointer select-none"
+              role="button"
+              tabIndex={0}
+              onClick={() => setDayFilter(dayFilter === 'today' ? 'all' : 'today')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setDayFilter(dayFilter === 'today' ? 'all' : 'today')
+                }
+              }}
+              title={dayFilter === 'today' ? 'Showing Today only' : 'Showing all days'}
+            >
+              Today
+            </Badge>
+
+            <Badge
+              variant={directionFilter === 'incoming' ? 'secondary' : 'outline'}
+              className="cursor-pointer select-none"
+              role="button"
+              tabIndex={0}
+              onClick={() => setDirectionFilter(directionFilter === 'incoming' ? 'all' : 'incoming')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setDirectionFilter(directionFilter === 'incoming' ? 'all' : 'incoming')
+                }
+              }}
+              title={directionFilter === 'incoming' ? 'Showing Incoming only' : 'Toggle Incoming filter'}
+            >
+              Incoming
+            </Badge>
+
+            <Badge
+              variant={directionFilter === 'outgoing' ? 'secondary' : 'outline'}
+              className="cursor-pointer select-none"
+              role="button"
+              tabIndex={0}
+              onClick={() => setDirectionFilter(directionFilter === 'outgoing' ? 'all' : 'outgoing')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setDirectionFilter(directionFilter === 'outgoing' ? 'all' : 'outgoing')
+                }
+              }}
+              title={directionFilter === 'outgoing' ? 'Showing Outgoing only' : 'Toggle Outgoing filter'}
+            >
+              Outgoing
+            </Badge>
           </div>
 
           <div className="rounded-lg border border-border overflow-hidden">
