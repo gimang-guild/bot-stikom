@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useMemo, useState } from 'react'
+import { useRouter } from 'next/navigation'
 import { formatDistanceToNow } from 'date-fns'
 import { MessageSquare, Users, Send, TrendingUp } from 'lucide-react'
 import { StatCard } from '@/components/stat-card'
@@ -74,6 +75,7 @@ type ChatListItem = {
 }
 
 export default function DashboardPage() {
+  const router = useRouter()
   const [stats, setStats] = useState<AdminStatsResponse | null>(null)
   const [engagement, setEngagement] = useState<EngagementSummary | null>(null)
   const [handover, setHandover] = useState<HandoverRate | null>(null)
@@ -285,7 +287,13 @@ export default function DashboardPage() {
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold">Activity Overview</h3>
-              <Button variant="ghost" size="sm">View more</Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => router.push('/history')}
+              >
+                View more
+              </Button>
             </div>
             
             <div className="space-y-3 pt-4">
