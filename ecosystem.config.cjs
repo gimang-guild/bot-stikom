@@ -1,7 +1,7 @@
 module.exports = {
 	apps: [
 		{
-			name: 'system-wa',
+			name: 'bot-stikom',
 			script: 'src/index.js',
 			cwd: __dirname,
 			instances: 1,
