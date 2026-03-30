@@ -96,6 +96,7 @@ model AdminUser {
   updatedAt    DateTime @updatedAt
   logs         AdminAuditLog[]
   uploadedTrainingData TrainingData[] @relation("TrainingDataUploadedBy")
+  resolvedRagEvalItems RagEvalItem[] @relation("RagEvalResolvedBy")
 }
 
 model AdminAuditLog {
@@ -123,7 +124,7 @@ model RagEvalItem {
   occurrences  Int      @default(1)
   resolvedAt   DateTime?
   resolvedById String?
-  resolvedBy   AdminUser? @relation(fields: [resolvedById], references: [id])
+  resolvedBy   AdminUser? @relation("RagEvalResolvedBy", fields: [resolvedById], references: [id])
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
