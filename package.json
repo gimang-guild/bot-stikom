@@ -17,6 +17,7 @@
     "prisma:generate": "prisma generate",
     "postinstall": "npx prisma generate",
     "generate:secrets": "node src/scripts/generateSecrets.js",
+    "create:dummy-rbac-users": "node scripts/createDummyRbacUsers.js",
     "test": "jest"
   },
   "engines": {
