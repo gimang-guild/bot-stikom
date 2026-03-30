@@ -224,12 +224,67 @@ function createAuthRoute() {
         return res.status(400).send({ error: 'Username dan password wajib diisi' });
       }
 
+      // Auth mode flags:
+      // - AUTH_PREFER_ENV_USERS=true: check env users before DB.
+      // - AUTH_FORCE_ENV_USERS=true OR AUTH_SKIP_DB_LOOKUP=true: skip DB lookup entirely (env users + legacy env fallback only).
+      const preferEnvUsers = String(process.env.AUTH_PREFER_ENV_USERS || '').toLowerCase() === 'true';
+      const forceEnvUsers = String(process.env.AUTH_FORCE_ENV_USERS || '').toLowerCase() === 'true';
+      const skipDbLookupByEnv = String(process.env.AUTH_SKIP_DB_LOOKUP || '').toLowerCase() === 'true' || forceEnvUsers;
+
+      // Fallback #1 (optional first): Multi-user from env
+      // Useful for demos and also for cases where DB contains a conflicting username.
+      if (preferEnvUsers || forceEnvUsers) {
+        const envUsers = parseEnvAdminUsers();
+        if (envUsers.length > 0) {
+          const envUser = envUsers.find(u => String(u.username).toLowerCase() === String(username).toLowerCase());
+
+          if (envUser) {
+            const hashCandidate = envUser.passwordHash || envUser.password;
+            const looksLikeBcrypt = typeof hashCandidate === 'string' && hashCandidate.startsWith('$2');
+            let passwordValid = false;
+
+            if (looksLikeBcrypt) {
+              passwordValid = await verifyPassword(password, hashCandidate);
+            } else {
+              if (process.env.NODE_ENV === 'production' && !warnedPlaintextAdminPasswordInProd) {
+                warnedPlaintextAdminPasswordInProd = true;
+                logger.warn('[Auth] Env user password is not bcrypt-hashed in production. Strongly recommended to use bcrypt hashes via ADMIN_USERS_JSON.passwordHash.');
+              }
+              passwordValid = password === String(envUser.password || '');
+            }
+
+            if (!passwordValid) {
+              logger.warn({ username }, '[Auth] Failed login attempt: invalid password (env users)');
+              return res.status(401).send({ error: 'Username atau password salah' });
+            }
+
+            const identity = {
+              adminId: null,
+              username: envUser.username,
+              displayName: envUser.displayName || null,
+              role: envUser.role || 'admin'
+            };
+
+            const token = generateToken({ ...identity, type: 'access' });
+            const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
+
+            logger.info({ username: envUser.username, role: identity.role }, '[Auth] Successful login (env users)');
+            return res.send({
+              ok: true,
+              token,
+              refreshToken,
+              expiresIn: process.env.JWT_EXPIRES_IN || '24h'
+            });
+          }
+        }
+      }
+
       // Prefer DB-based login (multi-role) if AdminUser exists.
       let dbUser = null;
       try {
         // If DB is down/unreachable, Prisma can take a while to error.
         // Apply a short timeout so env-based demo users can still login quickly.
-        const skipDbLookup = String(process.env.NODE_ENV || '').toLowerCase() === 'test';
+        const skipDbLookup = String(process.env.NODE_ENV || '').toLowerCase() === 'test' || skipDbLookupByEnv;
         if (!skipDbLookup) {
           const dbLookupTimeoutMs = parseInt(process.env.AUTH_DB_LOOKUP_TIMEOUT_MS || '800', 10);
           dbUser = await withTimeout(
@@ -273,47 +328,50 @@ function createAuthRoute() {
       }
 
       // Fallback #1: Multi-user from env (useful for demo when DB is down)
-      const envUsers = parseEnvAdminUsers();
-      if (envUsers.length > 0) {
-        const envUser = envUsers.find(u => String(u.username).toLowerCase() === String(username).toLowerCase());
+      // Note: if AUTH_PREFER_ENV_USERS/AUTH_FORCE_ENV_USERS was set, we already checked env users earlier.
+      if (!preferEnvUsers && !forceEnvUsers) {
+        const envUsers = parseEnvAdminUsers();
+        if (envUsers.length > 0) {
+          const envUser = envUsers.find(u => String(u.username).toLowerCase() === String(username).toLowerCase());
 
-        if (envUser) {
-          const hashCandidate = envUser.passwordHash || envUser.password;
-          const looksLikeBcrypt = typeof hashCandidate === 'string' && hashCandidate.startsWith('$2');
-          let passwordValid = false;
+          if (envUser) {
+            const hashCandidate = envUser.passwordHash || envUser.password;
+            const looksLikeBcrypt = typeof hashCandidate === 'string' && hashCandidate.startsWith('$2');
+            let passwordValid = false;
 
-          if (looksLikeBcrypt) {
-            passwordValid = await verifyPassword(password, hashCandidate);
-          } else {
-            if (process.env.NODE_ENV === 'production' && !warnedPlaintextAdminPasswordInProd) {
-              warnedPlaintextAdminPasswordInProd = true;
-              logger.warn('[Auth] Env user password is not bcrypt-hashed in production. Strongly recommended to use bcrypt hashes via ADMIN_USERS_JSON.passwordHash.');
+            if (looksLikeBcrypt) {
+              passwordValid = await verifyPassword(password, hashCandidate);
+            } else {
+              if (process.env.NODE_ENV === 'production' && !warnedPlaintextAdminPasswordInProd) {
+                warnedPlaintextAdminPasswordInProd = true;
+                logger.warn('[Auth] Env user password is not bcrypt-hashed in production. Strongly recommended to use bcrypt hashes via ADMIN_USERS_JSON.passwordHash.');
+              }
+              passwordValid = password === String(envUser.password || '');
             }
-            passwordValid = password === String(envUser.password || '');
+
+            if (!passwordValid) {
+              logger.warn({ username }, '[Auth] Failed login attempt: invalid password (env users)');
+              return res.status(401).send({ error: 'Username atau password salah' });
+            }
+
+            const identity = {
+              adminId: null,
+              username: envUser.username,
+              displayName: envUser.displayName || null,
+              role: envUser.role || 'admin'
+            };
+
+            const token = generateToken({ ...identity, type: 'access' });
+            const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
+
+            logger.info({ username: envUser.username, role: identity.role }, '[Auth] Successful login (env users)');
+            return res.send({
+              ok: true,
+              token,
+              refreshToken,
+              expiresIn: process.env.JWT_EXPIRES_IN || '24h'
+            });
           }
-
-          if (!passwordValid) {
-            logger.warn({ username }, '[Auth] Failed login attempt: invalid password (env users)');
-            return res.status(401).send({ error: 'Username atau password salah' });
-          }
-
-          const identity = {
-            adminId: null,
-            username: envUser.username,
-            displayName: envUser.displayName || null,
-            role: envUser.role || 'admin'
-          };
-
-          const token = generateToken({ ...identity, type: 'access' });
-          const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
-
-          logger.info({ username: envUser.username, role: identity.role }, '[Auth] Successful login (env users)');
-          return res.send({
-            ok: true,
-            token,
-            refreshToken,
-            expiresIn: process.env.JWT_EXPIRES_IN || '24h'
-          });
         }
       }
 
