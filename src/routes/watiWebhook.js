@@ -82,6 +82,15 @@ function sanitizePreview(body) {
   return preview;
 }
 
+function redactWebhookUrl(rawUrl) {
+  const s = (typeof rawUrl === 'string') ? rawUrl : '';
+  if (!s) return '';
+  // Mask common token query params to avoid leaking secrets in logs/DB.
+  return s
+    .replace(/([?&]token=)[^&]+/ig, '$1<redacted>')
+    .replace(/([?&]verify_token=)[^&]+/ig, '$1<redacted>');
+}
+
 function extractPhoneAndText(body) {
   // Phone candidates
   const phone = firstNonEmptyString(
@@ -200,14 +209,15 @@ async function watiWebhookHandler(req, res) {
     const { phone, text, messageId, ts } = extractPhoneAndText(body);
 
     const debugPayload = String(process.env.WATI_LOG_PAYLOAD || '').toLowerCase() === 'true';
-    logger.info({ path: req.originalUrl, hasPhone: !!phone, hasText: !!String(text || '').trim(), messageId }, '[WATI Webhook] incoming');
+    const safePath = redactWebhookUrl(req.originalUrl);
+    logger.info({ path: safePath, hasPhone: !!phone, hasText: !!String(text || '').trim(), messageId }, '[WATI Webhook] incoming');
     if (debugPayload && (!phone || !String(text || '').trim())) {
       logger.info({ preview: sanitizePreview(body) }, '[WATI Webhook] payload preview (missing phone/text)');
     }
 
     const nowIso = new Date().toISOString();
     void upsertSetting(DIAG_KEYS.acceptedAt, nowIso);
-    void upsertSetting(DIAG_KEYS.payloadShape, truncateString(JSON.stringify({ at: nowIso, path: req.originalUrl, preview: sanitizePreview(body) })));
+    void upsertSetting(DIAG_KEYS.payloadShape, truncateString(JSON.stringify({ at: nowIso, path: safePath, preview: sanitizePreview(body) })));
     void upsertSetting(DIAG_KEYS.extracted, truncateString(JSON.stringify({
       at: nowIso,
       hasPhone: Boolean(phone),

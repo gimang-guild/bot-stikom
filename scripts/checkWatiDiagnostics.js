@@ -16,6 +16,14 @@ const DIAG_KEYS = [
 	'wati_last_webhook_forward_result'
 ];
 
+function redactTokens(raw) {
+	const s = typeof raw === 'string' ? raw : '';
+	if (!s) return s;
+	return s
+		.replace(/([?&]token=)[^&"\s]+/ig, '$1<redacted>')
+		.replace(/([?&]verify_token=)[^&"\s]+/ig, '$1<redacted>');
+}
+
 async function main() {
 	const total = await prisma.setting.count();
 	const sample = await prisma.setting.findMany({
@@ -35,7 +43,10 @@ async function main() {
 	for (const k of DIAG_KEYS) {
 		const v = byKey[k];
 		if (!v) console.log(k, '(missing)');
-		else console.log(k, v.length > 800 ? v.slice(0, 800) + '…' : v);
+		else {
+			const safe = redactTokens(v);
+			console.log(k, safe.length > 800 ? safe.slice(0, 800) + '…' : safe);
+		}
 	}
 }
 
