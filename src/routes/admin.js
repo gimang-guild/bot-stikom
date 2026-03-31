@@ -929,6 +929,12 @@ router.post(
             '⚙️ OCR perlu di-enable di .env (ENABLE_OCR=true)',
             '📝 Atau gunakan form "Input Manual Teks"'
           ];
+        } else if (result.errorCode === 'DB_TEXT_ENCODING' || result.errorCode === 'DB_WRITE_FAILED') {
+          errorResponse.suggestions = [
+            '📄 Coba export ulang file (save as) lalu upload ulang',
+            '🧾 Jika dari PDF scan/hasil copy-paste: convert dulu ke TXT',
+            '✂️ Jika dokumen sangat panjang: pecah jadi beberapa file'
+          ];
         }
         
         return res.status(400).send(errorResponse);

@@ -38,6 +38,10 @@ class FileParser {
     out = out.replace(/\r\n/g, '\n');
     out = out.replace(/\n{4,}/g, '\n\n\n');
 
+    // Normalize to a UTF-8-safe string (drops/replaces invalid surrogate sequences).
+    // This helps avoid DB write failures due to encoding issues.
+    out = Buffer.from(out, 'utf8').toString('utf8');
+
     // Trim but avoid stripping meaningful leading whitespace inside tables.
     out = out.trim();
     return out;
@@ -45,6 +49,28 @@ class FileParser {
 
   static toSafePersistError(err) {
     const msg = err && err.message ? String(err.message) : String(err);
+
+    // Prisma known request error codes (do not leak details).
+    const code = err && err.code ? String(err.code) : '';
+    if (code === 'P2000') {
+      return {
+        errorCode: 'DB_VALUE_TOO_LONG',
+        error: 'Gagal menyimpan training data: ada field yang terlalu panjang untuk database. Coba pecah dokumen atau ringkas konten.'
+      };
+    }
+    if (code === 'P2003') {
+      return {
+        errorCode: 'DB_FK_FAILED',
+        error: 'Gagal menyimpan training data: referensi user/metadata tidak valid. Coba login ulang atau hubungi admin.'
+      };
+    }
+    if (code === 'P2023') {
+      return {
+        errorCode: 'DB_INCONSISTENT',
+        error: 'Gagal menyimpan training data: database mengembalikan error. Coba upload ulang atau hubungi admin.'
+      };
+    }
+
     // Prisma often dumps the full invocation including content; never return that to UI.
     if (msg.includes('Invalid `prisma.trainingData.create()` invocation')) {
       return {
@@ -155,7 +181,16 @@ class FileParser {
       logger.info({ trainingId: training.id }, '[FileParser] File parsed and stored');
       return { success: true, trainingDataId: training.id, content: sanitized };
     } catch (err) {
-      logger.error({ err: err.message, code: err.code }, '[FileParser] Error');
+      const rawMessage = err && err.message ? String(err.message) : String(err);
+      const looksLikeInvocationDump =
+        rawMessage.includes('Invalid `prisma.') ||
+        rawMessage.includes('Invalid prisma.') ||
+        rawMessage.includes('prisma.trainingData.create');
+      const safeMsg = looksLikeInvocationDump
+        ? 'DB write failed (Prisma invocation dump suppressed)'
+        : (rawMessage.length > 400 ? rawMessage.slice(0, 400) + '…' : rawMessage);
+
+      logger.error({ err: safeMsg, code: err && err.code ? String(err.code) : undefined }, '[FileParser] Error');
       const safe = this.toSafePersistError(err);
       return { 
         success: false, 

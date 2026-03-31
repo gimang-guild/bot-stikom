@@ -15,7 +15,18 @@ const enableExcelUpload = String(process.env.ENABLE_EXCEL_UPLOAD || '').toLowerC
 const defaultAllowedTypes = isProduction
   ? `txt,pdf,csv,docx,jpg,jpeg,png,gif,webp${enableExcelUpload ? ',xls,xlsx' : ''}`
   : 'txt,pdf,csv,docx,xls,xlsx,jpg,jpeg,png,gif,webp';
-const ALLOWED_FILE_TYPES = (process.env.ALLOWED_FILE_TYPES || defaultAllowedTypes).split(',').map(t => t.trim());
+const configuredAllowedTypes = (process.env.ALLOWED_FILE_TYPES || defaultAllowedTypes)
+  .split(',')
+  .map((t) => t.trim().toLowerCase())
+  .filter(Boolean);
+
+// If ENABLE_EXCEL_UPLOAD=true, always allow xls/xlsx (even if ALLOWED_FILE_TYPES is set).
+if (enableExcelUpload) {
+  if (!configuredAllowedTypes.includes('xls')) configuredAllowedTypes.push('xls');
+  if (!configuredAllowedTypes.includes('xlsx')) configuredAllowedTypes.push('xlsx');
+}
+
+const ALLOWED_FILE_TYPES = Array.from(new Set(configuredAllowedTypes));
 
 // Max file size (default 15MB)
 // Bisa dioverride via env MAX_FILE_SIZE (bytes)
@@ -95,7 +106,12 @@ function handleMulterError(err, req, res, next) {
   }
 
   if (err) {
-    return res.status(500).send({ error: err.message });
+    const msg = err && err.message ? String(err.message) : String(err);
+    const isClientError =
+      msg.includes('File type') ||
+      msg.includes('not allowed') ||
+      msg.includes('Filename is required');
+    return res.status(isClientError ? 400 : 500).send({ error: msg });
   }
 
   next();
