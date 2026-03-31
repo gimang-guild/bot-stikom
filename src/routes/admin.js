@@ -948,7 +948,8 @@ router.post(
         
         return res.status(400).send({
           ...errorResponse,
-          requestId: req.requestId
+          requestId: req.requestId,
+          prismaCode: result && Object.prototype.hasOwnProperty.call(result, 'prismaCode') ? (result.prismaCode || null) : null,
         });
       }
 
@@ -1112,6 +1113,7 @@ router.post(
             filename: info.originalname,
             error: parsed.error,
             errorCode: parsed.errorCode || 'PARSE_ERROR',
+            prismaCode: parsed && Object.prototype.hasOwnProperty.call(parsed, 'prismaCode') ? (parsed.prismaCode || null) : null,
             requestId: req.requestId,
           });
           continue;

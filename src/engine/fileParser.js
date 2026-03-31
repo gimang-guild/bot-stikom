@@ -303,6 +303,8 @@ class FileParser {
       const limited = this.limitTextToUtf8Bytes(sanitized, maxStoredBytes);
       const contentToStore = limited.text;
 
+      const now = new Date();
+
       // Simpan ke database
       let training;
       try {
@@ -311,8 +313,11 @@ class FileParser {
             filename: safeFilename,
             content: contentToStore,
             source: 'upload',
+            active: true,
             uploadedById: uploadedById || null,
-            divisionKey: divisionKey || null
+            divisionKey: divisionKey || null,
+            createdAt: now,
+            updatedAt: now,
           }
         });
       } catch (e) {
@@ -333,8 +338,11 @@ class FileParser {
               filename: safeFilename,
               content: contentToStore,
               source: 'upload',
+              active: true,
               uploadedById: null,
-              divisionKey: divisionKey || null
+              divisionKey: divisionKey || null,
+              createdAt: now,
+              updatedAt: now,
             }
           });
         } else {
@@ -351,7 +359,10 @@ class FileParser {
             data: {
               filename: safeFilename,
               content: contentToStore,
-              source: 'upload'
+              source: 'upload',
+              active: true,
+              createdAt: now,
+              updatedAt: now,
             }
           });
         } else {
@@ -384,7 +395,9 @@ class FileParser {
       return { 
         success: false, 
         error: safe.error,
-        errorCode: safe.errorCode
+        errorCode: safe.errorCode,
+        prismaCode: err && err.code ? String(err.code) : null,
+        prismaMeta: err && err.meta ? err.meta : null,
       };
     }
   }
