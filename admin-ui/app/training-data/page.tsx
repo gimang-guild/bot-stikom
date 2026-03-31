@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Upload, Trash2, Plus, CheckCircle, AlertCircle } from 'lucide-react'
+import { Upload, CheckCircle, AlertCircle } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -48,6 +48,23 @@ type UploadBulkResponse = {
     filename?: string
     contentPreview?: string
   }>
+}
+
+type TrainingPreviewResponse = {
+  id: string
+  filename?: string
+  source?: string | null
+  divisionKey?: string | null
+  createdAt?: string
+  uploadedBy?: {
+    id: string
+    username: string
+    displayName?: string | null
+    role?: string
+  } | null
+  preview?: string
+  length?: number
+  truncated?: boolean
 }
 
 function formatApiErrorText(input: unknown): string {
@@ -113,6 +130,12 @@ export default function TrainingDataPage() {
   const [ragError, setRagError] = useState<string | null>(null)
   const [isRagRunning, setIsRagRunning] = useState(false)
   const [lastUploaded, setLastUploaded] = useState<{ filename: string; trainingDataId?: string } | null>(null)
+
+  const [review, setReview] = useState<TrainingPreviewResponse | null>(null)
+  const [reviewError, setReviewError] = useState<string | null>(null)
+  const [isReviewLoading, setIsReviewLoading] = useState(false)
+  const [isReviewFull, setIsReviewFull] = useState(false)
+  const [deactivatingId, setDeactivatingId] = useState<string | null>(null)
 
   const PAGE_SIZE = 5
 
@@ -226,6 +249,51 @@ export default function TrainingDataPage() {
       setItems(Array.isArray(res) ? res : [])
     } catch {
       // ignore
+    }
+  }
+
+  async function loadReview(trainingId: string, opts: { full?: boolean } = {}) {
+    const id = String(trainingId || '').trim()
+    if (!id) return
+
+    setIsReviewLoading(true)
+    setReviewError(null)
+
+    try {
+      const full = !!opts.full
+      const qs = full ? '?full=1' : ''
+      const res = await adminFetchJson<TrainingPreviewResponse>(`/admin/training/${encodeURIComponent(id)}/preview${qs}`)
+      setReview(res || null)
+      setIsReviewFull(full)
+    } catch (e: any) {
+      const msg = e && e.bodyText ? e.bodyText : (e && e.message ? e.message : 'Failed to load review')
+      setReviewError(formatApiErrorText(msg))
+      setReview(null)
+      setIsReviewFull(false)
+    } finally {
+      setIsReviewLoading(false)
+    }
+  }
+
+  async function deactivateDataset(trainingId: string) {
+    const id = String(trainingId || '').trim()
+    if (!id) return
+
+    setDeactivatingId(id)
+    try {
+      // NOTE: Backend uses DELETE but it only deactivates (sets active=false).
+      await adminFetchJson(`/admin/training/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await refresh()
+
+      // Keep review panel in-sync if currently open.
+      if (review && review.id === id) {
+        void loadReview(id, { full: isReviewFull })
+      }
+    } catch (e: any) {
+      const msg = e && e.bodyText ? e.bodyText : (e && e.message ? e.message : 'Deactivate failed')
+      setReviewError(formatApiErrorText(msg))
+    } finally {
+      setDeactivatingId(null)
     }
   }
 
@@ -656,6 +724,93 @@ export default function TrainingDataPage() {
         </Card>
       </div>
 
+      {/* Review extracted content */}
+      <Card className="p-6">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Review Hasil Upload</h2>
+              <p className="text-sm text-muted-foreground">
+                Lihat teks yang berhasil dibaca (hasil parse/OCR) dari dataset.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {review ? (
+                <Badge variant="secondary" className="shrink-0">
+                  {review.filename || review.id}
+                </Badge>
+              ) : null}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setReview(null)
+                  setReviewError(null)
+                  setIsReviewFull(false)
+                }}
+                disabled={isReviewLoading && !review}
+              >
+                Clear
+              </Button>
+            </div>
+          </div>
+
+          {reviewError ? (
+            <p className="text-sm text-destructive whitespace-pre-wrap">{reviewError}</p>
+          ) : null}
+
+          {isReviewLoading && !review ? (
+            <p className="text-sm text-muted-foreground">Loading review…</p>
+          ) : null}
+
+          {review ? (
+            <div className="rounded-lg border border-border p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-medium">Extracted Text</p>
+                  <Badge variant="outline">
+                    {typeof review.source === 'string' && review.source.trim() ? review.source : 'upload'}
+                  </Badge>
+                  {typeof review.truncated === 'boolean' ? (
+                    <Badge variant={review.truncated ? 'secondary' : 'outline'}>
+                      {review.truncated ? 'Preview' : 'Full'}
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-2">
+                  {review.truncated && !isReviewFull ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void loadReview(review.id, { full: true })}
+                      disabled={isReviewLoading}
+                    >
+                      Load Full
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="mt-3">
+                <ScrollArea className="h-72">
+                  <pre className="text-sm whitespace-pre-wrap">{String(review.preview || '')}</pre>
+                </ScrollArea>
+              </div>
+
+              {typeof review.length === 'number' ? (
+                <p className="mt-3 text-xs text-muted-foreground">
+                  Total chars: {review.length}{review.truncated ? ' (preview shown)' : ''}
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              Klik tombol <span className="font-medium">Review</span> pada tabel dataset untuk melihat hasil baca.
+            </p>
+          )}
+        </div>
+      </Card>
+
       {/* Training Data Table */}
       <Card className="p-6">
         <div className="space-y-4">
@@ -732,11 +887,21 @@ export default function TrainingDataPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-2">
-                        <Button variant="ghost" size="sm">
-                          <Plus className="h-4 w-4" />
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void loadReview(data.id, { full: false })}
+                          disabled={isReviewLoading && review?.id === data.id}
+                        >
+                          Review
                         </Button>
-                        <Button variant="ghost" size="sm">
-                          <Trash2 className="h-4 w-4 text-red-500" />
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void deactivateDataset(data.id)}
+                          disabled={(data as any).status !== 'active' || deactivatingId === data.id}
+                        >
+                          {deactivatingId === data.id ? 'Deactivating…' : 'Deactivate'}
                         </Button>
                       </div>
                     </TableCell>
