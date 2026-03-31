@@ -99,10 +99,14 @@ Jika Anda menjalankan server dengan PM2 (contoh process name: `bot-stikom`), lan
   - `npm --prefix admin-ui ci`
   - `npm --prefix admin-ui run build`
 5. Restart proses: `pm2 restart bot-stikom --update-env`
+6. Verifikasi backend yang aktif benar-benar terbaru:
+  - `npm run diag:ocr:deps`
+  - `npm run verify:training:upload -- "/path/ke/file.pdf"`
 
 Catatan:
 - Server akan menggunakan UI terbaru jika folder `admin-ui/out` ada.
 - Jika sebelumnya UI baru belum pernah ter-build di VPS, restart PM2 diperlukan setelah build agar server mendeteksi `admin-ui/out`.
+- Lihat [TRAINING_UPLOAD_DEPLOY_CHECKLIST.md](TRAINING_UPLOAD_DEPLOY_CHECKLIST.md) untuk checklist upload training yang lebih lengkap.
 
 ----
 Jika ingin, saya bisa menambahkan tab 'Docs' pada `admin-panel.html` untuk menampilkan dokumentasi ini secara langsung di UI.
