@@ -501,7 +501,36 @@ class FileParser {
           return ocrText;
         }
       } catch (ocrErr) {
-        logger.error({ err: ocrErr.message }, '[FileParser] OCR gagal');
+        const ocrMsg = ocrErr && ocrErr.message ? String(ocrErr.message) : String(ocrErr);
+        logger.error({ err: ocrMsg }, '[FileParser] OCR gagal');
+
+        // Make OCR failures actionable: distinguish config/deps issues from genuine low-quality scans.
+        const lower = ocrMsg.toLowerCase();
+
+        if (
+          lower.includes('network error while fetching') ||
+          lower.includes('fetch') ||
+          lower.includes('enotfound') ||
+          lower.includes('eai_again') ||
+          lower.includes('ecconnreset')
+        ) {
+          const error = new Error('OCR gagal karena tidak bisa mengambil language data (network/CDN). Solusi: set `OCR_LANG_PATH` ke folder yang berisi `eng.traineddata`/`ind.traineddata`, atau pastikan server bisa akses internet.');
+          error.code = 'OCR_LANG_DOWNLOAD_FAILED';
+          throw error;
+        }
+
+        if (lower.includes('traineddata') && (lower.includes('not found') || lower.includes('no such file') || lower.includes('cannot find'))) {
+          const error = new Error('OCR gagal karena language data (.traineddata) tidak ditemukan. Pastikan file `eng.traineddata` dan `ind.traineddata` ada di server, atau set `OCR_LANG_PATH` ke folder yang benar.');
+          error.code = 'OCR_LANG_DATA_MISSING';
+          throw error;
+        }
+
+        if (lower.includes('pdf2pic') || lower.includes('imagemagick') || lower.includes('graphicsmagick') || lower.includes('convert') || lower.includes('magick')) {
+          const error = new Error('OCR gagal karena dependency render PDF ke gambar belum tersedia (pdf2pic/ImageMagick). Pastikan `pdf2pic` ter-install dan ImageMagick tersedia di server/container.');
+          error.code = 'OCR_DEPS_MISSING';
+          throw error;
+        }
+
         // Throw error dengan tipe khusus untuk handling di admin
         const error = new Error('PDF adalah hasil scan berkualitas rendah. OCR tidak dapat membaca dengan baik. Solusi: (1) Gunakan form "Input Manual Teks", (2) Export/convert PDF ke format yang lebih baik (DOCX/TXT), atau (3) Ambil text manual dari dokumen asli dan paste di form manual input.');
         error.code = 'OCR_FAILED_LOW_QUALITY';
@@ -551,8 +580,41 @@ class FileParser {
 
     try {
       const langs = process.env.OCR_LANGS || 'eng+ind';
-      
-      const worker = await createWorker(langs);
+
+      // Prefer local traineddata to avoid relying on CDN/network.
+      // If OCR_LANG_PATH is not set but traineddata exists in project root, use it.
+      const requestedLangPathRaw = process.env.OCR_LANG_PATH ? String(process.env.OCR_LANG_PATH) : '';
+      const projectRootLangPath = path.resolve(process.cwd());
+      const langCodes = String(langs)
+        .split('+')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      const normalizeLangPath = p => String(p || '').replace(/[\\/]+$/, '');
+      const requestedLangPath = normalizeLangPath(requestedLangPathRaw);
+      const candidateLocalLangPath = normalizeLangPath(projectRootLangPath);
+
+      const isUrl = v => /^https?:\/\//i.test(String(v || ''));
+
+      let workerOptions = {};
+      if (requestedLangPath) {
+        if (isUrl(requestedLangPath)) {
+          workerOptions = { langPath: requestedLangPath };
+        } else {
+          const missing = langCodes.filter(code => !fs.existsSync(path.join(requestedLangPath, `${code}.traineddata`)));
+          if (missing.length) {
+            throw new Error(`Missing traineddata in OCR_LANG_PATH (${requestedLangPath}): ${missing.map(m => `${m}.traineddata`).join(', ')}`);
+          }
+          workerOptions = { langPath: requestedLangPath, gzip: false };
+        }
+      } else {
+        const allExistInRoot = langCodes.length > 0 && langCodes.every(code => fs.existsSync(path.join(candidateLocalLangPath, `${code}.traineddata`)));
+        if (allExistInRoot) {
+          workerOptions = { langPath: candidateLocalLangPath, gzip: false };
+        }
+      }
+
+      const worker = await createWorker(langs, 1, workerOptions);
 
       let combined = '';
       const limit = Math.min(pageCount, maxPages);
