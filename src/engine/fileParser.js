@@ -316,6 +316,28 @@ class FileParser {
           }
         });
       } catch (e) {
+        const isUploaderFkViolation =
+          e &&
+          String(e.code || '') === 'P2003' &&
+          e.meta &&
+          typeof e.meta.field_name === 'string' &&
+          e.meta.field_name.toLowerCase().includes('uploadedbyid');
+
+        if (isUploaderFkViolation) {
+          logger.warn(
+            { err: 'uploadedById FK violation; storing training without uploadedById' },
+            '[FileParser] DB/schema fallback'
+          );
+          training = await prisma.trainingData.create({
+            data: {
+              filename: safeFilename,
+              content: contentToStore,
+              source: 'upload',
+              uploadedById: null,
+              divisionKey: divisionKey || null
+            }
+          });
+        } else {
         // Backward compatibility: Prisma client OR production DB schema may not have optional fields.
         const msg = (e && e.message) ? String(e.message) : '';
         const missingOptionalFields =
@@ -334,6 +356,7 @@ class FileParser {
           });
         } else {
           throw e;
+        }
         }
       }
 

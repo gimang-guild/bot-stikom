@@ -42,10 +42,19 @@ module.exports = function (provider) {
 
   async function resolveUploaderId(req) {
     try {
-      if (req && req.user && req.user.adminId) return req.user.adminId;
+      const adminIdCandidate = req && req.user && req.user.adminId ? String(req.user.adminId).trim() : '';
       const username = req && req.user && req.user.username ? String(req.user.username).trim() : '';
-      if (!username) return null;
-      const u = await prisma.adminUser.findUnique({ where: { username }, select: { id: true } }).catch(() => null);
+
+      if (!adminIdCandidate && !username) return null;
+
+      const or = [];
+      if (adminIdCandidate) or.push({ id: adminIdCandidate });
+      if (username) or.push({ username });
+
+      const u = await prisma.adminUser
+        .findFirst({ where: { OR: or }, select: { id: true } })
+        .catch(() => null);
+
       return u ? u.id : null;
     } catch {
       return null;
