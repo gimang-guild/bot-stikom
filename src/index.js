@@ -3,11 +3,14 @@
 // - Production: .env.production
 // - Override: DOTENV_CONFIG_PATH
 const dotenv = require('dotenv');
+const isProductionEnv = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+const dotenvPath = process.env.DOTENV_CONFIG_PATH ||
+  (isProductionEnv ? '.env.production' : '.env');
 dotenv.config({
-  path: process.env.DOTENV_CONFIG_PATH ||
-    ((String(process.env.NODE_ENV || '').toLowerCase() === 'production')
-      ? '.env.production'
-      : '.env')
+  path: dotenvPath,
+  // PM2 or shell exports can keep stale values around between restarts.
+  // In production, or when a specific env file is requested, prefer the file values.
+  override: isProductionEnv || Boolean(process.env.DOTENV_CONFIG_PATH)
 });
 
 // Modul inti
