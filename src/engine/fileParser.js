@@ -85,6 +85,8 @@ class FileParser {
 
     // Prisma often dumps the full invocation including content; never return that to UI.
     if (msg.includes('Invalid `prisma.trainingData.create()` invocation')) {
+      const lower = msg.toLowerCase();
+
       // Try to extract underlying Postgres error code/message from Prisma dump.
       // Example snippet contains: PostgresError { code: "22P05", message: "..." }
       const pgMatch = msg.match(/PostgresError\s*\{[^}]*?code:\s*\\?"([^"\\]+)\\?"[^}]*?message:\s*\\?"([^"\\]+)\\?"/s);
@@ -121,6 +123,73 @@ class FileParser {
         return {
           errorCode: pgCode ? `DB_PG_${pgCode}` : 'DB_WRITE_FAILED',
           error: `Gagal menyimpan training data ke database: ${short}`
+        };
+      }
+
+      // Fallback: Prisma dumps often contain plain "ERROR:" lines.
+      const errorLineMatch = msg.match(/\bERROR:\s*([^\n\r]+)/i);
+      if (errorLineMatch) {
+        const pgMessage = String(errorLineMatch[1] || '').trim();
+        if (/row-level security|violates row-level security/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_RLS_DENIED',
+            error: 'Gagal menyimpan training data: ditolak oleh Row Level Security (RLS) database. Pastikan user DB untuk Prisma punya akses INSERT ke tabel TrainingData.'
+          };
+        }
+        if (/permission denied/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_PERMISSION_DENIED',
+            error: 'Gagal menyimpan training data: database menolak akses (permission denied). Pastikan role user DB untuk Prisma punya hak INSERT/UPDATE di TrainingData.'
+          };
+        }
+        if (/relation .* does not exist/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_SCHEMA_OUTDATED',
+            error: 'Gagal menyimpan training data: tabel belum ada di database production. Jalankan migrasi Prisma (mis. prisma migrate deploy).' 
+          };
+        }
+        if (/column .* does not exist/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_SCHEMA_OUTDATED',
+            error: 'Gagal menyimpan training data: schema database production belum update (kolom tidak ditemukan). Jalankan migrasi Prisma (mis. prisma migrate deploy).' 
+          };
+        }
+        if (/invalid\s+byte\s+sequence|unsupported\s+unicode|utf-?8|character\s+not\s+in\s+repertoire/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_TEXT_ENCODING',
+            error: 'Gagal menyimpan training data: teks mengandung karakter yang tidak didukung database. Coba export ulang dokumen atau convert ke TXT sebelum upload.'
+          };
+        }
+        const short = pgMessage.slice(0, 220);
+        return {
+          errorCode: 'DB_WRITE_FAILED',
+          error: `Gagal menyimpan training data ke database: ${short}`
+        };
+      }
+
+      // Other common phrases inside Prisma dumps.
+      if (lower.includes('row-level security')) {
+        return {
+          errorCode: 'DB_RLS_DENIED',
+          error: 'Gagal menyimpan training data: ditolak oleh Row Level Security (RLS) database. Pastikan user DB untuk Prisma punya akses INSERT ke tabel TrainingData.'
+        };
+      }
+      if (lower.includes('permission denied')) {
+        return {
+          errorCode: 'DB_PERMISSION_DENIED',
+          error: 'Gagal menyimpan training data: database menolak akses (permission denied). Pastikan role user DB untuk Prisma punya hak INSERT/UPDATE di TrainingData.'
+        };
+      }
+      if (lower.includes('does not exist') && (lower.includes('column') || lower.includes('relation'))) {
+        return {
+          errorCode: 'DB_SCHEMA_OUTDATED',
+          error: 'Gagal menyimpan training data: schema database production belum sesuai. Jalankan migrasi Prisma (mis. prisma migrate deploy) di environment production.'
+        };
+      }
+      if (lower.includes('invalid byte sequence') || lower.includes('utf8') || lower.includes('utf-8')) {
+        return {
+          errorCode: 'DB_TEXT_ENCODING',
+          error: 'Gagal menyimpan training data: teks mengandung karakter yang tidak didukung database. Coba export ulang dokumen atau convert ke TXT sebelum upload.'
         };
       }
 
