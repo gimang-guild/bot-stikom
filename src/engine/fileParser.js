@@ -447,14 +447,96 @@ class FileParser {
     return formatted;
   }
 
+  static async extractPdfTextWithPdfParse(filePath) {
+    const pdfParse = require('pdf-parse');
+    const dataBuffer = fs.readFileSync(filePath);
+    const data = await pdfParse(dataBuffer);
+    return {
+      source: 'pdf-parse',
+      text: data && typeof data.text === 'string' ? data.text : '',
+      numPages: data && data.numpages ? data.numpages : null,
+    };
+  }
+
+  static async extractPdfTextWithPdfjs(filePath) {
+    const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const dataBuffer = fs.readFileSync(filePath);
+
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(dataBuffer),
+      useWorkerFetch: false,
+      isEvalSupported: false,
+      disableFontFace: true,
+      verbosity:
+        pdfjsLib && pdfjsLib.VerbosityLevel && typeof pdfjsLib.VerbosityLevel.ERRORS !== 'undefined'
+          ? pdfjsLib.VerbosityLevel.ERRORS
+          : 0,
+    });
+
+    const pdfDocument = await loadingTask.promise;
+    const pages = [];
+
+    for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
+      const page = await pdfDocument.getPage(pageNumber);
+      const textContent = await page.getTextContent();
+      const chunks = [];
+
+      for (const item of textContent.items || []) {
+        const str = item && typeof item.str === 'string' ? item.str : '';
+        if (str) chunks.push(str);
+        if (item && item.hasEOL) chunks.push('\n');
+      }
+
+      const pageText = chunks
+        .join(' ')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n[ \t]+/g, '\n')
+        .trim();
+
+      if (pageText) pages.push(pageText);
+    }
+
+    return {
+      source: 'pdfjs-dist',
+      text: pages.join('\n\n'),
+      numPages: pdfDocument.numPages,
+    };
+  }
+
+  static async extractNativePdfText(filePath) {
+    const attempts = [];
+
+    try {
+      const parsed = await this.extractPdfTextWithPdfParse(filePath);
+      const trimmed = parsed && parsed.text ? parsed.text.trim() : '';
+      attempts.push({ source: parsed.source, ok: true, length: trimmed.length, numPages: parsed.numPages || null });
+      if (trimmed.length > 0) return { ...parsed, attempts };
+    } catch (err) {
+      attempts.push({ source: 'pdf-parse', ok: false, error: err && err.message ? String(err.message) : String(err) });
+      logger.warn({ err: err.message }, '[FileParser] PDF native parsing failed with pdf-parse');
+    }
+
+    try {
+      const parsed = await this.extractPdfTextWithPdfjs(filePath);
+      const trimmed = parsed && parsed.text ? parsed.text.trim() : '';
+      attempts.push({ source: parsed.source, ok: true, length: trimmed.length, numPages: parsed.numPages || null });
+      if (trimmed.length > 0) return { ...parsed, attempts };
+    } catch (err) {
+      attempts.push({ source: 'pdfjs-dist', ok: false, error: err && err.message ? String(err.message) : String(err) });
+      logger.warn({ err: err.message }, '[FileParser] PDF native parsing failed with pdfjs-dist');
+    }
+
+    const error = new Error('PDF native parsing failed with all extractors');
+    error.attempts = attempts;
+    throw error;
+  }
+
   // Parse PDF file - simple text extraction (production: gunakan pdfparse)
   static async parsePdf(filePath) {
     try {
-      const pdfParse = require('pdf-parse');
-      const dataBuffer = fs.readFileSync(filePath);
-      const data = await pdfParse(dataBuffer);
-      if (data && typeof data.text === 'string' && data.text.trim().length > 0) {
-        const native = data.text;
+      const nativeResult = await this.extractNativePdfText(filePath);
+      if (nativeResult && typeof nativeResult.text === 'string' && nativeResult.text.trim().length > 0) {
+        const native = nativeResult.text;
         const sanitized = this.sanitizeTextForStorage(native);
         const minNativeChars = Math.max(10, parseInt(process.env.PDF_MIN_NATIVE_TEXT_CHARS || '200', 10));
 
@@ -465,12 +547,17 @@ class FileParser {
           (!sanitized || sanitized.length < minNativeChars);
 
         if (!shouldTryOcrFallback) {
-          logger.info({ length: native.length }, '[FileParser] PDF text extracted (native)');
+          logger.info({ length: native.length, source: nativeResult.source }, '[FileParser] PDF text extracted (native)');
           return native;
         }
 
         logger.info(
-          { nativeLength: native.length, sanitizedLength: sanitized ? sanitized.length : 0, minNativeChars },
+          {
+            nativeLength: native.length,
+            sanitizedLength: sanitized ? sanitized.length : 0,
+            minNativeChars,
+            source: nativeResult.source,
+          },
           '[FileParser] PDF native text low-quality; attempting OCR fallback'
         );
 
@@ -484,11 +571,11 @@ class FileParser {
           logger.warn({ err: ocrErr.message }, '[FileParser] OCR fallback failed; using native text');
         }
 
-        logger.info({ length: native.length }, '[FileParser] PDF text extracted (native)');
+        logger.info({ length: native.length, source: nativeResult.source }, '[FileParser] PDF text extracted (native)');
         return native;
       }
     } catch (err) {
-      logger.warn({ err: err.message }, '[FileParser] PDF native parsing failed');
+      logger.warn({ err: err.message, attempts: err.attempts || undefined }, '[FileParser] PDF native parsing failed');
     }
 
     // Try OCR for scanned PDFs
