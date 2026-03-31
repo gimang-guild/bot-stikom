@@ -6,6 +6,18 @@ const logger = require('../logger');
 
 // File Parser - extract training data dari berbagai format file
 class FileParser {
+  static limitTextToUtf8Bytes(text, maxBytes) {
+    const s = String(text || '');
+    const limit = Number.isFinite(maxBytes) ? Math.max(1, Math.floor(maxBytes)) : 1;
+    const bytes = Buffer.byteLength(s, 'utf8');
+    if (bytes <= limit) {
+      return { text: s, wasTruncated: false, originalBytes: bytes, finalBytes: bytes };
+    }
+    const truncated = Buffer.from(s, 'utf8').subarray(0, limit).toString('utf8');
+    const finalBytes = Buffer.byteLength(truncated, 'utf8');
+    return { text: truncated, wasTruncated: true, originalBytes: bytes, finalBytes };
+  }
+
   static sanitizeFilenameForStorage(originalFilename) {
     const raw = String(originalFilename || '');
     // Remove NUL + control chars, keep printable.
@@ -149,13 +161,17 @@ class FileParser {
         throw new Error('Konten hasil parsing kosong setelah normalisasi. Coba export ulang dokumen atau gunakan input manual.');
       }
 
+      const maxStoredBytes = parseInt(process.env.MAX_TRAINING_CONTENT_BYTES || String(15 * 1024 * 1024), 10);
+      const limited = this.limitTextToUtf8Bytes(sanitized, maxStoredBytes);
+      const contentToStore = limited.text;
+
       // Simpan ke database
       let training;
       try {
         training = await prisma.trainingData.create({
           data: {
             filename: safeFilename,
-            content: sanitized,
+            content: contentToStore,
             source: 'upload',
             uploadedById: uploadedById || null,
             divisionKey: divisionKey || null
@@ -169,7 +185,7 @@ class FileParser {
           training = await prisma.trainingData.create({
             data: {
               filename: safeFilename,
-              content: sanitized,
+              content: contentToStore,
               source: 'upload'
             }
           });
@@ -179,7 +195,14 @@ class FileParser {
       }
 
       logger.info({ trainingId: training.id }, '[FileParser] File parsed and stored');
-      return { success: true, trainingDataId: training.id, content: sanitized };
+      return {
+        success: true,
+        trainingDataId: training.id,
+        content: contentToStore,
+        wasTruncated: limited.wasTruncated,
+        originalBytes: limited.originalBytes,
+        finalBytes: limited.finalBytes,
+      };
     } catch (err) {
       const rawMessage = err && err.message ? String(err.message) : String(err);
       const looksLikeInvocationDump =

@@ -1171,10 +1171,14 @@ router.post('/training/manual', async (req, res, next) => {
     let divisionKey = roleToDivisionKey(req.user && req.user.role);
     if (!divisionKey) divisionKey = normalizeDivisionKey(divisionKeyRaw);
 
+    const normalized = FileParser.sanitizeTextForStorage(text.trim());
+    const maxStoredBytes = parseInt(process.env.MAX_TRAINING_CONTENT_BYTES || String(15 * 1024 * 1024), 10);
+    const limited = FileParser.limitTextToUtf8Bytes(normalized, maxStoredBytes);
+
     const training = await prisma.trainingData.create({
       data: {
         filename: title || `manual-${new Date().toISOString()}`,
-        content: text.trim(),
+        content: limited.text,
         source: source || 'manual',
         active: true,
         uploadedById: uploaderId,
@@ -1188,14 +1192,15 @@ router.post('/training/manual', async (req, res, next) => {
       ok: true,
       trainingDataId: training.id,
       filename: training.filename,
-      contentLength: training.content.length
+      contentLength: training.content.length,
+      wasTruncated: limited.wasTruncated
     });
     
     // Trigger RAG ingestion in background
     setImmediate(async () => {
       try {
         console.log('[RAG] Starting ingestion for manual training:', training.id);
-        const ing = await ingestTrainingData(training.id, training.content, 'manual', {
+          const ing = await ingestTrainingData(training.id, training.content, 'manual', {
           divisionKey,
           filename: training.filename,
           uploadedById: uploaderId
@@ -1268,10 +1273,14 @@ router.post('/training/url', async (req, res, next) => {
         return res.status(400).send({ error: 'Extracted text too short. The page may be mostly dynamic or blocked.' });
       }
 
+      const normalized = FileParser.sanitizeTextForStorage(text.trim());
+      const maxStoredBytes = parseInt(process.env.MAX_TRAINING_CONTENT_BYTES || String(15 * 1024 * 1024), 10);
+      const limited = FileParser.limitTextToUtf8Bytes(normalized, maxStoredBytes);
+
       const training = await prisma.trainingData.create({
         data: {
           filename: title ? `${title} (${parsed.toString()})` : parsed.toString(),
-          content: text.trim(),
+          content: limited.text,
           source: 'url',
           active: true,
           uploadedById: uploaderId,
@@ -1334,10 +1343,14 @@ router.post('/training/url', async (req, res, next) => {
         const text = htmlToText(html);
         if (!text || text.trim().length < 200) continue;
 
+        const normalized = FileParser.sanitizeTextForStorage(text.trim());
+        const maxStoredBytes = parseInt(process.env.MAX_TRAINING_CONTENT_BYTES || String(15 * 1024 * 1024), 10);
+        const limited = FileParser.limitTextToUtf8Bytes(normalized, maxStoredBytes);
+
         const training = await prisma.trainingData.create({
           data: {
             filename: title ? `${title} (${u})` : u,
-            content: text.trim(),
+            content: limited.text,
             source: 'url',
             active: true,
             uploadedById: uploaderId,
