@@ -50,6 +50,36 @@ type UploadBulkResponse = {
   }>
 }
 
+function formatApiErrorText(input: unknown): string {
+  const raw = input == null ? '' : String(input)
+  const trimmed = raw.trim()
+  if (!trimmed) return 'Request failed.'
+
+  // If backend returns JSON error, render it human-friendly.
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed: any = JSON.parse(trimmed)
+      const msg = parsed && parsed.error ? String(parsed.error) : raw
+      const suggestions = Array.isArray(parsed && parsed.suggestions)
+        ? parsed.suggestions.map((s: any) => String(s)).filter(Boolean)
+        : []
+      const requestId = parsed && parsed.requestId ? String(parsed.requestId) : ''
+      const parts: string[] = [msg]
+      if (suggestions.length) {
+        parts.push('', 'Saran:', ...suggestions.map((s) => `- ${s}`))
+      }
+      if (requestId) {
+        parts.push('', `RequestId: ${requestId}`)
+      }
+      return parts.join('\n')
+    } catch {
+      // fall through
+    }
+  }
+
+  return raw
+}
+
 export default function TrainingDataPage() {
   const [items, setItems] = useState<TrainingItem[] | null>(null)
   const [itemsError, setItemsError] = useState<string | null>(null)
@@ -178,8 +208,8 @@ export default function TrainingDataPage() {
         storedAs: resp?.storedAs ? String(resp.storedAs) : undefined,
       })
     } catch (e: any) {
-      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Validation upload failed')
-      setValidationUploadError(msg)
+      const msg = e && e.bodyText ? e.bodyText : (e && e.message ? e.message : 'Validation upload failed')
+      setValidationUploadError(formatApiErrorText(msg))
     } finally {
       setIsValidationUploading(false)
       try {
@@ -213,8 +243,8 @@ export default function TrainingDataPage() {
       })
       setRagResult(res)
     } catch (e: any) {
-      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'RAG query failed')
-      setRagError(msg)
+      const msg = e && e.bodyText ? e.bodyText : (e && e.message ? e.message : 'RAG query failed')
+      setRagError(formatApiErrorText(msg))
       setRagResult(null)
     } finally {
       setIsRagRunning(false)
@@ -289,8 +319,8 @@ export default function TrainingDataPage() {
         void runRagTest(autoQuestion)
       }
     } catch (e: any) {
-      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Upload failed')
-      setUploadError(msg)
+      const msg = e && e.bodyText ? e.bodyText : (e && e.message ? e.message : 'Upload failed')
+      setUploadError(formatApiErrorText(msg))
     } finally {
       setIsUploading(false)
       try {

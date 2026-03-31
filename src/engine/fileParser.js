@@ -631,7 +631,18 @@ class FileParser {
     const maxPages = Math.max(1, parseInt(process.env.OCR_MAX_PAGES || '5', 10));
     const minConfidence = parseInt(process.env.OCR_MIN_CONFIDENCE || '5', 10);
     const scalesStr = process.env.OCR_SCALES || '1.5,2.0,2.5';
-    const scales = scalesStr.split(',').map(s => parseFloat(s.trim()));
+    const scales = scalesStr
+      .split(',')
+      .map(s => parseFloat(s.trim()))
+      .filter(n => Number.isFinite(n) && n > 0);
+
+    // IMPORTANT: pdf2pic `width/height` acts like a resize. If these are constant,
+    // increasing `density`/`scale` will not actually improve the final pixel detail.
+    // We scale the output size with `scale` so small fonts become OCR-readable.
+    const baseDensity = Math.max(150, parseInt(process.env.OCR_DENSITY_BASE || '300', 10));
+    const baseSize = Math.max(1200, parseInt(process.env.OCR_RENDER_BASE_SIZE || '2200', 10));
+    const maxSize = Math.max(baseSize, parseInt(process.env.OCR_RENDER_MAX_SIZE || '3600', 10));
+    const enablePreprocessing = String(process.env.OCR_PREPROCESSING || 'true').trim().toLowerCase() === 'true';
 
     let pageCount = 1;
     try {
@@ -690,6 +701,14 @@ class FileParser {
     try {
       worker = await createWorker(langs, 1, workerOptions);
 
+      try {
+        await worker.setParameters({
+          preserve_interword_spaces: '1',
+        });
+      } catch {
+        // ignore
+      }
+
       let combined = '';
       const limit = Math.min(pageCount, maxPages);
       if (pageCount > limit) {
@@ -701,18 +720,18 @@ class FileParser {
 
         let bestScaleResult = { text: '', length: 0, scale: scales[0] };
 
-        for (const scale of scales) {
+        for (const scale of (scales.length ? scales : [1.0])) {
           try {
-            const density = Math.round(200 * scale);
-            logger.info({ page, scale, density }, '[FileParser] Rendering PDF page for OCR');
+            const density = Math.min(1200, Math.round(baseDensity * scale));
+            const size = Math.min(maxSize, Math.round(baseSize * scale));
+            logger.info({ page, scale, density, size }, '[FileParser] Rendering PDF page for OCR');
 
             const converter = fromPath(filePath, {
               format: 'png',
-              compression: 'jpeg',
               quality: 100,
               density,
-              width: 1600,
-              height: 1600,
+              width: size,
+              height: size,
               preserveAspectRatio: true,
               savePath: os.tmpdir(),
               saveFilename: `pdf-ocr-${Date.now()}-${page}`,
@@ -732,14 +751,17 @@ class FileParser {
               throw new Error('pdf2pic produced empty buffer');
             }
 
-            let processedBuffer = imageBuffer;
-            if (process.env.OCR_PREPROCESSING === 'true') {
+            let preprocessedBuffer = null;
+            if (enablePreprocessing) {
               try {
                 const sharp = require('sharp');
-                processedBuffer = await sharp(imageBuffer)
+                preprocessedBuffer = await sharp(imageBuffer)
+                  .rotate()
+                  .grayscale()
                   .normalize()
-                  .modulate({ brightness: 1.4, saturation: 0 })
-                  .threshold(150)
+                  .sharpen()
+                  .linear(1.25, -(0.25 * 128))
+                  .threshold(140)
                   .png()
                   .toBuffer();
               } catch (preprocessErr) {
@@ -747,17 +769,24 @@ class FileParser {
               }
             }
 
+            const buffersToTry = preprocessedBuffer ? [preprocessedBuffer, imageBuffer] : [imageBuffer];
             let scaleText = '';
-            for (const psmMode of [6, 3]) {
-              try {
-                await worker.setParameters({
-                  tessedit_pageseg_mode: String(psmMode),
-                });
-                const { data } = await worker.recognize(processedBuffer, { rotateAuto: true });
-                const text = (data && data.text ? String(data.text) : '').trim();
-                if (text.length > scaleText.length) scaleText = text;
-              } catch (psmErr) {
-                logger.warn({ err: psmErr.message, page, scale, psmMode }, '[FileParser] OCR recognize failed for mode');
+            for (const buf of buffersToTry) {
+              // Quick win: if we already got decent text, skip more attempts.
+              if (scaleText.length >= 400) break;
+
+              for (const psmMode of [6, 3, 11]) {
+                try {
+                  await worker.setParameters({
+                    tessedit_pageseg_mode: String(psmMode),
+                    user_defined_dpi: String(density),
+                  });
+                  const { data } = await worker.recognize(buf, { rotateAuto: true });
+                  const text = (data && data.text ? String(data.text) : '').trim();
+                  if (text.length > scaleText.length) scaleText = text;
+                } catch (psmErr) {
+                  logger.warn({ err: psmErr.message, page, scale, psmMode }, '[FileParser] OCR recognize failed for mode');
+                }
               }
             }
 
