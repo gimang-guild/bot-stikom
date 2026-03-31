@@ -620,7 +620,9 @@ export default function TrainingDataPage() {
               </div>
               <div className="mt-3">
                 {typeof ragResult?.answer === 'string' && ragResult.answer.trim() ? (
-                  <pre className="text-sm whitespace-pre-wrap">{ragResult.answer}</pre>
+                  <ScrollArea className="h-72">
+                    <pre className="text-sm whitespace-pre-wrap">{ragResult.answer}</pre>
+                  </ScrollArea>
                 ) : (
                   <ScrollArea className="h-40">
                     <pre className="text-xs whitespace-pre-wrap text-muted-foreground">
