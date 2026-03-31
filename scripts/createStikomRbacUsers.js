@@ -2,7 +2,7 @@
 Create/update default STIKOM directorate users in AdminUser table.
 
 Users requested:
-- Direktur Pemasaran & Humas (admin)
+- Direktur Pemasaran & Humas (superadmin)
 - Dir Kemahasiswaan
 - Dir Akademik
 - Dir Kerjasama, Layanan Industri & Inkubator Bisnis
@@ -98,7 +98,7 @@ async function main() {
     {
       key: 'direktur',
       username: args.direkturUser ? String(args.direkturUser).trim() : 'direktur',
-      role: 'admin',
+      role: 'superadmin',
       displayName: 'Direktur Pemasaran & Humas',
       passArg: args.direkturPass ? String(args.direkturPass) : '',
     },
