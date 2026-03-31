@@ -1,8 +1,11 @@
 /* eslint-disable no-console */
 
+const args = new Set(process.argv.slice(2));
+const forceProd = args.has('--prod');
+
 const envPath =
 	process.env.DOTENV_CONFIG_PATH ||
-	((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env');
+	(forceProd ? '.env.production' : ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env'));
 
 require('dotenv').config({ path: envPath, quiet: true });
 

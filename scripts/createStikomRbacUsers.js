@@ -21,10 +21,12 @@ Notes:
 */
 
 const dotenv = require('dotenv');
+const forceProd = process.argv.slice(2).includes('--prod');
 dotenv.config({
   path:
     process.env.DOTENV_CONFIG_PATH ||
-    ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env')
+    (forceProd ? '.env.production' : ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env')),
+  quiet: true
 });
 
 const crypto = require('crypto');
