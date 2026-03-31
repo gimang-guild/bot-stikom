@@ -34,7 +34,9 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
    */
   async sendMessage(chatId, message, options = {}) {
     try {
-      const isWati = (process.env.WHATSAPP_API_ENDPOINT || '').includes('wati');
+      const isWati =
+        String(process.env.WHATSAPP_PROVIDER || '').toLowerCase().trim() === 'wati' ||
+        (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati');
       if (!this.apiKey || (!isWati && !this.phoneNumberId)) {
         console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
         throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
@@ -54,6 +56,17 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       if (isWati) {
         const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
+
+        // Common production mistake: leaving the placeholder tenant id in config.
+        // This will cause WATI to return 401/404 and the bot won't be able to reply.
+        if (/<TENANT_ID>|TENANT_ID|\{TENANT\}|\{tenant\}/i.test(watiHost) || /<[^>]+>/.test(watiHost)) {
+          throw new Error(
+            'WATI config invalid: WHATSAPP_API_ENDPOINT masih berisi placeholder tenant id. ' +
+            'Ganti menjadi format seperti: https://live-mt-server.wati.io/<TENANT_ID> (tanpa tanda <...>), ' +
+            'misalnya https://live-mt-server.wati.io/1095849.'
+          );
+        }
+
         // Berdasarkan API Docs WATI: POST /{tenantId}/api/v1/sendSessionMessage/{whatsappNumber}
         // Dari error "message text can not be empty", WATI tampaknya
         // mengharapkan teks dikirim sebagai query param `messageText`,
@@ -231,22 +244,47 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           }
         }
 
+        const isWatiUrl = String(url || '').toLowerCase().includes('wati');
+
+        // Extract a meaningful error string from various response shapes.
+        const pickErrorText = (body) => {
+          if (typeof body === 'string') return body;
+          if (!body || typeof body !== 'object') return '';
+          if (typeof body.error === 'string') return body.error;
+          if (typeof body.message === 'string') return body.message;
+          if (typeof body.info === 'string') return body.info;
+          if (typeof body.detail === 'string') return body.detail;
+          if (typeof body.title === 'string') return body.title;
+          if (Array.isArray(body.errors) && body.errors.length) {
+            const first = body.errors[0];
+            if (typeof first === 'string') return first;
+            if (first && typeof first === 'object' && typeof first.message === 'string') return first.message;
+          }
+          return '';
+        };
+
+        const errorText = pickErrorText(errorBody);
+
         // WATI billing restriction: give an actionable message.
         // Example response: { error: 'Due to an outstanding invoice, access to APIs has been temporarily restricted...' }
-        const errorText = typeof errorBody === 'string'
-          ? errorBody
-          : (errorBody && typeof errorBody === 'object' && typeof errorBody.error === 'string')
-            ? errorBody.error
-            : '';
         const isWatiBillingRestricted =
           response.status === 403 &&
-          String(url || '').toLowerCase().includes('wati') &&
+          isWatiUrl &&
           /outstanding invoice|temporarily restricted|clear your dues/i.test(String(errorText || ''));
 
         if (isWatiBillingRestricted) {
           console.error('[WATI API Restricted]', { status: response.status, error: errorText });
           throw new Error(
-            'WATI API diblokir karena outstanding invoice. Selesaikan pembayaran/dues di dashboard WATI dulu, lalu coba kirim pesan lagi.'
+            'HTTP 403 - WATI API diblokir karena outstanding invoice/billing restriction. ' +
+            'Selesaikan pembayaran/dues di dashboard WATI dulu, lalu coba kirim pesan lagi.'
+          );
+        }
+
+        // WATI unauthorized: usually wrong API key or wrong tenant/endpoint.
+        if (response.status === 401 && isWatiUrl) {
+          console.error('[WATI Unauthorized]', { status: response.status, error: errorText || null });
+          throw new Error(
+            'HTTP 401 - WATI unauthorized. Cek WHATSAPP_API_KEY masih valid, dan WHATSAPP_API_ENDPOINT benar (harus berisi tenant id, contoh: https://live-mt-server.wati.io/1095849).'
           );
         }
 
