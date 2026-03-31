@@ -1,6 +1,10 @@
 /* eslint-disable no-console */
 
-require('dotenv').config({ path: '.env.production' });
+const envPath =
+	process.env.DOTENV_CONFIG_PATH ||
+	((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env');
+
+require('dotenv').config({ path: envPath, quiet: true });
 
 const prisma = require('../src/db');
 
@@ -16,13 +20,17 @@ function safeParseDbUrl(databaseUrl) {
 }
 
 async function main() {
+	if (!process.env.DATABASE_URL || !/^postgres(ql)?:\/\//i.test(String(process.env.DATABASE_URL))) {
+		throw new Error(`DATABASE_URL is missing or invalid in ${envPath}`);
+	}
+
 	const { host, database } = safeParseDbUrl(process.env.DATABASE_URL);
 
 	const rows = await prisma.$queryRawUnsafe(
 		"SELECT now() as now, current_database() as db, inet_server_addr() as server_addr, inet_server_port() as server_port"
 	);
 
-	console.log('DB_OK', { target: { host, database }, rows });
+	console.log('DB_OK', { envPath, target: { host, database }, rows });
 }
 
 main()
