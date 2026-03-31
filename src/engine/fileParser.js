@@ -84,15 +84,17 @@ class FileParser {
     }
 
     // Prisma often dumps the full invocation including content; never return that to UI.
-    if (msg.includes('Invalid `prisma.trainingData.create()` invocation')) {
+    const isPrismaInvocationDump =
+      msg.includes('Invalid `prisma.trainingData.create()` invocation') ||
+      msg.includes('Invalid prisma.trainingData.create() invocation') ||
+      (msg.includes('prisma.trainingData.create') && msg.toLowerCase().includes('invocation'));
+
+    if (isPrismaInvocationDump) {
       const lower = msg.toLowerCase();
 
-      // Try to extract underlying Postgres error code/message from Prisma dump.
-      // Example snippet contains: PostgresError { code: "22P05", message: "..." }
-      const pgMatch = msg.match(/PostgresError\s*\{[^}]*?code:\s*\\?"([^"\\]+)\\?"[^}]*?message:\s*\\?"([^"\\]+)\\?"/s);
-      if (pgMatch) {
-        const pgCode = String(pgMatch[1] || '').trim();
-        const pgMessage = String(pgMatch[2] || '').trim();
+      const mapPgMessage = (pgCodeRaw, pgMessageRaw) => {
+        const pgCode = pgCodeRaw ? String(pgCodeRaw).trim() : '';
+        const pgMessage = pgMessageRaw ? String(pgMessageRaw).trim() : '';
 
         if (/row-level security|violates row-level security/i.test(pgMessage)) {
           return {
@@ -109,10 +111,10 @@ class FileParser {
         if (/does not exist|unknown column|column .* does not exist|relation .* does not exist/i.test(pgMessage)) {
           return {
             errorCode: 'DB_SCHEMA_OUTDATED',
-            error: 'Gagal menyimpan training data: schema database belum sesuai. Jalankan migrasi Prisma (mis. prisma migrate deploy) di environment production.'
+            error: 'Gagal menyimpan training data: schema database production belum sesuai. Jalankan migrasi Prisma (mis. prisma migrate deploy) di environment production.'
           };
         }
-        if (/invalid\s+byte\s+sequence|unsupported\s+Unicode|UTF-?8|character\s+not\s+in\s+repertoire/i.test(pgMessage)) {
+        if (/invalid\s+byte\s+sequence|unsupported\s+unicode|utf-?8|character\s+not\s+in\s+repertoire/i.test(pgMessage)) {
           return {
             errorCode: 'DB_TEXT_ENCODING',
             error: 'Gagal menyimpan training data: teks mengandung karakter yang tidak didukung database. Coba export ulang dokumen atau convert ke TXT sebelum upload.'
@@ -124,6 +126,34 @@ class FileParser {
           errorCode: pgCode ? `DB_PG_${pgCode}` : 'DB_WRITE_FAILED',
           error: `Gagal menyimpan training data ke database: ${short}`
         };
+      };
+
+      // Try to extract underlying Postgres error code/message from Prisma dump.
+      // Example snippet contains: PostgresError { code: "22P05", message: "..." }
+      const pgMatch = msg.match(
+        /PostgresError\s*\{[\s\S]*?\bcode:\s*\\?"([^"\\]+)\\?"[\s\S]*?\bmessage:\s*\\?"((?:[^"\\]|\\.){1,800})\\?"/m
+      );
+      if (pgMatch) {
+        const code = pgMatch[1];
+        const rawMsg = pgMatch[2];
+        const unescaped = String(rawMsg || '')
+          .replace(/\\n/g, '\n')
+          .replace(/\\r/g, '\r')
+          .replace(/\\t/g, '\t')
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, '\\');
+        return mapPgMessage(code, unescaped);
+      }
+
+      // Heuristic extraction: look for a "code:" and "message:" pair anywhere near PostgresError.
+      const pgIdx = lower.indexOf('postgreserror');
+      if (pgIdx >= 0) {
+        const window = msg.slice(pgIdx, pgIdx + 4000);
+        const codeMatch = window.match(/\bcode\s*:\s*\\?"([0-9a-zA-Z]{4,8})\\?"/);
+        const messageMatch = window.match(/\bmessage\s*:\s*\\?"([^"\\]{1,800})\\?"/);
+        if (codeMatch || messageMatch) {
+          return mapPgMessage(codeMatch ? codeMatch[1] : '', messageMatch ? messageMatch[1] : '');
+        }
       }
 
       // Fallback: Prisma dumps often contain plain "ERROR:" lines.

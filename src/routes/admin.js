@@ -937,7 +937,10 @@ router.post(
           ];
         }
         
-        return res.status(400).send(errorResponse);
+        return res.status(400).send({
+          ...errorResponse,
+          requestId: req.requestId
+        });
       }
 
       console.log('[POST /admin/training/upload] File successfully processed:', result.trainingDataId);
@@ -947,7 +950,8 @@ router.post(
         trainingDataId: result.trainingDataId,
         filename: req.uploadInfo.originalname,
         fileSize: req.uploadInfo.size,
-        contentPreview: result.content.substring(0, 200) + '...'
+        contentPreview: result.content.substring(0, 200) + '...',
+        wasTruncated: !!result.wasTruncated
       });
 
       // Trigger RAG ingestion in background (do not block response)
@@ -982,6 +986,7 @@ router.post(
       res.status(500).send({
         error: publicMessage,
         errorCode: (err && err.code) ? String(err.code) : 'UNKNOWN_ERROR',
+        requestId: req.requestId,
         suggestions: [
           '📝 Coba gunakan form "Input Manual Teks" sebagai alternatif',
           '💡 Atau hubungi administrator untuk bantuan'
@@ -1098,6 +1103,7 @@ router.post(
             filename: info.originalname,
             error: parsed.error,
             errorCode: parsed.errorCode || 'PARSE_ERROR',
+            requestId: req.requestId,
           });
           continue;
         }
@@ -1108,6 +1114,7 @@ router.post(
           filename: info.originalname,
           fileSize: info.size,
           contentPreview: parsed.content.substring(0, 200) + '...',
+          wasTruncated: !!parsed.wasTruncated,
         });
 
         // Trigger RAG ingestion in background (do not block response)
@@ -1137,6 +1144,7 @@ router.post(
           filename: info && info.originalname ? info.originalname : null,
           error: publicMessage,
           errorCode: err && err.code ? String(err.code) : 'UNKNOWN_ERROR',
+          requestId: req.requestId,
         });
       }
     }
