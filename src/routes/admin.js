@@ -81,14 +81,39 @@ module.exports = function (provider) {
     // Alias: marketing team uses PMB bucket.
     if (r === 'marketing') return 'pmb';
 
-    const allowed = new Set(['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya']);
+    // Aliases for directorate roles (keep keys simple and consistent).
+    if (r === 'dir_kemahasiswaan' || r === 'kemahasiswaan') return 'kemahasiswaan';
+    if (r === 'dir_kerjasama' || r === 'kerjasama' || r === 'inkubator') return 'kerjasama';
+    if (r === 'dir_international' || r === 'international' || r === 'urusan_international') return 'international';
+
+    const allowed = new Set([
+      'akademik',
+      'keuangan',
+      'pmb',
+      'prodi',
+      'beasiswa',
+      'lainnya',
+      'kemahasiswaan',
+      'kerjasama',
+      'international'
+    ]);
     return allowed.has(r) ? r : null;
   }
 
   function normalizeDivisionKey(raw) {
     const k = String(raw || '').toLowerCase().trim();
     if (!k) return null;
-    const allowed = new Set(['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya']);
+    const allowed = new Set([
+      'akademik',
+      'keuangan',
+      'pmb',
+      'prodi',
+      'beasiswa',
+      'lainnya',
+      'kemahasiswaan',
+      'kerjasama',
+      'international'
+    ]);
     return allowed.has(k) ? k : null;
   }
 

@@ -160,13 +160,16 @@ export default function DashboardPage() {
 
     const labels: Record<string, string> = {
       akademik: 'Akademik',
+      kemahasiswaan: 'Kemahasiswaan',
       keuangan: 'Keuangan',
       pmb: 'PMB (Marketing)',
       prodi: 'Program Studi',
       beasiswa: 'Beasiswa',
+      kerjasama: 'Kerjasama / Industri / Inkubator',
+      international: 'Urusan International',
       lainnya: 'Lainnya',
     }
-    const order = ['akademik', 'keuangan', 'pmb', 'prodi', 'beasiswa', 'lainnya']
+    const order = ['akademik', 'kemahasiswaan', 'keuangan', 'international', 'kerjasama', 'pmb', 'prodi', 'beasiswa', 'lainnya']
 
     const keys = Object.keys(byDivision || {}).filter(Boolean)
     const sortedKeys = keys.sort((a, b) => {
