@@ -459,6 +459,82 @@ module.exports = function (provider) {
   }
   });
 
+  router.put('/menu/:id', async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    const body = req && req.body ? req.body : {};
+    const keyRaw = typeof body.key === 'string' ? body.key : undefined;
+    const textRaw = typeof body.text === 'string' ? body.text : undefined;
+    const parentIdRaw = Object.prototype.hasOwnProperty.call(body, 'parentId') ? body.parentId : undefined;
+    const orderRaw = Object.prototype.hasOwnProperty.call(body, 'order') ? body.order : undefined;
+
+    logger.info({ id }, '[PUT /admin/menu/:id] Update menu');
+
+    const existing = await prisma.menuItem.findUnique({ where: { id }, select: { id: true, parentId: true, order: true } });
+    if (!existing) {
+      return res.status(404).send({ error: 'Menu item not found' });
+    }
+
+    const data = {};
+
+    if (typeof keyRaw !== 'undefined') {
+      const key = String(keyRaw).trim();
+      if (!key) return res.status(400).send({ error: 'Field key wajib diisi' });
+      data.key = key;
+    }
+
+    if (typeof textRaw !== 'undefined') {
+      const text = String(textRaw).trim();
+      if (!text) return res.status(400).send({ error: 'Field text wajib diisi' });
+      data.text = text;
+    }
+
+    let nextParentId = existing.parentId;
+    const parentProvided = typeof parentIdRaw !== 'undefined';
+    if (parentProvided) {
+      const normalizedParentId = parentIdRaw === '' || parentIdRaw === null ? null : String(parentIdRaw);
+      nextParentId = normalizedParentId;
+      data.parentId = normalizedParentId;
+    }
+
+    const orderProvided = typeof orderRaw !== 'undefined';
+    if (orderProvided) {
+      const str = orderRaw === null ? '' : String(orderRaw).trim();
+      if (str === '') {
+        // Keep existing order if client sends empty.
+        data.order = existing.order || 0;
+      } else {
+        const parsed = Number.parseInt(str, 10);
+        if (!Number.isFinite(parsed)) return res.status(400).send({ error: 'Order harus berupa angka' });
+        if (parsed < 0) return res.status(400).send({ error: 'Order tidak boleh negatif' });
+        data.order = parsed;
+      }
+    } else {
+      // If parent changes and order is not provided, auto place at end in the new parent group.
+      const parentChanged = parentProvided && (String(existing.parentId || '') !== String(nextParentId || ''));
+      if (parentChanged) {
+        const agg = await prisma.menuItem.aggregate({
+          where: { parentId: nextParentId },
+          _max: { order: true },
+        });
+        const maxOrder = agg && agg._max && typeof agg._max.order === 'number' ? agg._max.order : 0;
+        data.order = (maxOrder || 0) + 1;
+      }
+    }
+
+    if (Object.keys(data).length === 0) {
+      return res.status(400).send({ error: 'Tidak ada field untuk di-update' });
+    }
+
+    const updated = await prisma.menuItem.update({ where: { id }, data });
+    await logAdminAction(req, 'update_menu_item', 'MenuItem', { id });
+    res.send(updated);
+  } catch (err) {
+    logger.error({ err: err.message }, '[PUT /admin/menu/:id] Error');
+    next(err);
+  }
+  });
+
   router.post('/menu', async (req, res, next) => {
   try {
     logger.info('[POST /admin/menu] Body diterima');
@@ -496,10 +572,27 @@ module.exports = function (provider) {
   try {
     const id = req.params.id;
     logger.info({ id }, '[DELETE /admin/menu/:id] Menghapus menu');
-    await prisma.menuItem.delete({ where: { id } });
-    await logAdminAction(req, 'delete_menu_item', 'MenuItem', { id });
-    logger.info({ id }, '[DELETE /admin/menu/:id] Menu berhasil dihapus');
-    res.send({ ok: true });
+
+    const root = await prisma.menuItem.findUnique({ where: { id }, select: { id: true } });
+    if (!root) return res.status(404).send({ error: 'Menu item not found' });
+
+    // Delete descendants as well to avoid orphan submenus.
+    const toVisit = [id];
+    const allIds = [];
+    while (toVisit.length) {
+      const current = toVisit.pop();
+      if (!current) continue;
+      allIds.push(current);
+      const children = await prisma.menuItem.findMany({ where: { parentId: current }, select: { id: true } });
+      for (const c of children) {
+        if (c && c.id) toVisit.push(c.id);
+      }
+    }
+
+    await prisma.menuItem.deleteMany({ where: { id: { in: allIds } } });
+    await logAdminAction(req, 'delete_menu_item', 'MenuItem', { id, deletedCount: allIds.length });
+    logger.info({ id, deletedCount: allIds.length }, '[DELETE /admin/menu/:id] Menu berhasil dihapus');
+    res.send({ ok: true, deletedCount: allIds.length });
   } catch (err) {
     logger.error({ err: err.message }, '[DELETE /admin/menu/:id] Error');
     next(err);

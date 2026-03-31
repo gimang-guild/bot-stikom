@@ -47,12 +47,24 @@ export default function MenuPage() {
   const [items, setItems] = useState<MenuItem[] | null>(null)
   const [itemsError, setItemsError] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
+  const [editOpen, setEditOpen] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [formKey, setFormKey] = useState('')
   const [formText, setFormText] = useState('')
   const [formOrder, setFormOrder] = useState('')
   const [formParentId, setFormParentId] = useState<string>('__root__')
+
+  const [editKey, setEditKey] = useState('')
+  const [editText, setEditText] = useState('')
+  const [editOrder, setEditOrder] = useState('')
+  const [editParentId, setEditParentId] = useState<string>('__root__')
+  const [editError, setEditError] = useState<string | null>(null)
+
+  const [deleteError, setDeleteError] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -127,6 +139,95 @@ export default function MenuPage() {
         ? 'Forbidden: role kamu tidak punya akses untuk menambah menu'
         : (body || e?.message || 'Gagal menambah menu')
       setError(msg)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function openEditDialog(menuId: string) {
+    const id = String(menuId || '').trim()
+    if (!id) return
+    const current = Array.isArray(items) ? items.find((it) => it && it.id === id) : null
+    if (!current) return
+
+    setEditingId(id)
+    setEditKey(String(current.key || ''))
+    setEditText(String(current.text || ''))
+    setEditOrder(typeof current.order === 'number' ? String(current.order) : '')
+    setEditParentId(current.parentId ? String(current.parentId) : '__root__')
+    setEditError(null)
+    setEditOpen(true)
+  }
+
+  async function handleEditSave() {
+    const id = String(editingId || '').trim()
+    if (!id) return
+
+    const key = editKey.trim()
+    const text = editText.trim()
+    const orderRaw = editOrder.trim()
+    const orderNum = orderRaw === '' ? undefined : Number.parseInt(orderRaw, 10)
+    if (typeof orderNum !== 'undefined' && !Number.isFinite(orderNum)) {
+      setEditError('Order harus berupa angka')
+      return
+    }
+    if (typeof orderNum !== 'undefined' && orderNum < 0) {
+      setEditError('Order tidak boleh negatif')
+      return
+    }
+
+    const parentId = editParentId === '__root__' ? null : editParentId
+
+    if (!key || !text) {
+      setEditError('Key dan Text wajib diisi')
+      return
+    }
+
+    setSaving(true)
+    setEditError(null)
+    try {
+      await adminFetchJson(`/admin/menu/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ key, text, order: typeof orderNum === 'number' ? orderNum : undefined, parentId }),
+      })
+      setEditOpen(false)
+      setEditingId(null)
+      await refresh()
+    } catch (e: any) {
+      const body = e && e.bodyText ? String(e.bodyText) : ''
+      const msg = e && e.status === 403
+        ? 'Forbidden: role kamu tidak punya akses untuk mengedit menu'
+        : (body || e?.message || 'Gagal mengedit menu')
+      setEditError(msg)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function openDeleteDialog(menuId: string) {
+    const id = String(menuId || '').trim()
+    if (!id) return
+    setDeletingId(id)
+    setDeleteError(null)
+    setDeleteOpen(true)
+  }
+
+  async function handleDeleteConfirm() {
+    const id = String(deletingId || '').trim()
+    if (!id) return
+    setSaving(true)
+    setDeleteError(null)
+    try {
+      await adminFetchJson(`/admin/menu/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      setDeleteOpen(false)
+      setDeletingId(null)
+      await refresh()
+    } catch (e: any) {
+      const body = e && e.bodyText ? String(e.bodyText) : ''
+      const msg = e && e.status === 403
+        ? 'Forbidden: role kamu tidak punya akses untuk menghapus menu'
+        : (body || e?.message || 'Gagal menghapus menu')
+      setDeleteError(msg)
     } finally {
       setSaving(false)
     }
@@ -265,6 +366,119 @@ export default function MenuPage() {
         </Dialog>
       </div>
 
+      {/* Edit dialog */}
+      <Dialog open={editOpen} onOpenChange={(v) => {
+        setEditOpen(v)
+        if (!v) {
+          setEditingId(null)
+          setEditError(null)
+        }
+      }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Edit Menu Item</DialogTitle>
+            <DialogDescription>Ubah key/text/order/parent untuk item menu.</DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="edit-menu-parent">Parent</Label>
+              <Select value={editParentId} onValueChange={setEditParentId}>
+                <SelectTrigger id="edit-menu-parent" className="w-full">
+                  <SelectValue placeholder="Top-level (tanpa parent)" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__root__">Top-level (tanpa parent)</SelectItem>
+                  {parentOptions
+                    .filter((it) => it.id !== editingId)
+                    .map((it) => (
+                      <SelectItem key={it.id} value={it.id}>
+                        {it.text} ({it.key})
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="edit-menu-key">Key</Label>
+              <Input
+                id="edit-menu-key"
+                value={editKey}
+                onChange={(e) => setEditKey(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="edit-menu-text">Text</Label>
+              <Input
+                id="edit-menu-text"
+                value={editText}
+                onChange={(e) => setEditText(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="edit-menu-order">Order (optional)</Label>
+              <Input
+                id="edit-menu-order"
+                type="number"
+                value={editOrder}
+                onChange={(e) => setEditOrder(e.target.value)}
+              />
+            </div>
+
+            {editError ? (
+              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+                {editError}
+              </div>
+            ) : null}
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditOpen(false)} disabled={saving}>
+              Cancel
+            </Button>
+            <Button onClick={handleEditSave} disabled={saving}>
+              {saving ? 'Saving...' : 'Save'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete confirm dialog */}
+      <Dialog open={deleteOpen} onOpenChange={(v) => {
+        setDeleteOpen(v)
+        if (!v) {
+          setDeletingId(null)
+          setDeleteError(null)
+        }
+      }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Hapus Menu Item?</DialogTitle>
+            <DialogDescription>
+              Item ini akan dihapus. Jika item punya sub-menu, sub-menu juga akan ikut terhapus.
+            </DialogDescription>
+          </DialogHeader>
+
+          {deleteError ? (
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+              {deleteError}
+            </div>
+          ) : null}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteOpen(false)} disabled={saving}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={handleDeleteConfirm} disabled={saving}>
+              {saving ? 'Deleting...' : 'Delete'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <div className="space-y-3">
         {itemsError ? (
           <Card className="p-6">
@@ -316,10 +530,26 @@ export default function MenuPage() {
                   {item.status}
                 </Badge>
                 <div className="flex gap-2">
-                  <Button variant="ghost" size="sm">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      openEditDialog(item.id)
+                    }}
+                  >
                     <Edit2 className="h-4 w-4" />
                   </Button>
-                  <Button variant="ghost" size="sm">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      openDeleteDialog(item.id)
+                    }}
+                  >
                     <Trash2 className="h-4 w-4 text-red-500" />
                   </Button>
                 </div>
