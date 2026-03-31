@@ -85,6 +85,45 @@ class FileParser {
 
     // Prisma often dumps the full invocation including content; never return that to UI.
     if (msg.includes('Invalid `prisma.trainingData.create()` invocation')) {
+      // Try to extract underlying Postgres error code/message from Prisma dump.
+      // Example snippet contains: PostgresError { code: "22P05", message: "..." }
+      const pgMatch = msg.match(/PostgresError\s*\{[^}]*?code:\s*\\?"([^"\\]+)\\?"[^}]*?message:\s*\\?"([^"\\]+)\\?"/s);
+      if (pgMatch) {
+        const pgCode = String(pgMatch[1] || '').trim();
+        const pgMessage = String(pgMatch[2] || '').trim();
+
+        if (/row-level security|violates row-level security/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_RLS_DENIED',
+            error: 'Gagal menyimpan training data: ditolak oleh Row Level Security (RLS) database. Pastikan user DB untuk Prisma punya akses INSERT ke tabel TrainingData.'
+          };
+        }
+        if (/permission denied/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_PERMISSION_DENIED',
+            error: 'Gagal menyimpan training data: database menolak akses (permission denied). Pastikan role user DB untuk Prisma punya hak INSERT/UPDATE di TrainingData.'
+          };
+        }
+        if (/does not exist|unknown column|column .* does not exist|relation .* does not exist/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_SCHEMA_OUTDATED',
+            error: 'Gagal menyimpan training data: schema database belum sesuai. Jalankan migrasi Prisma (mis. prisma migrate deploy) di environment production.'
+          };
+        }
+        if (/invalid\s+byte\s+sequence|unsupported\s+Unicode|UTF-?8|character\s+not\s+in\s+repertoire/i.test(pgMessage)) {
+          return {
+            errorCode: 'DB_TEXT_ENCODING',
+            error: 'Gagal menyimpan training data: teks mengandung karakter yang tidak didukung database. Coba export ulang dokumen atau convert ke TXT sebelum upload.'
+          };
+        }
+
+        const short = `${pgCode ? `(${pgCode}) ` : ''}${pgMessage}`.slice(0, 220);
+        return {
+          errorCode: pgCode ? `DB_PG_${pgCode}` : 'DB_WRITE_FAILED',
+          error: `Gagal menyimpan training data ke database: ${short}`
+        };
+      }
+
       return {
         errorCode: 'DB_WRITE_FAILED',
         error: 'Gagal menyimpan training data ke database (konten dokumen mengandung karakter tidak valid atau metadata tidak sesuai).'
@@ -178,10 +217,15 @@ class FileParser {
           }
         });
       } catch (e) {
-        // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
+        // Backward compatibility: Prisma client OR production DB schema may not have optional fields.
         const msg = (e && e.message) ? String(e.message) : '';
-        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
-          logger.warn({ err: msg }, '[FileParser] uploader/division fields not available; creating training without extra metadata');
+        const missingOptionalFields =
+          (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) ||
+          /column\s+"?(uploadedById|divisionKey)"?\s+does\s+not\s+exist/i.test(msg) ||
+          /Unknown column\s+'(uploadedById|divisionKey)'/i.test(msg);
+
+        if (missingOptionalFields) {
+          logger.warn({ err: 'optional fields not available; creating training without metadata' }, '[FileParser] DB/schema fallback');
           training = await prisma.trainingData.create({
             data: {
               filename: safeFilename,

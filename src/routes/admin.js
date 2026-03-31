@@ -1175,16 +1175,33 @@ router.post('/training/manual', async (req, res, next) => {
     const maxStoredBytes = parseInt(process.env.MAX_TRAINING_CONTENT_BYTES || String(15 * 1024 * 1024), 10);
     const limited = FileParser.limitTextToUtf8Bytes(normalized, maxStoredBytes);
 
-    const training = await prisma.trainingData.create({
-      data: {
-        filename: title || `manual-${new Date().toISOString()}`,
-        content: limited.text,
-        source: source || 'manual',
-        active: true,
-        uploadedById: uploaderId,
-        divisionKey
-      }
-    });
+    let training;
+    try {
+      training = await prisma.trainingData.create({
+        data: {
+          filename: title || `manual-${new Date().toISOString()}`,
+          content: limited.text,
+          source: source || 'manual',
+          active: true,
+          uploadedById: uploaderId,
+          divisionKey
+        }
+      });
+    } catch (e) {
+      const msg = e && e.message ? String(e.message) : '';
+      const missingOptionalFields =
+        /column\s+"?(uploadedById|divisionKey)"?\s+does\s+not\s+exist/i.test(msg) ||
+        /Unknown column\s+'(uploadedById|divisionKey)'/i.test(msg);
+      if (!missingOptionalFields) throw e;
+      training = await prisma.trainingData.create({
+        data: {
+          filename: title || `manual-${new Date().toISOString()}`,
+          content: limited.text,
+          source: source || 'manual',
+          active: true,
+        }
+      });
+    }
     
     console.log('[POST /admin/training/manual] Training created:', training.id);
     
@@ -1277,16 +1294,33 @@ router.post('/training/url', async (req, res, next) => {
       const maxStoredBytes = parseInt(process.env.MAX_TRAINING_CONTENT_BYTES || String(15 * 1024 * 1024), 10);
       const limited = FileParser.limitTextToUtf8Bytes(normalized, maxStoredBytes);
 
-      const training = await prisma.trainingData.create({
-        data: {
-          filename: title ? `${title} (${parsed.toString()})` : parsed.toString(),
-          content: limited.text,
-          source: 'url',
-          active: true,
-          uploadedById: uploaderId,
-          divisionKey
-        }
-      });
+      let training;
+      try {
+        training = await prisma.trainingData.create({
+          data: {
+            filename: title ? `${title} (${parsed.toString()})` : parsed.toString(),
+            content: limited.text,
+            source: 'url',
+            active: true,
+            uploadedById: uploaderId,
+            divisionKey
+          }
+        });
+      } catch (e) {
+        const msg = e && e.message ? String(e.message) : '';
+        const missingOptionalFields =
+          /column\s+"?(uploadedById|divisionKey)"?\s+does\s+not\s+exist/i.test(msg) ||
+          /Unknown column\s+'(uploadedById|divisionKey)'/i.test(msg);
+        if (!missingOptionalFields) throw e;
+        training = await prisma.trainingData.create({
+          data: {
+            filename: title ? `${title} (${parsed.toString()})` : parsed.toString(),
+            content: limited.text,
+            source: 'url',
+            active: true,
+          }
+        });
+      }
 
       created.push({ id: training.id, url: parsed.toString(), title });
 
@@ -1347,16 +1381,33 @@ router.post('/training/url', async (req, res, next) => {
         const maxStoredBytes = parseInt(process.env.MAX_TRAINING_CONTENT_BYTES || String(15 * 1024 * 1024), 10);
         const limited = FileParser.limitTextToUtf8Bytes(normalized, maxStoredBytes);
 
-        const training = await prisma.trainingData.create({
-          data: {
-            filename: title ? `${title} (${u})` : u,
-            content: limited.text,
-            source: 'url',
-            active: true,
-            uploadedById: uploaderId,
-            divisionKey
-          }
-        });
+        let training;
+        try {
+          training = await prisma.trainingData.create({
+            data: {
+              filename: title ? `${title} (${u})` : u,
+              content: limited.text,
+              source: 'url',
+              active: true,
+              uploadedById: uploaderId,
+              divisionKey
+            }
+          });
+        } catch (e) {
+          const msg = e && e.message ? String(e.message) : '';
+          const missingOptionalFields =
+            /column\s+"?(uploadedById|divisionKey)"?\s+does\s+not\s+exist/i.test(msg) ||
+            /Unknown column\s+'(uploadedById|divisionKey)'/i.test(msg);
+          if (!missingOptionalFields) throw e;
+          training = await prisma.trainingData.create({
+            data: {
+              filename: title ? `${title} (${u})` : u,
+              content: limited.text,
+              source: 'url',
+              active: true,
+            }
+          });
+        }
         created.push({ id: training.id, url: u, title });
 
         setImmediate(async () => {
