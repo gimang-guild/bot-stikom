@@ -447,83 +447,75 @@ class FileParser {
     return formatted;
   }
 
-  static async extractPdfTextWithPdfParse(filePath) {
-    const pdfParse = require('pdf-parse');
-    const dataBuffer = fs.readFileSync(filePath);
-    const data = await pdfParse(dataBuffer);
-    return {
-      source: 'pdf-parse',
-      text: data && typeof data.text === 'string' ? data.text : '',
-      numPages: data && data.numpages ? data.numpages : null,
+  static buildPdfParsePageRenderer({ normalizeWhitespace = false, disableCombineTextItems = false } = {}) {
+    return function renderPage(pageData) {
+      return pageData
+        .getTextContent({ normalizeWhitespace, disableCombineTextItems })
+        .then((textContent) => {
+          let lastY;
+          let text = '';
+
+          for (const item of textContent.items || []) {
+            const str = item && typeof item.str === 'string' ? item.str : '';
+            if (str) {
+              if (lastY === item.transform[5] || !lastY) text += str;
+              else text += `\n${str}`;
+              lastY = item.transform[5];
+            }
+
+            if (item && item.hasEOL) text += '\n';
+          }
+
+          return text;
+        });
     };
   }
 
-  static async extractPdfTextWithPdfjs(filePath) {
-    const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  static async extractPdfTextWithPdfParse(filePath, options = {}, source = 'pdf-parse') {
+    const pdfParse = require('pdf-parse');
     const dataBuffer = fs.readFileSync(filePath);
-
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(dataBuffer),
-      useWorkerFetch: false,
-      isEvalSupported: false,
-      disableFontFace: true,
-      verbosity:
-        pdfjsLib && pdfjsLib.VerbosityLevel && typeof pdfjsLib.VerbosityLevel.ERRORS !== 'undefined'
-          ? pdfjsLib.VerbosityLevel.ERRORS
-          : 0,
-    });
-
-    const pdfDocument = await loadingTask.promise;
-    const pages = [];
-
-    for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
-      const page = await pdfDocument.getPage(pageNumber);
-      const textContent = await page.getTextContent();
-      const chunks = [];
-
-      for (const item of textContent.items || []) {
-        const str = item && typeof item.str === 'string' ? item.str : '';
-        if (str) chunks.push(str);
-        if (item && item.hasEOL) chunks.push('\n');
-      }
-
-      const pageText = chunks
-        .join(' ')
-        .replace(/[ \t]+\n/g, '\n')
-        .replace(/\n[ \t]+/g, '\n')
-        .trim();
-
-      if (pageText) pages.push(pageText);
-    }
-
+    const data = await pdfParse(dataBuffer, options);
     return {
-      source: 'pdfjs-dist',
-      text: pages.join('\n\n'),
-      numPages: pdfDocument.numPages,
+      source,
+      text: data && typeof data.text === 'string' ? data.text : '',
+      numPages: data && data.numpages ? data.numpages : null,
     };
   }
 
   static async extractNativePdfText(filePath) {
     const attempts = [];
 
-    try {
-      const parsed = await this.extractPdfTextWithPdfParse(filePath);
-      const trimmed = parsed && parsed.text ? parsed.text.trim() : '';
-      attempts.push({ source: parsed.source, ok: true, length: trimmed.length, numPages: parsed.numPages || null });
-      if (trimmed.length > 0) return { ...parsed, attempts };
-    } catch (err) {
-      attempts.push({ source: 'pdf-parse', ok: false, error: err && err.message ? String(err.message) : String(err) });
-      logger.warn({ err: err.message }, '[FileParser] PDF native parsing failed with pdf-parse');
-    }
+    const strategies = [
+      {
+        source: 'pdf-parse',
+        options: {},
+      },
+      {
+        source: 'pdf-parse:v1.10.100:loose',
+        options: {
+          version: 'v1.10.100',
+          pagerender: this.buildPdfParsePageRenderer({ normalizeWhitespace: true, disableCombineTextItems: true }),
+        },
+      },
+      {
+        source: 'pdf-parse:v2.0.550:loose',
+        options: {
+          version: 'v2.0.550',
+          pagerender: this.buildPdfParsePageRenderer({ normalizeWhitespace: true, disableCombineTextItems: true }),
+        },
+      },
+    ];
 
-    try {
-      const parsed = await this.extractPdfTextWithPdfjs(filePath);
-      const trimmed = parsed && parsed.text ? parsed.text.trim() : '';
-      attempts.push({ source: parsed.source, ok: true, length: trimmed.length, numPages: parsed.numPages || null });
-      if (trimmed.length > 0) return { ...parsed, attempts };
-    } catch (err) {
-      attempts.push({ source: 'pdfjs-dist', ok: false, error: err && err.message ? String(err.message) : String(err) });
-      logger.warn({ err: err.message }, '[FileParser] PDF native parsing failed with pdfjs-dist');
+    for (const strategy of strategies) {
+      try {
+        const parsed = await this.extractPdfTextWithPdfParse(filePath, strategy.options, strategy.source);
+        const trimmed = parsed && parsed.text ? parsed.text.trim() : '';
+        attempts.push({ source: parsed.source, ok: true, length: trimmed.length, numPages: parsed.numPages || null });
+        if (trimmed.length > 0) return { ...parsed, attempts };
+      } catch (err) {
+        attempts.push({ source: strategy.source, ok: false, error: err && err.message ? String(err.message) : String(err) });
+        logger.warn({ err: err.message, source: strategy.source }, '[FileParser] PDF native parsing strategy failed');
+      }
     }
 
     const error = new Error('PDF native parsing failed with all extractors');
@@ -538,13 +530,16 @@ class FileParser {
       if (nativeResult && typeof nativeResult.text === 'string' && nativeResult.text.trim().length > 0) {
         const native = nativeResult.text;
         const sanitized = this.sanitizeTextForStorage(native);
+        const nativeLength = sanitized ? sanitized.length : 0;
         const minNativeChars = Math.max(10, parseInt(process.env.PDF_MIN_NATIVE_TEXT_CHARS || '200', 10));
+        const ocrFallbackMode = String(process.env.PDF_OCR_FALLBACK_MODE || 'empty-only').trim().toLowerCase();
 
-        // If native text layer exists but is suspiciously short, try OCR as fallback.
-        // This helps PDFs that are "OCRed" but have broken/partial embedded text.
+        // Default behavior: only use OCR when native text is empty.
+        // This keeps uploads working even if OCR runtime is flaky but the PDF still has a text layer.
+        // Set PDF_OCR_FALLBACK_MODE=short-text to restore the older behavior.
         const shouldTryOcrFallback =
           process.env.ENABLE_OCR === 'true' &&
-          (!sanitized || sanitized.length < minNativeChars);
+          (nativeLength === 0 || (ocrFallbackMode === 'short-text' && nativeLength < minNativeChars));
 
         if (!shouldTryOcrFallback) {
           logger.info({ length: native.length, source: nativeResult.source }, '[FileParser] PDF text extracted (native)');
@@ -554,9 +549,10 @@ class FileParser {
         logger.info(
           {
             nativeLength: native.length,
-            sanitizedLength: sanitized ? sanitized.length : 0,
+            sanitizedLength: nativeLength,
             minNativeChars,
             source: nativeResult.source,
+            ocrFallbackMode,
           },
           '[FileParser] PDF native text low-quality; attempting OCR fallback'
         );

@@ -92,6 +92,7 @@ function buildDependencySummary() {
 function pickEffectiveConfig() {
   return {
     ENABLE_OCR: process.env.ENABLE_OCR || null,
+    PDF_OCR_FALLBACK_MODE: process.env.PDF_OCR_FALLBACK_MODE || null,
     OCR_LANGS: process.env.OCR_LANGS || null,
     OCR_LANG_PATH: process.env.OCR_LANG_PATH || null,
     OCR_MAX_PAGES: process.env.OCR_MAX_PAGES || null,
