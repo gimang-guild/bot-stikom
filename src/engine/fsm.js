@@ -22,6 +22,34 @@ async function handleFSM(chatId, text) {
   // Normalisasi input
   const trimmed = String(text || '').trim();
 
+  // Perintah menu/help bisa dipanggil dari state mana pun.
+  // Ini juga jadi cara aman untuk "kembali ke menu utama".
+  const wantMenu = /^(menu|menu\s+utama|help|bantuan|mulai|start|opsi|pilihan)$/i.test(trimmed);
+  if (wantMenu) {
+    if (state !== 'root') {
+      await upsertSession(chatId, 'root');
+      state = 'root';
+    }
+
+    const rootItemsAll = await prisma.menuItem.findMany({
+      where: { key: { startsWith: 'root.' } },
+      orderBy: { order: 'asc' }
+    });
+
+    // Hanya tampilkan item level-1: root.<angka>
+    const rootItems = (rootItemsAll || []).filter(i => /^root\.\d+$/.test(String(i.key || '')));
+    if (rootItems.length) {
+      const lines = rootItems.map((i) => {
+        const key = String(i.key || '');
+        const digit = key.split('.').pop();
+        const firstLine = String(i.text || '').split(/\r?\n/)[0].trim();
+        const label = firstLine || String(i.text || '').trim();
+        return `${digit}. ${label}`;
+      });
+      return lines.join('\n');
+    }
+  }
+
   // Jika user memasukkan angka saja -> interpretasikan sebagai pilihan menu
   if (/^\d+$/.test(trimmed)) {
     // Bentuk key menu disusun seperti 'root.1' atau 'root.2' atau 'root.1.3' dsb
@@ -38,15 +66,8 @@ async function handleFSM(chatId, text) {
   // Bila tidak ada input numeric dan kita berada di root,
   // tampilkan daftar item root (menu utama) HANYA jika user memang meminta menu.
   if (state === 'root') {
-    const wantMenu = /^(menu|help|bantuan|mulai|start|opsi|pilihan)$/i.test(trimmed);
-    if (wantMenu) {
-      const rootItems = await prisma.menuItem.findMany({ where: { key: { startsWith: 'root.' } }, orderBy: { order: 'asc' } });
-      if (rootItems.length) {
-        // Susun garis per pilihan: "1. Info produk"
-        const lines = rootItems.map(i => `${i.key.split('.').pop()}. ${i.text}`);
-        return lines.join('\n');
-      }
-    }
+    // Kompat: sebelumnya menu hanya bisa ditampilkan di root.
+    // Sekarang sudah ditangani di blok wantMenu di atas.
   }
 
   // Tidak ada jawaban dari FSM
@@ -55,11 +76,18 @@ async function handleFSM(chatId, text) {
 
 // upsertSession: buat atau perbarui session untuk chatId
 // - menyimpan state saat ini dan optional data (JSON)
-async function upsertSession(chatId, state, data = {}) {
+async function upsertSession(chatId, state, data) {
+  // PENTING: jangan menimpa Session.data kecuali caller memang memberikan data.
+  // Session.data dipakai untuk chat log, follow-ups, dan flag handover.
+  const hasData = data !== undefined;
+
+  const createPayload = hasData ? { chatId, state, data } : { chatId, state };
+  const updatePayload = hasData ? { state, data } : { state };
+
   await prisma.session.upsert({
     where: { chatId },
-    create: { chatId, state, data },
-    update: { state, data },
+    create: createPayload,
+    update: updatePayload,
   });
 }
 

@@ -7,10 +7,13 @@ const logger = require('../logger');
 
 // Allowed file types untuk training data
 const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+const enableExcelUpload = String(process.env.ENABLE_EXCEL_UPLOAD || '').toLowerCase() === 'true';
 // Safer production default: exclude Excel types due to known upstream `xlsx` advisories.
-// To allow Excel ingestion, explicitly set ALLOWED_FILE_TYPES to include `xls,xlsx`.
+// To allow Excel ingestion, either:
+// - set ENABLE_EXCEL_UPLOAD=true, or
+// - explicitly set ALLOWED_FILE_TYPES to include `xls,xlsx`.
 const defaultAllowedTypes = isProduction
-  ? 'txt,pdf,csv,docx,jpg,jpeg,png,gif,webp'
+  ? `txt,pdf,csv,docx,jpg,jpeg,png,gif,webp${enableExcelUpload ? ',xls,xlsx' : ''}`
   : 'txt,pdf,csv,docx,xls,xlsx,jpg,jpeg,png,gif,webp';
 const ALLOWED_FILE_TYPES = (process.env.ALLOWED_FILE_TYPES || defaultAllowedTypes).split(',').map(t => t.trim());
 

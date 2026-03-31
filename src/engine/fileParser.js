@@ -6,6 +6,64 @@ const logger = require('../logger');
 
 // File Parser - extract training data dari berbagai format file
 class FileParser {
+  static sanitizeFilenameForStorage(originalFilename) {
+    const raw = String(originalFilename || '');
+    // Remove NUL + control chars, keep printable.
+    let name = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s{2,}/g, ' ').trim();
+    if (!name) name = 'training-data';
+
+    // Cap to 255 chars (common FS/DB limit). Preserve extension when possible.
+    const ext = path.extname(name);
+    const base = path.basename(name, ext);
+    const maxLen = 255;
+    if (name.length > maxLen) {
+      const keepExt = ext && ext.length < 16 ? ext : '';
+      const maxBase = Math.max(1, maxLen - keepExt.length);
+      name = base.slice(0, maxBase) + keepExt;
+    }
+    return name;
+  }
+
+  static sanitizeTextForStorage(text) {
+    const raw = String(text || '');
+    if (!raw) return '';
+
+    // Postgres does not allow NUL (\u0000) in text. Also drop other control chars
+    // except common whitespace (\n, \r, \t).
+    let out = raw
+      .replace(/\u0000/g, '')
+      .replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+
+    // Normalize line endings and collapse excessive blank lines.
+    out = out.replace(/\r\n/g, '\n');
+    out = out.replace(/\n{4,}/g, '\n\n\n');
+
+    // Trim but avoid stripping meaningful leading whitespace inside tables.
+    out = out.trim();
+    return out;
+  }
+
+  static toSafePersistError(err) {
+    const msg = err && err.message ? String(err.message) : String(err);
+    // Prisma often dumps the full invocation including content; never return that to UI.
+    if (msg.includes('Invalid `prisma.trainingData.create()` invocation')) {
+      return {
+        errorCode: 'DB_WRITE_FAILED',
+        error: 'Gagal menyimpan training data ke database (konten dokumen mengandung karakter tidak valid atau metadata tidak sesuai).'
+      };
+    }
+    if (/invalid\s+byte\s+sequence|unsupported\s+Unicode|UTF-?8/i.test(msg)) {
+      return {
+        errorCode: 'DB_TEXT_ENCODING',
+        error: 'Gagal menyimpan training data: teks mengandung karakter yang tidak didukung database. Coba export ulang dokumen atau gunakan format TXT.'
+      };
+    }
+    return {
+      errorCode: err && err.code ? String(err.code) : 'PARSE_ERROR',
+      error: msg
+    };
+  }
+
   // Parse file berdasarkan extension dan simpan ke database
   static async parseAndStoreFile(filePath, originalFilename, uploadedById = null, divisionKey = null) {
     try {
@@ -58,13 +116,20 @@ class FileParser {
         throw new Error('File is empty or could not be parsed');
       }
 
+      const safeFilename = this.sanitizeFilenameForStorage(originalFilename);
+      const sanitized = this.sanitizeTextForStorage(content);
+
+      if (!sanitized || sanitized.trim().length === 0) {
+        throw new Error('Konten hasil parsing kosong setelah normalisasi. Coba export ulang dokumen atau gunakan input manual.');
+      }
+
       // Simpan ke database
       let training;
       try {
         training = await prisma.trainingData.create({
           data: {
-            filename: originalFilename,
-            content,
+            filename: safeFilename,
+            content: sanitized,
             source: 'upload',
             uploadedById: uploadedById || null,
             divisionKey: divisionKey || null
@@ -77,8 +142,8 @@ class FileParser {
           logger.warn({ err: msg }, '[FileParser] uploader/division fields not available; creating training without extra metadata');
           training = await prisma.trainingData.create({
             data: {
-              filename: originalFilename,
-              content,
+              filename: safeFilename,
+              content: sanitized,
               source: 'upload'
             }
           });
@@ -88,13 +153,14 @@ class FileParser {
       }
 
       logger.info({ trainingId: training.id }, '[FileParser] File parsed and stored');
-      return { success: true, trainingDataId: training.id, content };
+      return { success: true, trainingDataId: training.id, content: sanitized };
     } catch (err) {
       logger.error({ err: err.message, code: err.code }, '[FileParser] Error');
+      const safe = this.toSafePersistError(err);
       return { 
         success: false, 
-        error: err.message,
-        errorCode: err.code || 'PARSE_ERROR'
+        error: safe.error,
+        errorCode: safe.errorCode
       };
     }
   }

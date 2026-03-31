@@ -963,10 +963,19 @@ router.post(
       if (uploadedPath) {
         await cleanupUploadedFile(uploadedPath);
       }
-      console.error('[POST /admin/training/upload] Error:', err.message);
-      res.status(500).send({ 
-        error: err.message,
-        errorCode: err.code || 'UNKNOWN_ERROR',
+      const rawMessage = err && err.message ? String(err.message) : String(err);
+      const looksLikeInvocationDump =
+        rawMessage.includes('Invalid `prisma.') ||
+        rawMessage.includes('Invalid prisma.') ||
+        rawMessage.includes('prisma.trainingData.create');
+      const publicMessage = looksLikeInvocationDump
+        ? 'Terjadi error saat menyimpan training data. Coba upload ulang atau convert file ke TXT/CSV.'
+        : (rawMessage.length > 400 ? rawMessage.slice(0, 400) + '…' : rawMessage);
+
+      console.error('[POST /admin/training/upload] Error:', publicMessage);
+      res.status(500).send({
+        error: publicMessage,
+        errorCode: (err && err.code) ? String(err.code) : 'UNKNOWN_ERROR',
         suggestions: [
           '📝 Coba gunakan form "Input Manual Teks" sebagai alternatif',
           '💡 Atau hubungi administrator untuk bantuan'
@@ -1109,11 +1118,19 @@ router.post(
         });
       } catch (err) {
         if (uploadedPath) await cleanupUploadedFile(uploadedPath);
+        const rawMessage = err && err.message ? String(err.message) : String(err);
+        const looksLikeInvocationDump =
+          rawMessage.includes('Invalid `prisma.') ||
+          rawMessage.includes('Invalid prisma.') ||
+          rawMessage.includes('prisma.trainingData.create');
+        const publicMessage = looksLikeInvocationDump
+          ? 'Terjadi error saat menyimpan training data. Coba upload ulang atau convert file ke TXT/CSV.'
+          : (rawMessage.length > 400 ? rawMessage.slice(0, 400) + '…' : rawMessage);
         results.push({
           ok: false,
           filename: info && info.originalname ? info.originalname : null,
-          error: err && err.message ? err.message : String(err),
-          errorCode: err && err.code ? err.code : 'UNKNOWN_ERROR',
+          error: publicMessage,
+          errorCode: err && err.code ? String(err.code) : 'UNKNOWN_ERROR',
         });
       }
     }

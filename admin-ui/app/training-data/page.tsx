@@ -479,7 +479,7 @@ export default function TrainingDataPage() {
             <h3 className="text-lg font-semibold mb-2">Upload Training Data</h3>
           </div>
           <p className="text-muted-foreground mb-6">
-            Drag and drop your CSV or JSON file here, or click to browse
+            Drag and drop your CSV/XLS/XLSX/TXT/PDF/DOCX file here, or click to browse
           </p>
           <div className="flex gap-3 justify-center">
             <Button
@@ -499,6 +499,7 @@ export default function TrainingDataPage() {
             ref={fileInputRef}
             type="file"
             multiple
+            accept=".csv,.xls,.xlsx,.txt,.pdf,.docx"
             className="hidden"
             onChange={(e) => {
               if (e.target.files) {
