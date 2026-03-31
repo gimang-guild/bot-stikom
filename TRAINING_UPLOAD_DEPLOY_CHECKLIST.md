@@ -27,10 +27,18 @@ Checklist ini dipakai setelah update backend agar kasus upload PDF training bisa
 3. Cek end-to-end parser + simpan DB + cleanup:
    `npm run verify:training:upload -- "/path/ke/file.pdf"`
 
+Alternatif jika Anda tidak memakai `npm run` di VPS:
+- `node scripts/debugOcrDeps.js`
+- `node scripts/debugPdfText.js "/path/ke/file.pdf"`
+- `node scripts/verifyTrainingUpload.js "/path/ke/file.pdf"`
+
 Catatan:
 - Script `verify:training:upload` akan mencoba menyimpan row test ke `TrainingData`, lalu langsung menghapus row tersebut jika sukses.
 - Jika hanya ingin cek parser tanpa menyentuh database:
   `npm run verify:training:upload -- "/path/ke/file.pdf" --skip-store`
+- Jika tidak memakai `npm run`, versi direct command-nya adalah:
+   `node scripts/verifyTrainingUpload.js "/path/ke/file.pdf" --skip-store`
+- Jangan upload `node_modules` dari Windows ke VPS Linux. Dependency seperti `sharp` dan binary Prisma bisa mismatch. Install dependency langsung di host Linux atau rebuild image/container Linux.
 
 ## Membaca Hasil
 
