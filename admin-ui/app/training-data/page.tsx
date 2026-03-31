@@ -131,6 +131,8 @@ export default function TrainingDataPage() {
   const [isRagRunning, setIsRagRunning] = useState(false)
   const [lastUploaded, setLastUploaded] = useState<{ filename: string; trainingDataId?: string } | null>(null)
 
+  const [isDragOverUpload, setIsDragOverUpload] = useState(false)
+
   const [review, setReview] = useState<TrainingPreviewResponse | null>(null)
   const [reviewError, setReviewError] = useState<string | null>(null)
   const [isReviewLoading, setIsReviewLoading] = useState(false)
@@ -571,13 +573,40 @@ export default function TrainingDataPage() {
       ) : null}
 
       <Card className="p-12 border-2 border-dashed">
-        <div className="text-center">
+        <div
+          className="text-center"
+          onDragEnter={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setIsDragOverUpload(true)
+          }}
+          onDragOver={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setIsDragOverUpload(true)
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setIsDragOverUpload(false)
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setIsDragOverUpload(false)
+            const dt = e.dataTransfer
+            if (dt && dt.files && dt.files.length) {
+              setSelectedFiles(Array.from(dt.files).map((f) => f.name))
+              void uploadFiles(dt.files)
+            }
+          }}
+        >
           <Upload className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
           <div className="flex items-center justify-center gap-2">
             <h3 className="text-lg font-semibold mb-2">Upload Training Data</h3>
           </div>
           <p className="text-muted-foreground mb-6">
-            Drag and drop your CSV/XLS/XLSX/TXT/PDF/DOCX file here, or click to browse
+            Drag and drop your CSV/XLS/XLSX/TXT/PDF/DOCX file(s) here, or click to browse
           </p>
           <div className="flex gap-3 justify-center">
             <Button
@@ -588,6 +617,10 @@ export default function TrainingDataPage() {
             </Button>
             <Button variant="outline" disabled={!canUpload}>Learn Format</Button>
           </div>
+          <p className="mt-3 text-xs text-muted-foreground">
+            Tip: kamu bisa pilih banyak file sekaligus (Ctrl/Shift) atau drag & drop beberapa file.
+            {isDragOverUpload ? ' (Lepas file untuk upload)' : ''}
+          </p>
           {selectedFiles.length ? (
             <p className="mt-3 text-xs text-muted-foreground">
               Selected: {selectedFiles.join(', ')}
