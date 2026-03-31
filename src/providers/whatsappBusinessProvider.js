@@ -224,8 +224,32 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         try {
           errorBody = await response.json();
         } catch (e) {
-          try { errorBody = await response.text(); } catch (_e) { errorBody = response.statusText; }
+          try {
+            errorBody = await response.text();
+          } catch (_e) {
+            errorBody = response.statusText;
+          }
         }
+
+        // WATI billing restriction: give an actionable message.
+        // Example response: { error: 'Due to an outstanding invoice, access to APIs has been temporarily restricted...' }
+        const errorText = typeof errorBody === 'string'
+          ? errorBody
+          : (errorBody && typeof errorBody === 'object' && typeof errorBody.error === 'string')
+            ? errorBody.error
+            : '';
+        const isWatiBillingRestricted =
+          response.status === 403 &&
+          String(url || '').toLowerCase().includes('wati') &&
+          /outstanding invoice|temporarily restricted|clear your dues/i.test(String(errorText || ''));
+
+        if (isWatiBillingRestricted) {
+          console.error('[WATI API Restricted]', { status: response.status, error: errorText });
+          throw new Error(
+            'WATI API diblokir karena outstanding invoice. Selesaikan pembayaran/dues di dashboard WATI dulu, lalu coba kirim pesan lagi.'
+          );
+        }
+
         console.error('[WhatsAppBusiness API Error]', { status: response.status, body: errorBody });
         throw new Error(JSON.stringify({ status: response.status, body: errorBody }));
       }
