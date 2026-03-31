@@ -502,32 +502,13 @@ class FileParser {
         }
       } catch (ocrErr) {
         const ocrMsg = ocrErr && ocrErr.message ? String(ocrErr.message) : String(ocrErr);
-        logger.error({ err: ocrMsg }, '[FileParser] OCR gagal');
+        const ocrCode = ocrErr && ocrErr.code ? String(ocrErr.code) : '';
+        logger.error({ err: ocrMsg, code: ocrCode || undefined }, '[FileParser] OCR gagal');
 
-        // Make OCR failures actionable: distinguish config/deps issues from genuine low-quality scans.
-        const lower = ocrMsg.toLowerCase();
-
-        if (
-          lower.includes('network error while fetching') ||
-          lower.includes('fetch') ||
-          lower.includes('enotfound') ||
-          lower.includes('eai_again') ||
-          lower.includes('ecconnreset')
-        ) {
-          const error = new Error('OCR gagal karena tidak bisa mengambil language data (network/CDN). Solusi: set `OCR_LANG_PATH` ke folder yang berisi `eng.traineddata`/`ind.traineddata`, atau pastikan server bisa akses internet.');
-          error.code = 'OCR_LANG_DOWNLOAD_FAILED';
-          throw error;
-        }
-
-        if (lower.includes('traineddata') && (lower.includes('not found') || lower.includes('no such file') || lower.includes('cannot find'))) {
-          const error = new Error('OCR gagal karena language data (.traineddata) tidak ditemukan. Pastikan file `eng.traineddata` dan `ind.traineddata` ada di server, atau set `OCR_LANG_PATH` ke folder yang benar.');
-          error.code = 'OCR_LANG_DATA_MISSING';
-          throw error;
-        }
-
-        if (lower.includes('pdf2pic') || lower.includes('imagemagick') || lower.includes('graphicsmagick') || lower.includes('convert') || lower.includes('magick')) {
-          const error = new Error('OCR gagal karena dependency render PDF ke gambar belum tersedia (pdf2pic/ImageMagick). Pastikan `pdf2pic` ter-install dan ImageMagick tersedia di server/container.');
-          error.code = 'OCR_DEPS_MISSING';
+        // If OCR layer already classified the failure, propagate it.
+        if (ocrCode && ocrCode.startsWith('OCR_') && ocrCode !== 'OCR_FAILED_LOW_QUALITY') {
+          const error = new Error(ocrMsg);
+          error.code = ocrCode;
           throw error;
         }
 
@@ -546,21 +527,24 @@ class FileParser {
 
   // OCR PDF (scan) -> render ke gambar, lalu ekstrak teks
   static async ocrPdf(filePath) {
-    let PDF2Pic = null;
+    let fromPath = null;
     let createWorker = null;
     try {
-      ({ PDF2Pic } = require('pdf2pic'));
+      ({ fromPath } = require('pdf2pic'));
     } catch (err) {
-      throw new Error('OCR butuh pdf2pic dan ImageMagick. Install dependency terlebih dulu.');
+      const e = new Error('OCR butuh pdf2pic + ImageMagick/GraphicsMagick + Ghostscript. Install dependency terlebih dulu.');
+      e.code = 'OCR_DEPS_MISSING';
+      throw e;
     }
 
     try {
       ({ createWorker } = require('tesseract.js'));
     } catch (err) {
-      throw new Error('OCR butuh tesseract.js. Install dependency terlebih dulu.');
+      const e = new Error('OCR butuh tesseract.js. Install dependency terlebih dulu.');
+      e.code = 'OCR_DEPS_MISSING';
+      throw e;
     }
 
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-ocr-'));
     const maxPages = Math.max(1, parseInt(process.env.OCR_MAX_PAGES || '5', 10));
     const minConfidence = parseInt(process.env.OCR_MIN_CONFIDENCE || '5', 10);
     const scalesStr = process.env.OCR_SCALES || '1.5,2.0,2.5';
@@ -578,43 +562,50 @@ class FileParser {
       logger.warn({ err: err.message }, '[FileParser] OCR page count fallback');
     }
 
-    try {
-      const langs = process.env.OCR_LANGS || 'eng+ind';
+    const langs = process.env.OCR_LANGS || 'eng+ind';
 
-      // Prefer local traineddata to avoid relying on CDN/network.
-      // If OCR_LANG_PATH is not set but traineddata exists in project root, use it.
-      const requestedLangPathRaw = process.env.OCR_LANG_PATH ? String(process.env.OCR_LANG_PATH) : '';
-      const projectRootLangPath = path.resolve(process.cwd());
-      const langCodes = String(langs)
-        .split('+')
-        .map(s => s.trim())
-        .filter(Boolean);
+    // Prefer local traineddata to avoid relying on CDN/network.
+    // If OCR_LANG_PATH is not set but traineddata exists in project root, use it.
+    const requestedLangPathRaw = process.env.OCR_LANG_PATH ? String(process.env.OCR_LANG_PATH) : '';
+    const projectRootLangPath = path.resolve(process.cwd());
+    const langCodes = String(langs)
+      .split('+')
+      .map(s => s.trim())
+      .filter(Boolean);
 
-      const normalizeLangPath = p => String(p || '').replace(/[\\/]+$/, '');
-      const requestedLangPath = normalizeLangPath(requestedLangPathRaw);
-      const candidateLocalLangPath = normalizeLangPath(projectRootLangPath);
+    const normalizeLangPath = p => String(p || '').replace(/[\\/]+$/, '');
+    const requestedLangPath = normalizeLangPath(requestedLangPathRaw);
+    const candidateLocalLangPath = normalizeLangPath(projectRootLangPath);
 
-      const isUrl = v => /^https?:\/\//i.test(String(v || ''));
+    const isUrl = v => /^https?:\/\//i.test(String(v || ''));
 
-      let workerOptions = {};
-      if (requestedLangPath) {
-        if (isUrl(requestedLangPath)) {
-          workerOptions = { langPath: requestedLangPath };
-        } else {
-          const missing = langCodes.filter(code => !fs.existsSync(path.join(requestedLangPath, `${code}.traineddata`)));
-          if (missing.length) {
-            throw new Error(`Missing traineddata in OCR_LANG_PATH (${requestedLangPath}): ${missing.map(m => `${m}.traineddata`).join(', ')}`);
-          }
-          workerOptions = { langPath: requestedLangPath, gzip: false };
-        }
+    let workerOptions = {};
+    if (requestedLangPath) {
+      if (isUrl(requestedLangPath)) {
+        workerOptions = { langPath: requestedLangPath };
       } else {
-        const allExistInRoot = langCodes.length > 0 && langCodes.every(code => fs.existsSync(path.join(candidateLocalLangPath, `${code}.traineddata`)));
-        if (allExistInRoot) {
-          workerOptions = { langPath: candidateLocalLangPath, gzip: false };
+        const missing = langCodes.filter(code => !fs.existsSync(path.join(requestedLangPath, `${code}.traineddata`)));
+        if (missing.length) {
+          const e = new Error(
+            `OCR language data tidak ditemukan di OCR_LANG_PATH (${requestedLangPath}): ${missing
+              .map(m => `${m}.traineddata`)
+              .join(', ')}`
+          );
+          e.code = 'OCR_LANG_DATA_MISSING';
+          throw e;
         }
+        workerOptions = { langPath: requestedLangPath, gzip: false };
       }
+    } else {
+      const allExistInRoot = langCodes.length > 0 && langCodes.every(code => fs.existsSync(path.join(candidateLocalLangPath, `${code}.traineddata`)));
+      if (allExistInRoot) {
+        workerOptions = { langPath: candidateLocalLangPath, gzip: false };
+      }
+    }
 
-      const worker = await createWorker(langs, 1, workerOptions);
+    let worker;
+    try {
+      worker = await createWorker(langs, 1, workerOptions);
 
       let combined = '';
       const limit = Math.min(pageCount, maxPages);
@@ -623,132 +614,135 @@ class FileParser {
       }
 
       for (let page = 1; page <= limit; page += 1) {
-            logger.info({ page, limit }, '[FileParser] OCR processing page');
-        
-        let pageText = '';
-        let bestScaleResult = { text: '', length: 0, scale: scales[0] };
-        
-        // Initialize pdf2pic converter
-        const converter = new PDF2Pic({
-          libPath: undefined, // Use system ImageMagick
-          outputFolder: tempDir,
-          outputFileName: `page-${page}`,
-          format: 'png',
-          compress: 'jpeg',
-          density: 200, // DPI
-          quality: 100,
-          checkAlreadyExists: false
-        });
+        logger.info({ page, limit }, '[FileParser] OCR processing page');
 
-        // Try each scale to find best result
+        let bestScaleResult = { text: '', length: 0, scale: scales[0] };
+
         for (const scale of scales) {
           try {
-              logger.info({ page, scale }, '[FileParser] Rendering page with scale');
-            
-            // Update converter density based on scale
-            converter.options.density = Math.round(200 * scale);
-            
-            const result = await converter.convert(filePath, { page: page });
-            
-              if (!result || !result.file) {
-                logger.warn({ scale }, '[FileParser] No image generated for scale');
-              continue;
+            const density = Math.round(200 * scale);
+            logger.info({ page, scale, density }, '[FileParser] Rendering PDF page for OCR');
+
+            const converter = fromPath(filePath, {
+              format: 'png',
+              compression: 'jpeg',
+              quality: 100,
+              density,
+              width: 1600,
+              height: 1600,
+              preserveAspectRatio: true,
+              savePath: os.tmpdir(),
+              saveFilename: `pdf-ocr-${Date.now()}-${page}`,
+            });
+
+            // Use ImageMagick instead of GraphicsMagick to reduce system deps.
+            // NOTE: ImageMagick still needs Ghostscript to read PDFs.
+            try {
+              converter.setGMClass(true);
+            } catch {
+              // ignore
             }
 
-            const imgPath = result.file;
-              logger.info({ imgPath }, '[FileParser] Image generated');
-            
-            // Pre-processing image
-            let processedImgPath = imgPath;
+            const rendered = await converter(page, { responseType: 'buffer' });
+            const imageBuffer = rendered && rendered.buffer ? rendered.buffer : null;
+            if (!imageBuffer || imageBuffer.length === 0) {
+              throw new Error('pdf2pic produced empty buffer');
+            }
+
+            let processedBuffer = imageBuffer;
             if (process.env.OCR_PREPROCESSING === 'true') {
               try {
                 const sharp = require('sharp');
-                const preprocessedPath = imgPath.replace('.png', '_preprocessed.png');
-                
-                await sharp(imgPath)
+                processedBuffer = await sharp(imageBuffer)
                   .normalize()
-                  .modulate({
-                    brightness: 1.4,
-                    contrast: 2.5,
-                    saturation: 0
-                  })
+                  .modulate({ brightness: 1.4, saturation: 0 })
                   .threshold(150)
-                  .dilate()
-                  .toFile(preprocessedPath);
-                
-                processedImgPath = preprocessedPath;
+                  .png()
+                  .toBuffer();
               } catch (preprocessErr) {
-                logger.warn({ scale, err: preprocessErr.message }, '[FileParser] Preprocessing failed for scale');
+                logger.warn({ err: preprocessErr.message }, '[FileParser] OCR preprocessing failed; continuing');
               }
             }
-            
-            // OCR dengan PSM optimized
+
             let scaleText = '';
-            for (const psmMode of ['6', '3']) {
+            for (const psmMode of [6, 3]) {
               try {
-                const { data } = await worker.recognize(processedImgPath, {
-                  rotateAuto: true,
-                }, {
-                  tessedit_pageseg_mode: psmMode,
-                  tessedit_char_whitelist: '',
-                  tessedit_ocr_engine_mode: '1',
+                await worker.setParameters({
+                  tessedit_pageseg_mode: String(psmMode),
                 });
-                
-                const text = (data.text || '').trim();
-                if (text.length > scaleText.length) {
-                  scaleText = text;
-                }
-              } catch (error) {
-                console.warn(`[FileParser] PSM ${psmMode} failed for scale ${scale}`);
+                const { data } = await worker.recognize(processedBuffer, { rotateAuto: true });
+                const text = (data && data.text ? String(data.text) : '').trim();
+                if (text.length > scaleText.length) scaleText = text;
+              } catch (psmErr) {
+                logger.warn({ err: psmErr.message, page, scale, psmMode }, '[FileParser] OCR recognize failed for mode');
               }
             }
-            
-            console.log(`[FileParser] Scale ${scale}: ${scaleText.length} chars`);
-            
+
             if (scaleText.length > bestScaleResult.length) {
-              bestScaleResult = { text: scaleText, length: scaleText.length, scale: scale };
+              bestScaleResult = { text: scaleText, length: scaleText.length, scale };
             }
-            
-            // Cleanup images
-            try {
-              fs.unlinkSync(imgPath);
-              const processedPath = imgPath.replace('.png', '_preprocessed.png');
-              if (fs.existsSync(processedPath)) {
-                fs.unlinkSync(processedPath);
-              }
-            } catch (e) {}
-            
           } catch (scaleErr) {
-            console.warn(`[FileParser] Scale ${scale} failed:`, scaleErr.message);
+            const msg = scaleErr && scaleErr.message ? String(scaleErr.message) : String(scaleErr);
+            const lower = msg.toLowerCase();
+            if (
+              lower.includes('gm') ||
+              lower.includes('graphicsmagick') ||
+              lower.includes('imagemagick') ||
+              lower.includes('convert') ||
+              lower.includes('magick') ||
+              lower.includes('ghostscript') ||
+              lower.includes('gs') ||
+              lower.includes('not authorized') ||
+              lower.includes('attempt to perform an operation not allowed by the security policy')
+            ) {
+              const e = new Error(
+                `OCR gagal render PDF ke gambar. Pastikan ImageMagick/GraphicsMagick + Ghostscript ter-install dan ImageMagick policy mengizinkan baca PDF. Detail: ${msg.slice(
+                  0,
+                  240
+                )}`
+              );
+              e.code = 'OCR_DEPS_MISSING';
+              throw e;
+            }
+
+            logger.warn({ err: msg, page, scale }, '[FileParser] OCR render failed; trying next scale');
           }
         }
-        
-        pageText = bestScaleResult.text;
-        console.log(`[FileParser] Best result for page ${page}: scale ${bestScaleResult.scale}, ${pageText.length} chars`);
-        
-        if (pageText && pageText.length > 0) {
-          combined += pageText + '\n';
+
+        if (bestScaleResult.text && bestScaleResult.text.trim().length > 0) {
+          combined += bestScaleResult.text + '\n';
         }
       }
 
-      await worker.terminate();
-      
-      // If got ANY text, accept it (even if imperfect)
       if (combined && combined.trim().length >= minConfidence) {
-        console.log(`[FileParser] OCR success: ${combined.length} characters extracted`);
+        logger.info({ length: combined.length }, '[FileParser] OCR success');
         return combined;
-      } else {
-        throw new Error(`OCR extracted < ${minConfidence} characters. Terlalu sedikit untuk training data.`);
       }
+
+      const low = new Error(`OCR extracted < ${minConfidence} characters. Terlalu sedikit untuk training data.`);
+      low.code = 'OCR_FAILED_LOW_QUALITY';
+      throw low;
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      const lower = msg.toLowerCase();
+      if (
+        lower.includes('network error while fetching') ||
+        lower.includes('enotfound') ||
+        lower.includes('eai_again') ||
+        lower.includes('ecconnreset')
+      ) {
+        const e = new Error(
+          'OCR gagal karena tidak bisa mengambil language data (network/CDN). Solusi: set `OCR_LANG_PATH` ke folder yang berisi `eng.traineddata`/`ind.traineddata`, atau pastikan server bisa akses internet.'
+        );
+        e.code = 'OCR_LANG_DOWNLOAD_FAILED';
+        throw e;
+      }
+      throw err;
     } finally {
       try {
-        const files = fs.readdirSync(tempDir);
-        for (const f of files) {
-          fs.unlinkSync(path.join(tempDir, f));
-        }
-        fs.rmdirSync(tempDir);
-      } catch (cleanupErr) {
-        console.warn('[FileParser] OCR temp cleanup failed:', cleanupErr.message);
+        if (worker) await worker.terminate();
+      } catch {
+        // ignore
       }
     }
   }

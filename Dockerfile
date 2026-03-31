@@ -8,7 +8,9 @@ RUN apk add --no-cache \
     bash \
     libc6-compat \
     vips \
+    graphicsmagick \
     imagemagick \
+    ghostscript \
     tesseract-ocr \
     openssl
 

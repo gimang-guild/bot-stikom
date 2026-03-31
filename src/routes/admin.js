@@ -938,6 +938,27 @@ router.post(
             '⚙️ OCR perlu di-enable di .env (ENABLE_OCR=true)',
             '📝 Atau gunakan form "Input Manual Teks"'
           ];
+        } else if (result.errorCode === 'OCR_DEPS_MISSING') {
+          errorResponse.suggestions = [
+            '🧩 Pastikan dependency OCR ter-install di server: ImageMagick/GraphicsMagick + Ghostscript + tesseract',
+            '🐳 Jika pakai Docker: rebuild image lalu redeploy (pastikan package OS untuk ghostscript terpasang)',
+            '📝 Alternatif cepat: gunakan form "Input Manual Teks" atau convert ke TXT/DOCX lalu upload'
+          ];
+          errorResponse.showManualInput = true;
+        } else if (result.errorCode === 'OCR_LANG_DATA_MISSING') {
+          errorResponse.suggestions = [
+            '📦 Pastikan file `eng.traineddata` dan `ind.traineddata` ada di server',
+            '⚙️ Set `OCR_LANG_PATH` ke folder yang berisi `.traineddata` (mis. `/app` di Docker)',
+            '📝 Alternatif: convert dokumen ke TXT/DOCX lalu upload'
+          ];
+          errorResponse.showManualInput = true;
+        } else if (result.errorCode === 'OCR_LANG_DOWNLOAD_FAILED') {
+          errorResponse.suggestions = [
+            '🌐 Server tidak bisa download language data OCR dari internet/CDN',
+            '⚙️ Solusi: taruh `.traineddata` lokal dan set `OCR_LANG_PATH`',
+            '📝 Alternatif: upload TXT/DOCX atau paste ke Input Manual Teks'
+          ];
+          errorResponse.showManualInput = true;
         } else if (result.errorCode === 'DB_TEXT_ENCODING' || result.errorCode === 'DB_WRITE_FAILED') {
           errorResponse.suggestions = [
             '📄 Coba export ulang file (save as) lalu upload ulang',
