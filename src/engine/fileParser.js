@@ -22,6 +22,13 @@ class FileParser {
     const raw = String(originalFilename || '');
     // Remove NUL + control chars, keep printable.
     let name = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s{2,}/g, ' ').trim();
+
+    // Defensive: strip surrogate code units to avoid driver/query escaping issues.
+    // (Some extracted/odd filenames can include unpaired surrogates.)
+    name = name.replace(/[\uD800-\uDFFF]/g, ' ');
+
+    // Normalize to a UTF-8 safe string.
+    name = Buffer.from(name, 'utf8').toString('utf8');
     if (!name) name = 'training-data';
 
     // Cap to 255 chars (common FS/DB limit). Preserve extension when possible.
@@ -45,6 +52,9 @@ class FileParser {
     let out = raw
       .replace(/\u0000/g, '')
       .replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+
+    // Remove any surrogate code units (can break DB driver escaping / UTF-8).
+    out = out.replace(/[\uD800-\uDFFF]/g, '');
 
     // Normalize line endings and collapse excessive blank lines.
     out = out.replace(/\r\n/g, '\n');
@@ -80,6 +90,14 @@ class FileParser {
       return {
         errorCode: 'DB_INCONSISTENT',
         error: 'Gagal menyimpan training data: database mengembalikan error. Coba upload ulang atau hubungi admin.'
+      };
+    }
+
+    // Prisma can throw InvalidArg for problematic string escaping.
+    if (code === 'InvalidArg' || /hex escape/i.test(msg)) {
+      return {
+        errorCode: 'DB_TEXT_ENCODING',
+        error: 'Gagal menyimpan training data: teks/nama file mengandung karakter tidak valid untuk database. Coba rename file (nama sederhana) atau export ulang dokumen lalu upload ulang.'
       };
     }
 
@@ -349,7 +367,10 @@ class FileParser {
         // Backward compatibility: Prisma client OR production DB schema may not have optional fields.
         const msg = (e && e.message) ? String(e.message) : '';
         const missingOptionalFields =
-          (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) ||
+          // Prisma client-side validation errors (schema mismatch)
+          ((msg.includes('Unknown field') || msg.includes('Unknown argument')) &&
+            (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) ||
+          // Postgres/schema mismatch errors
           /column\s+"?(uploadedById|divisionKey)"?\s+does\s+not\s+exist/i.test(msg) ||
           /Unknown column\s+'(uploadedById|divisionKey)'/i.test(msg);
 
@@ -432,9 +453,39 @@ class FileParser {
       const pdfParse = require('pdf-parse');
       const dataBuffer = fs.readFileSync(filePath);
       const data = await pdfParse(dataBuffer);
-      if (data && data.text && data.text.trim().length > 0) {
-        logger.info({ length: data.text.length }, '[FileParser] PDF text extracted (native)');
-        return data.text;
+      if (data && typeof data.text === 'string' && data.text.trim().length > 0) {
+        const native = data.text;
+        const sanitized = this.sanitizeTextForStorage(native);
+        const minNativeChars = Math.max(10, parseInt(process.env.PDF_MIN_NATIVE_TEXT_CHARS || '200', 10));
+
+        // If native text layer exists but is suspiciously short, try OCR as fallback.
+        // This helps PDFs that are "OCRed" but have broken/partial embedded text.
+        const shouldTryOcrFallback =
+          process.env.ENABLE_OCR === 'true' &&
+          (!sanitized || sanitized.length < minNativeChars);
+
+        if (!shouldTryOcrFallback) {
+          logger.info({ length: native.length }, '[FileParser] PDF text extracted (native)');
+          return native;
+        }
+
+        logger.info(
+          { nativeLength: native.length, sanitizedLength: sanitized ? sanitized.length : 0, minNativeChars },
+          '[FileParser] PDF native text low-quality; attempting OCR fallback'
+        );
+
+        try {
+          const ocrText = await this.ocrPdf(filePath);
+          if (ocrText && ocrText.trim().length > 0) {
+            logger.info('[FileParser] OCR fallback berhasil ekstrak teks dari PDF');
+            return ocrText;
+          }
+        } catch (ocrErr) {
+          logger.warn({ err: ocrErr.message }, '[FileParser] OCR fallback failed; using native text');
+        }
+
+        logger.info({ length: native.length }, '[FileParser] PDF text extracted (native)');
+        return native;
       }
     } catch (err) {
       logger.warn({ err: err.message }, '[FileParser] PDF native parsing failed');
