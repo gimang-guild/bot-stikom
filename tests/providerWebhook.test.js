@@ -212,7 +212,7 @@ describe('Provider webhook', () => {
     expect(web.webSearchFallbackAnswer).toHaveBeenCalledTimes(1);
   });
 
-  test('location question: when RAG has no answer, uses website excerpt fallback when enabled', async () => {
+  test('location question: answered deterministically from bundled index (fast, no slow web/OpenAI dependency)', async () => {
     process.env.ENABLE_RAG = 'true';
     process.env.ENABLE_WEB_SEARCH_FALLBACK = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
@@ -221,19 +221,21 @@ describe('Provider webhook', () => {
     rag.query.mockResolvedValue({ success: true, answer: null, source: 'rag-no-match', contexts: [] });
 
     const web = require('../src/engine/webSearchFallback');
-    web.webSearchFallbackAnswer.mockResolvedValue({ ok: true, answer: 'WEB_LOCATION', intent: 'location' });
+    web.webSearchFallbackAnswer.mockClear();
 
     const res = await request(app)
       .post('/provider/webhook')
-      .send({ chatId: 'user-loc', text: 'lokasi kampus stikom bali dimana?' });
+      .send({ chatId: 'user-loc', text: 'Kampus STIKOM Bali ada dimana saja ya?' });
 
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
-    expect(res.body.source).toBe('web_search_fallback');
+    expect(res.body.source).toBe('campus_location_fast');
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sentText).toContain('WEB_LOCATION');
-    expect(web.webSearchFallbackAnswer).toHaveBeenCalledTimes(1);
+    expect(sentText).toMatch(/Lokasi\s+kampus/i);
+    expect(sentText).toMatch(/Denpasar|Renon/i);
+    expect(sentText).toMatch(/Jimbaran/i);
+    expect(web.webSearchFallbackAnswer).toHaveBeenCalledTimes(0);
   });
   
   test('PMB submenu numeric reply works even if last bot menu text is missing (pendingPmbMenu)', async () => {

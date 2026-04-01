@@ -44,4 +44,21 @@ describe('webSearchFallbackAnswer', () => {
     // Should not need crawling; only seed fetch.
     expect(webIngest.fetchHtml).toHaveBeenCalledTimes(1);
   });
+
+  test('location: "dimana" (no space) is treated as location intent and uses seed page quick scan', async () => {
+    webIngest.htmlToText.mockImplementationOnce(() => {
+      return [
+        'Kampus Denpasar',
+        'Jl. Raya Puputan No. 86 Renon, Denpasar, Bali',
+        'Hotline: 08227738999'
+      ].join('\n');
+    });
+
+    const r = await webSearchFallbackAnswer('kampus stikom bali ada dimana saja ya?');
+
+    expect(r.ok).toBe(true);
+    expect(r.intent).toBe('location');
+    expect(r.answer).toMatch(/Jl\.?\s+Raya\s+Puputan/i);
+    expect(webIngest.fetchHtml).toHaveBeenCalledTimes(1);
+  });
 });

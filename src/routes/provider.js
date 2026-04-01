@@ -193,12 +193,31 @@ module.exports = function (provider) {
     return false;
   }
 
+  function isCampusLocationQuestion(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+
+    // Accept both "di mana" and the common typo "dimana".
+    const hasLocationKeyword = /\b(lokasi|alamat|maps|google\s*maps|rute|arah|di\s*mana|dimana)\b/i.test(t);
+    if (!hasLocationKeyword) return false;
+
+    // Most location questions mention "kampus" or the brand.
+    // Use substring match so common variants like "kampusnya" / "stikombali" are still recognized.
+    const mentionsCampus = /(kampus|stikom)/i.test(t);
+    if (mentionsCampus) return true;
+    if (/^(lokasi|alamat|maps)$/i.test(t)) return true;
+
+    return false;
+  }
+
   let cachedProgramList = null;
   let cachedProgramListMtimeMs = 0;
   let cachedDualDegreeList = null;
   let cachedDualDegreeListMtimeMs = 0;
   let cachedFeeBasics = null;
   let cachedFeeBasicsMtimeMs = 0;
+  let cachedCampusLocations = null;
+  let cachedCampusLocationsMtimeMs = 0;
 
   function titleCaseWords(s) {
     return String(s || '')
@@ -575,6 +594,133 @@ module.exports = function (provider) {
     // don't append other components unless they asked for rincian/detail.
 
     return lines.join('\n').trim();
+  }
+
+  function normalizeOcrSnippet(s) {
+    let out = String(s || '')
+      .replace(/\n+/g, ' ')
+      .replace(/[\t\f\v]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (!out) return '';
+
+    // Fix common OCR artifacts seen in bundled training chunks.
+    out = out
+      .replace(/\bstikom-ball\.ac\.id\b/ig, 'stikom-bali.ac.id')
+      .replace(/\bBall\b/gi, 'Bali')
+      .replace(/\bJLRaya\b/gi, 'Jl. Raya')
+      .replace(/\bJL\./g, 'Jl.')
+      .replace(/\bJL\b/g, 'Jl.')
+      .replace(/\bJl\.\s*(?=\S)/g, 'Jl. ')
+      .replace(/KutaSelatan/gi, 'Kuta Selatan')
+      .replace(/DauhYeh/gi, 'Dauh Yeh')
+      .replace(/\bCanl\b/gi, 'Cani')
+      .replace(/\bNo\.\s*(?=\d)/gi, 'No. ')
+      .replace(/(\d)([A-Za-z])/g, '$1 $2')
+      .replace(/\s*,\s*/g, ', ')
+      .replace(/\s*\|\s*/g, ' | ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    // Insert a space in some CamelCase OCR merges (best-effort)
+    out = out.replace(/([a-z])([A-Z])/g, '$1 $2');
+    return out;
+  }
+
+  function extractCampusLocationsFromBundledIndex() {
+    try {
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+      if (cachedCampusLocations && cachedCampusLocationsMtimeMs === mtimeMs) return cachedCampusLocations;
+
+      const raw = fs.readFileSync(p, 'utf-8');
+      if (!raw || raw.length < 1000) return null;
+
+      // Turn JSON-escaped newlines into real newlines so regex is easier.
+      const norm = raw.replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+      const anchorIdx = norm.toLowerCase().indexOf('kampusdenpasar');
+      const region = anchorIdx >= 0
+        ? norm.slice(Math.max(0, anchorIdx - 200), Math.min(norm.length, anchorIdx + 4500))
+        : norm.slice(0, 6000);
+
+      const takeSection = (name, nextName) => {
+        const tail = nextName
+          ? `Kampus\\s*${nextName}`
+          : '(?:email\\s*:|website\\s*:|Lampiran|RINCIAN|$)';
+        const re = new RegExp(`Kampus\\s*${name}([\\s\\S]{0,1200}?)${tail}`, 'i');
+        const m = re.exec(region);
+        if (!m || !m[1]) return null;
+        const flat = normalizeOcrSnippet(String(m[1]));
+
+        const addressMatch = /(Jl\.?)[^|]+/i.exec(flat);
+        const address = addressMatch ? normalizeOcrSnippet(addressMatch[0]) : '';
+
+        const phoneMatch = /\bPh\s*:?[\s]*([^|]+)/i.exec(flat);
+        const phone = phoneMatch && phoneMatch[1] ? normalizeOcrSnippet(phoneMatch[1]) : '';
+
+        const hotlineMatch = /\bHotline\s*:?[\s]*([0-9]{8,15})/i.exec(flat);
+        const hotline = hotlineMatch && hotlineMatch[1] ? String(hotlineMatch[1]).trim() : '';
+
+        const faxMatch = /\bFax\s*\(?\s*([0-9]{3,4})\s*\)?\s*([0-9]{3,})/i.exec(flat);
+        const fax = faxMatch ? `(${faxMatch[1]}) ${faxMatch[2]}` : '';
+
+        if (!address && !phone && !hotline && !fax) return null;
+        return { address, phone, fax, hotline };
+      };
+
+      const denpasar = takeSection('Denpasar', 'Jimbaran');
+      const jimbaran = takeSection('Jimbaran', 'Abiansemal');
+      const abiansemal = takeSection('Abiansemal', null);
+
+      const emailMatch = /\bemail\s*:\s*([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i.exec(region);
+      const email = emailMatch && emailMatch[1] ? normalizeOcrSnippet(emailMatch[1]) : '';
+      const websiteMatch = /\bwww\.stikom-bali\.ac\.id\b/i.exec(region);
+      const website = websiteMatch ? 'www.stikom-bali.ac.id' : '';
+
+      cachedCampusLocations = (denpasar || jimbaran || abiansemal || email || website)
+        ? { denpasar, jimbaran, abiansemal, email, website }
+        : null;
+      cachedCampusLocationsMtimeMs = mtimeMs;
+      return cachedCampusLocations;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function buildCampusLocationsMessage(loc) {
+    if (!loc) return '';
+
+    const lines = ['Lokasi kampus ITB STIKOM Bali:'];
+
+    const fmt = (label, v) => {
+      if (!v) return;
+      const parts = [];
+      if (v.address) parts.push(v.address);
+
+      const contactBits = [];
+      if (v.phone) contactBits.push(`Telp: ${v.phone}`);
+      if (v.hotline) contactBits.push(`Hotline: ${v.hotline}`);
+      if (v.fax) contactBits.push(`Fax: ${v.fax}`);
+      if (contactBits.length) parts.push(contactBits.join(' | '));
+
+      const body = parts.join(' — ').replace(/\s{2,}/g, ' ').trim();
+      if (body) lines.push(`- ${label}: ${body}`);
+    };
+
+    fmt('Denpasar/Renon', loc.denpasar);
+    fmt('Jimbaran', loc.jimbaran);
+    fmt('Abiansemal', loc.abiansemal);
+
+    const extras = [];
+    if (loc.website) extras.push(`Website: ${loc.website}`);
+    if (loc.email) extras.push(`Email: ${loc.email}`);
+    if (extras.length) {
+      lines.push('', ...extras);
+    }
+
+    const hasCampusLine = lines.some(l => /^-\s+/.test(l));
+    return hasCampusLine ? lines.join('\n').trim() : '';
   }
 
   // Idempotency guard: prevent double-processing the same inbound WA message.
@@ -4831,6 +4977,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (keywordReply) {
         await sendBotMessage(chatId, keywordReply);
         return res.send({ ok: true, source: 'keyword_rules' });
+      }
+    }
+
+    // Fast-path: answer campus location deterministically from bundled training.
+    // This avoids slow OpenAI/web calls and works well with BOT_REPLY_TIMEOUT_MS hard mode.
+    if (HAS_BUNDLED_RAG_INDEX && isCampusLocationQuestion(text)) {
+      const loc = extractCampusLocationsFromBundledIndex();
+      const msg = buildCampusLocationsMessage(loc);
+      if (msg) {
+        await sendBotMessage(chatId, msg);
+        return res.send({ ok: true, source: 'campus_location_fast' });
       }
     }
 

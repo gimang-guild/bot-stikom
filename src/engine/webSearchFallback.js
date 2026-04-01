@@ -437,7 +437,8 @@ function detectIntent(question) {
   const q = String(question || '').toLowerCase();
   if (!q) return null;
 
-  if (/\b(alamat|lokasi|di\s+mana|maps|google\s*maps|rute|arah)\b/i.test(q)) return 'location';
+  // Indonesian users commonly type "dimana" (no space). Treat both "di mana" and "dimana" as location intent.
+  if (/\b(alamat|lokasi|di\s*mana|maps|google\s*maps|rute|arah)\b/i.test(q)) return 'location';
   if (/\b(kontak|hubungi|contact|cs|telepon|telp|nomor)\b/i.test(q)) return 'contact';
   if (/\b(email|e-mail)\b/i.test(q)) return 'email';
   if (/\b(telepon|telp|nomor|whatsapp|wa\b)\b/i.test(q)) return 'phone';
