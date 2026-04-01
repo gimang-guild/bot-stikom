@@ -1303,11 +1303,16 @@ module.exports = function (provider) {
     const hasAskVerb = /\b(bertanya|tanya|nanya)\b/i.test(t);
     if (!hasAskVerb) return null;
 
-    const hasPermissionCue = /\b(apakah\s+boleh|bolehkah|boleh)\b/i.test(t);
+    const hasPermissionCue =
+      /\b(apakah\s+boleh|bolehkah|boleh)\b/i.test(t) ||
+      /\bapakah\s+(?:saya|kami|aku)\s+boleh\b/i.test(t);
     if (!hasPermissionCue) return null;
 
     // Must look like a permission question (often ends with ? or starts with "apakah/bolehkah/boleh").
-    const looksLikePermission = /\?$/.test(t) || /^\s*(apakah\s+boleh|bolehkah|boleh)\b/i.test(t);
+    const looksLikePermission =
+      /\?$/.test(t) ||
+      /^\s*(apakah\s+boleh|bolehkah|boleh)\b/i.test(t) ||
+      /^\s*apakah\s+(?:saya|kami|aku)\s+boleh\b/i.test(t);
     if (!looksLikePermission) return null;
 
     // Extract optional topic after "mengenai/tentang/soal" or after the ask verb.
@@ -1328,6 +1333,28 @@ module.exports = function (provider) {
     }
 
     return { topic };
+  }
+
+  function isDkvProgramQuestion(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    const t = raw.toLowerCase();
+
+    // Cover common spellings:
+    // - desain / disain
+    // - komunikasi visual / komvis
+    // - DKV
+    const mentionsDkv =
+      /(\bdkv\b)/i.test(raw) ||
+      /(de[s]?ain|disain)\s+komunikasi\s+visual/i.test(t) ||
+      /desain\s+komunikasi\s+visual/i.test(t) ||
+      /design\s+communication\s+visual/i.test(t);
+    if (!mentionsDkv) return false;
+
+    // Ensure it's actually about program availability/study program.
+    const asksAvailability = /(tersedia|ada|buka|dibuka|apakah\s+ada|apakah\s+tersedia)/i.test(t);
+    const mentionsProdi = /(program\s+studi|prodi|jurusan)/i.test(t);
+    return asksAvailability || mentionsProdi;
   }
 
   function isShortContinueRequest(text) {
@@ -4572,6 +4599,16 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
       await sendBotMessage(chatId, msg);
       return res.send({ ok: true, source: 'permission_to_ask' });
+    }
+
+    // Deterministic answer for DKV availability (per requirement).
+    if (isDkvProgramQuestion(text)) {
+      await sendBotMessage(
+        chatId,
+        'Ya, tersedia kak. Program studi Desain Komunikasi Visual (DKV) tersedia di ITB STIKOM Bali, dan untuk prodi ini bekerja sama dengan Universitas Teknologi Bandung (UTB).\n\n' +
+          'Kakak mau tanya info yang mana? (biaya / jadwal PMB / syarat & dokumen / kontak PMB)'
+      );
+      return res.send({ ok: true, source: 'dkv_available' });
     }
 
     // FSM first (menu / structured flows)

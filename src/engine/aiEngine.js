@@ -112,7 +112,10 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
       return {
         success: false,
         error: err.message,
-        reply: 'Maaf, ada error saat memproses pesan Anda. Coba lagi nanti.'
+        reply:
+          'Maaf kak, sistem kami sedang kendala sehingga pesan tadi belum terbaca dengan benar.\n' +
+          'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
+          'Kalau masih sama, balas: ADMIN agar dibantu human agent.'
       };
     }
   }
@@ -183,7 +186,10 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
       return {
         success: false,
         error: err.message,
-        reply: 'Maaf, ada error saat memproses pertanyaan ini. Coba lagi nanti.'
+        reply:
+          'Maaf kak, sistem kami sedang kendala sehingga pesan tadi belum terbaca dengan benar.\n' +
+          'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
+          'Kalau masih sama, balas: ADMIN agar dibantu human agent.'
       };
     }
   }

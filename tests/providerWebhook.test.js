@@ -135,6 +135,34 @@ describe('Provider webhook', () => {
     expect(sentText).toMatch(/tanyakan|pertanyaan|tanya/i);
   });
 
+  test('permission-to-ask phrasing "Apakah saya boleh ..." is handled (no AI error copy)', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Apakah saya boleh nanya sesuatu tentang STIKOM?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('permission_to_ask');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Boleh/i);
+    expect(sentText).not.toMatch(/coba lagi nanti/i);
+  });
+
+  test('DKV availability question is answered (mentions UTB collaboration)', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Apakah tersedia program studi Disain Komunikasi Visual?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('dkv_available');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Desain\s+Komunikasi\s+Visual|Komunikasi\s+Visual|DKV/i);
+    expect(sentText).toMatch(/UTB|Universitas\s+Teknologi\s+Bandung/i);
+  });
+
   test('when RAG has no answer (training exists), fallback asks user to repeat/rephrase', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
