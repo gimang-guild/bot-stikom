@@ -168,19 +168,19 @@ function extractDualDegreeProgramsFromIndex() {
   if (found.utb) {
     programs.push({
       key: 'utb',
-      line: 'Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB)'
+      line: 'Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) — Prodi: Bisnis Digital'
     });
   }
   if (found.dnui) {
     programs.push({
       key: 'dnui',
-      line: 'Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China'
+      line: 'Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China — Prodi: Bisnis Digital'
     });
   }
   if (found.help) {
     programs.push({
       key: 'help',
-      line: 'Dual Degree (International Class) dengan HELP University, Malaysia'
+      line: 'Dual Degree (International Class) dengan HELP University, Malaysia — Prodi: Sistem Informasi'
     });
   }
 

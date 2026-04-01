@@ -357,9 +357,9 @@ module.exports = function (provider) {
       const hasDnui = /(\bDNUI\b|dalian\s+neusoft)/i.test(raw) && /dual\s*degree/i.test(raw);
       const hasHelp = /help\s+university/i.test(raw) && /dual\s*degree/i.test(raw);
 
-      if (hasUtb) add('Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB)');
-      if (hasDnui) add('Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China');
-      if (hasHelp) add('Dual Degree (International Class) dengan HELP University, Malaysia');
+      if (hasUtb) add('Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) — Prodi: Bisnis Digital');
+      if (hasDnui) add('Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China — Prodi: Bisnis Digital');
+      if (hasHelp) add('Dual Degree (International Class) dengan HELP University, Malaysia — Prodi: Sistem Informasi');
 
       cachedDualDegreeList = out.length ? out : null;
       cachedDualDegreeListMtimeMs = mtimeMs;
