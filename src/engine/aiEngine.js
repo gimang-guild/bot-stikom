@@ -1,9 +1,9 @@
 const { OpenAI } = require('openai');
 const logger = require('../logger');
 
-// AI Reply Engine menggunakan OpenAI GPT-4 Mini
+// AI Reply Engine menggunakan model OpenAI (default: gpt-5.2)
 class AIReplyEngine {
-  constructor(apiKey, model = 'gpt-4-mini', options = {}) {
+  constructor(apiKey, model = 'gpt-5.2', options = {}) {
     this.apiKey = apiKey;
     this.model = model;
 
