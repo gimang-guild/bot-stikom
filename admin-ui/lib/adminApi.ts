@@ -33,6 +33,57 @@ export class AdminApiError extends Error {
   }
 }
 
+export async function adminFetchRaw(
+  path: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const token = getAdminToken();
+  const apiBase = getAdminApiBase();
+
+  const headers = new Headers(init.headers || undefined);
+  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
+
+  const url = (() => {
+    if (!apiBase) return path;
+    if (/^https?:\/\//i.test(path)) return path;
+    const p = path.startsWith('/') ? path : `/${path}`;
+    return `${apiBase}${p}`;
+  })();
+
+  const res = await fetch(url, {
+    ...init,
+    headers,
+  });
+
+  if (!res.ok) {
+    if (res.status === 401 && typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem('admin_token');
+      } catch {
+        // ignore
+      }
+      try {
+        if (!window.location.pathname.startsWith('/login')) {
+          window.location.href = '/login';
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    let bodyText: string | undefined;
+    try {
+      bodyText = await res.text();
+    } catch {
+      // ignore
+    }
+
+    throw new AdminApiError(`Request failed: ${res.status} ${res.statusText}`, res.status, bodyText);
+  }
+
+  return res;
+}
+
 export async function adminFetchJson<T = JsonValue>(
   path: string,
   init: RequestInit = {}

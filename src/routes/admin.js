@@ -66,6 +66,11 @@ module.exports = function (provider) {
     return r === 'admin' || r === 'superadmin';
   }
 
+  function isSuperAdminRole(role) {
+    const r = String(role || '').toLowerCase();
+    return r === 'superadmin';
+  }
+
   function isMarketingRole(role) {
     const r = String(role || '').toLowerCase();
     return r === 'marketing';
@@ -1146,6 +1151,9 @@ router.post(
 
       const uploaderId = await resolveUploaderId(req);
 
+      const uploaderRole = req.user && req.user.role ? String(req.user.role) : null;
+      const uploaderDivisionKey = roleToDivisionKey(uploaderRole);
+
       // Move file into uploads/validation/ for easier management
       const projectRoot = path.join(__dirname, '..', '..');
       const validationDir = path.join(projectRoot, 'uploads', 'validation');
@@ -1159,12 +1167,20 @@ router.post(
         // If move fails, keep original path
       }
 
+      const storedUnder = uploadedPath && uploadedPath.includes(path.join('uploads', 'validation'))
+        ? 'uploads/validation'
+        : (uploadedPath && uploadedPath.includes(path.join('uploads')) ? 'uploads' : null);
+
       await logAdminAction(req, 'upload_validation_file', 'ValidationFile', {
         originalname: req.uploadInfo.originalname,
         filename: req.uploadInfo.filename,
         size: req.uploadInfo.size,
         mimetype: req.uploadInfo.mimetype,
         uploadedById: uploaderId,
+        uploadedByUsername: req.user && req.user.username ? String(req.user.username) : null,
+        uploadedByRole: uploaderRole,
+        divisionKey: uploaderDivisionKey,
+        storedUnder,
       });
 
       res.status(201).send({
@@ -1182,6 +1198,163 @@ router.post(
     }
   }
 );
+
+  function isSafeStoredFilename(input) {
+    const s = String(input || '').trim();
+    if (!s) return false;
+    if (s.includes('..')) return false;
+    if (s.includes('/') || s.includes('\\')) return false;
+    if (path.basename(s) !== s) return false;
+    return s.length <= 255;
+  }
+
+  function sanitizeDownloadName(input) {
+    const s = String(input || '').trim();
+    if (!s) return null;
+    return s
+      .replace(/\\/g, '')
+      .replace(/\//g, '')
+      .replace(/\.\./g, '')
+      .replace(/[<>:"|?*\x00-\x1f]/g, '')
+      .substring(0, 255);
+  }
+
+  async function resolveValidationFilePath(storedAs) {
+    if (!isSafeStoredFilename(storedAs)) return null;
+    const projectRoot = path.join(__dirname, '..', '..');
+    const candidates = [
+      path.join(projectRoot, 'uploads', 'validation', storedAs),
+      path.join(projectRoot, 'uploads', storedAs),
+    ];
+
+    for (const p of candidates) {
+      try {
+        await fs.stat(p);
+        return p;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  // Super Admin: list uploaded validation files (sourced from audit logs)
+  router.get('/training/validation', async (req, res, next) => {
+    try {
+      const role = req.user && req.user.role ? String(req.user.role) : null;
+      if (!isSuperAdminRole(role)) {
+        return res.status(403).send({ error: 'Forbidden: only Super Admin can view validation files' });
+      }
+
+      const limitRaw = req.query && req.query.limit ? Number(req.query.limit) : 50;
+      const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(1, Math.floor(limitRaw)), 200) : 50;
+
+      const logs = await prisma.adminAuditLog.findMany({
+        where: { action: 'upload_validation_file' },
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+      });
+
+      const usernames = Array.from(
+        new Set(
+          logs
+            .map((l) => (l && l.username ? String(l.username) : ''))
+            .map((u) => u.trim())
+            .filter(Boolean)
+        )
+      );
+
+      const users = usernames.length
+        ? await prisma.adminUser.findMany({
+            where: { username: { in: usernames } },
+            select: { id: true, username: true, displayName: true, role: true },
+          })
+        : [];
+      const userByUsername = new Map(users.map((u) => [u.username, u]));
+
+      const items = await Promise.all(
+        logs.map(async (l) => {
+          const details = (l && l.details) ? l.details : null;
+          const originalname = details && typeof details.originalname === 'string' ? details.originalname : null;
+          const storedAs = details && typeof details.filename === 'string' ? details.filename : null;
+          const size = details && typeof details.size === 'number' ? details.size : null;
+          const mimetype = details && typeof details.mimetype === 'string' ? details.mimetype : null;
+
+          const uploaderUsername = l && l.username ? String(l.username) : null;
+          const uploader = uploaderUsername ? (userByUsername.get(uploaderUsername) || null) : null;
+          const uploaderRole = uploader && uploader.role ? String(uploader.role) : (details && typeof details.uploadedByRole === 'string' ? details.uploadedByRole : null);
+          const divisionKey = uploaderRole ? roleToDivisionKey(uploaderRole) : (details && typeof details.divisionKey === 'string' ? details.divisionKey : null);
+
+          let exists = false;
+          let storedUnder = details && typeof details.storedUnder === 'string' ? details.storedUnder : null;
+          if (storedAs && isSafeStoredFilename(storedAs)) {
+            const resolved = await resolveValidationFilePath(storedAs);
+            if (resolved) {
+              exists = true;
+              storedUnder = storedUnder || (resolved.includes(path.join('uploads', 'validation')) ? 'uploads/validation' : 'uploads');
+            }
+          }
+
+          return {
+            id: l.id,
+            createdAt: l.createdAt,
+            originalname,
+            storedAs,
+            size,
+            mimetype,
+            exists,
+            storedUnder,
+            uploader: uploader
+              ? {
+                  id: uploader.id,
+                  username: uploader.username,
+                  displayName: uploader.displayName || null,
+                  role: uploader.role || null,
+                  divisionKey,
+                }
+              : {
+                  id: null,
+                  username: uploaderUsername,
+                  displayName: null,
+                  role: uploaderRole,
+                  divisionKey,
+                },
+          };
+        })
+      );
+
+      res.send({ ok: true, items });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Super Admin: download a stored validation file
+  router.get('/training/validation/download/:storedAs', async (req, res, next) => {
+    try {
+      const role = req.user && req.user.role ? String(req.user.role) : null;
+      if (!isSuperAdminRole(role)) {
+        return res.status(403).send({ error: 'Forbidden: only Super Admin can download validation files' });
+      }
+
+      const storedAs = req.params && req.params.storedAs ? String(req.params.storedAs) : '';
+      if (!isSafeStoredFilename(storedAs)) {
+        return res.status(400).send({ error: 'Invalid stored filename' });
+      }
+
+      const filePath = await resolveValidationFilePath(storedAs);
+      if (!filePath) {
+        return res.status(404).send({ error: 'File not found' });
+      }
+
+      const requestedName = req.query && typeof req.query.name === 'string' ? req.query.name : null;
+      const safeName = sanitizeDownloadName(requestedName) || storedAs;
+
+      res.download(filePath, safeName);
+    } catch (err) {
+      next(err);
+    }
+  });
 
 // Bulk upload: multiple files in one request
 // Field name: files

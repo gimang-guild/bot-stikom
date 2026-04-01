@@ -15,7 +15,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { AdminApiError, adminFetchJson } from '@/lib/adminApi'
+import { AdminApiError, adminFetchJson, adminFetchRaw } from '@/lib/adminApi'
 import { getAdminIdentity, getAdminToken } from '@/lib/adminIdentity'
 
 type TrainingItem = {
@@ -67,6 +67,23 @@ type TrainingPreviewResponse = {
   truncated?: boolean
 }
 
+type ValidationFileItem = {
+  id: string
+  createdAt?: string
+  originalname?: string | null
+  storedAs?: string | null
+  size?: number | null
+  mimetype?: string | null
+  exists?: boolean
+  uploader?: {
+    id?: string | null
+    username?: string | null
+    displayName?: string | null
+    role?: string | null
+    divisionKey?: string | null
+  } | null
+}
+
 function formatApiErrorText(input: unknown): string {
   const raw = input == null ? '' : String(input)
   const trimmed = raw.trim()
@@ -113,6 +130,11 @@ export default function TrainingDataPage() {
   const role = ident && ident.role ? String(ident.role) : null
   const canUpload = !!getAdminToken()
 
+  const isSuperAdmin = useMemo(() => {
+    const r = String(role || '').toLowerCase().trim()
+    return r === 'superadmin'
+  }, [role])
+
   const canManageValidationFlag = useMemo(() => {
     const r = String(role || '').toLowerCase().trim()
     return r === 'admin' || r === 'superadmin' || r === 'marketing'
@@ -124,6 +146,11 @@ export default function TrainingDataPage() {
   const [isValidationUploading, setIsValidationUploading] = useState(false)
   const [validationUploadError, setValidationUploadError] = useState<string | null>(null)
   const [lastValidationUpload, setLastValidationUpload] = useState<{ filename: string; storedAs?: string } | null>(null)
+
+  const [validationFiles, setValidationFiles] = useState<ValidationFileItem[] | null>(null)
+  const [validationFilesError, setValidationFilesError] = useState<string | null>(null)
+  const [isValidationFilesLoading, setIsValidationFilesLoading] = useState(false)
+  const [downloadingStoredAs, setDownloadingStoredAs] = useState<string | null>(null)
 
   const [ragQuestion, setRagQuestion] = useState('')
   const [ragResult, setRagResult] = useState<any>(null)
@@ -167,6 +194,62 @@ export default function TrainingDataPage() {
       cancelled = true
     }
   }, [])
+
+  async function loadValidationFiles() {
+    if (!getAdminToken()) return
+    if (!isSuperAdmin) return
+
+    setIsValidationFilesLoading(true)
+    setValidationFilesError(null)
+    try {
+      const res = await adminFetchJson<{ ok?: boolean; items?: ValidationFileItem[] }>('/admin/training/validation?limit=100')
+      const list = Array.isArray(res?.items) ? res.items : []
+      setValidationFiles(list)
+    } catch (e: any) {
+      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Failed to load validation files')
+      setValidationFiles([])
+      setValidationFilesError(formatApiErrorText(msg))
+    } finally {
+      setIsValidationFilesLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void loadValidationFiles()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSuperAdmin])
+
+  async function downloadValidationFile(item: ValidationFileItem) {
+    const storedAs = item && item.storedAs ? String(item.storedAs) : ''
+    if (!storedAs) return
+    const name = item && item.originalname ? String(item.originalname) : storedAs
+
+    setDownloadingStoredAs(storedAs)
+    try {
+      const url = `/admin/training/validation/download/${encodeURIComponent(storedAs)}?name=${encodeURIComponent(name)}`
+      const res = await adminFetchRaw(url, { method: 'GET' })
+      const blob = await res.blob()
+      const objectUrl = URL.createObjectURL(blob)
+
+      const a = document.createElement('a')
+      a.href = objectUrl
+      a.download = name
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+
+      try {
+        URL.revokeObjectURL(objectUrl)
+      } catch {
+        // ignore
+      }
+    } catch (e: any) {
+      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Download failed')
+      setValidationFilesError(formatApiErrorText(msg))
+    } finally {
+      setDownloadingStoredAs(null)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -525,7 +608,7 @@ export default function TrainingDataPage() {
                 <div>
                   <p className="text-sm font-medium">Validation upload</p>
                   <p className="text-xs text-muted-foreground">
-                    (Coming soon) Upload untuk kebutuhan validasi internal.
+                    Upload file untuk kebutuhan validasi internal.
                   </p>
                 </div>
               </div>
@@ -562,8 +645,87 @@ export default function TrainingDataPage() {
             </p>
           ) : null}
 
+          {isSuperAdmin ? (
+            <div className="mt-6">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm font-medium">Validation files (Super Admin)</p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void loadValidationFiles()}
+                  disabled={isValidationFilesLoading}
+                >
+                  {isValidationFilesLoading ? 'Loading...' : 'Refresh'}
+                </Button>
+              </div>
+
+              <div className="mt-3 rounded-lg border border-border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Uploaded At</TableHead>
+                      <TableHead>File</TableHead>
+                      <TableHead>Uploader</TableHead>
+                      <TableHead>Role/Division</TableHead>
+                      <TableHead className="text-right">Action</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(validationFiles || []).length ? (
+                      (validationFiles || []).map((vf) => {
+                        const uploadedAt = vf && vf.createdAt ? new Date(vf.createdAt).toLocaleString() : '-'
+                        const uploaderName = vf?.uploader?.displayName || vf?.uploader?.username || '-'
+                        const uploaderRole = vf?.uploader?.role ? String(vf.uploader.role) : '-'
+                        const uploaderDivision = vf?.uploader?.divisionKey ? String(vf.uploader.divisionKey) : '-'
+                        const originalname = vf?.originalname ? String(vf.originalname) : (vf?.storedAs ? String(vf.storedAs) : '-')
+                        const exists = typeof vf?.exists === 'boolean' ? vf.exists : true
+                        const storedAs = vf?.storedAs ? String(vf.storedAs) : ''
+
+                        return (
+                          <TableRow key={vf.id}>
+                            <TableCell className="text-xs text-muted-foreground">{uploadedAt}</TableCell>
+                            <TableCell>
+                              <div className="flex items-center gap-2">
+                                <span className="text-sm font-medium">{originalname}</span>
+                                {!exists ? (
+                                  <Badge variant="secondary">missing</Badge>
+                                ) : null}
+                              </div>
+                            </TableCell>
+                            <TableCell className="text-sm">{uploaderName}</TableCell>
+                            <TableCell className="text-xs text-muted-foreground">{uploaderRole} / {uploaderDivision}</TableCell>
+                            <TableCell className="text-right">
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => void downloadValidationFile(vf)}
+                                disabled={!storedAs || !exists || downloadingStoredAs === storedAs}
+                              >
+                                {downloadingStoredAs === storedAs ? 'Downloading...' : 'Download'}
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                        )
+                      })
+                    ) : (
+                      <TableRow>
+                        <TableCell colSpan={5} className="text-sm text-muted-foreground">
+                          {isValidationFilesLoading ? 'Loading...' : 'Belum ada validation file yang diupload.'}
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          ) : null}
+
           {validationUploadError ? (
             <p className="mt-3 text-sm text-destructive whitespace-pre-wrap">{validationUploadError}</p>
+          ) : null}
+
+          {validationFilesError ? (
+            <p className="mt-3 text-sm text-destructive whitespace-pre-wrap">{validationFilesError}</p>
           ) : null}
 
           {validationFlagError ? (

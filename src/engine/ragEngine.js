@@ -2836,6 +2836,18 @@ async function query(question, topK = 3, options = null) {
     const aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, ragModel, { timeoutMs: ragTimeoutMs });
     const aiResult = await aiEngine.getRagAnswer(questionForAnswer, context);
 
+    // If the AI call failed, propagate as a failure so upstream can apply a consistent
+    // WhatsApp-friendly recovery message (ask user to repeat/rephrase).
+    if (!aiResult || aiResult.success === false) {
+      return {
+        success: false,
+        answer: null,
+        source: 'rag-ai-error',
+        contexts: top,
+        error: aiResult && aiResult.error ? aiResult.error : 'AI engine failed'
+      };
+    }
+
     // Tambahkan catatan gelombang jika relevan agar user tahu ada gelombang apa saja
     let finalAnswer = aiResult.reply || '';
 

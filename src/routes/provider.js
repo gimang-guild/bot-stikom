@@ -1286,6 +1286,50 @@ module.exports = function (provider) {
     return /^(ya|y|iya|iy|ok|oke|okay|sip|siap|boleh|mau|lanjut|lanjutkan|ya kak|iya kak|ok kak|oke kak|ya boleh|iya boleh|ya boleh kak|iya boleh kak)$/i.test(t);
   }
 
+  function parsePermissionToAskIntent(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+
+    const t = raw
+      .toLowerCase()
+      .replace(/\u200B/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    // Target: questions like
+    // - "apakah boleh bertanya mengenai ITB STIKOM BALI?"
+    // - "boleh tanya tentang biaya pendaftaran?"
+    // Keep conservative so we don't hijack normal requests like "boleh jelaskan ...".
+    const hasAskVerb = /\b(bertanya|tanya|nanya)\b/i.test(t);
+    if (!hasAskVerb) return null;
+
+    const hasPermissionCue = /\b(apakah\s+boleh|bolehkah|boleh)\b/i.test(t);
+    if (!hasPermissionCue) return null;
+
+    // Must look like a permission question (often ends with ? or starts with "apakah/bolehkah/boleh").
+    const looksLikePermission = /\?$/.test(t) || /^\s*(apakah\s+boleh|bolehkah|boleh)\b/i.test(t);
+    if (!looksLikePermission) return null;
+
+    // Extract optional topic after "mengenai/tentang/soal" or after the ask verb.
+    let topic = null;
+    const m1 = /\b(?:mengenai|tentang|soal)\b\s+(.+)$/i.exec(raw);
+    if (m1 && m1[1]) topic = String(m1[1]).trim();
+    if (!topic) {
+      const m2 = /\b(?:bertanya|tanya|nanya)\b\s+(?:tentang|mengenai|soal)?\s*(.+)$/i.exec(raw);
+      if (m2 && m2[1]) topic = String(m2[1]).trim();
+    }
+
+    if (topic) {
+      topic = topic.replace(/[\s?.!,]+$/g, '').trim();
+      // If topic is basically just the campus name, treat as no specific topic.
+      const tl = topic.toLowerCase();
+      if (/^(itb\s*stikom\s*bali|stikom\s*bali|itb\s*stikom|stikom)$/i.test(tl)) topic = null;
+      if (topic && topic.length > 140) topic = topic.slice(0, 140) + '…';
+    }
+
+    return { topic };
+  }
+
   function isShortContinueRequest(text) {
     const t = String(text || '').trim().toLowerCase();
     if (!t) return false;
@@ -4510,6 +4554,26 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
     }
 
+    // Permission-to-ask intent: answer "Boleh" and invite the user to ask.
+    // Example: "apakah boleh bertanya mengenai ITB STIKOM BALI?"
+    const permissionIntent = parsePermissionToAskIntent(text);
+    if (permissionIntent) {
+      const topic = permissionIntent.topic;
+      const msg = topic
+        ? (
+          'Boleh, kak.\n' +
+          `Tentang ${topic}, kakak mau tanyakan apa ya?` +
+          '\n\nKalau bisa, tulis pertanyaannya lebih spesifik (mis. prodi, gelombang, atau detail yang dicari) biar saya jawab tepat.'
+        )
+        : (
+          'Boleh, kak. Silakan tanyakan apa yang ingin kakak ketahui tentang ITB STIKOM Bali ya.\n' +
+          'Kalau bisa, tulis pertanyaannya lebih spesifik (mis. PMB/biaya/prodi/jadwal/lokasi/kontak).'
+        );
+
+      await sendBotMessage(chatId, msg);
+      return res.send({ ok: true, source: 'permission_to_ask' });
+    }
+
     // FSM first (menu / structured flows)
     const fsmReply = await handleFSM(chatId, text);
     if (fsmReply) {
@@ -5118,13 +5182,27 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // Fallback jika tidak ada data training atau RAG tidak menemukan jawaban
     const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
-    const defaultFallback = 'Maaf, saya hanya bisa menjawab pertanyaan seputar informasi STIKOM Bali dan data yang sudah dimasukkan ke sistem. Untuk pertanyaan di luar itu, silakan hubungi admin kampus secara langsung.';
+    const repeatHint = 'Boleh tolong ulangi pertanyaannya dengan sedikit lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)';
+    const adminHint = 'Kalau mau dibantu admin/human agent, balas: ADMIN.';
+    const defaultFallback = (
+      'Maaf kak, saya belum bisa menjawab pertanyaan itu.\n' +
+      repeatHint + '\n' +
+      adminHint
+    );
 
-    if (fallback && fallback.value) {
-      await sendBotMessage(chatId, fallback.value || defaultFallback);
-    } else {
-      await sendBotMessage(chatId, defaultFallback);
+    const baseFallback = (fallback && fallback.value) ? String(fallback.value || '').trim() : '';
+    let out = baseFallback || defaultFallback;
+
+    // Ensure recovery instruction is always present.
+    const outLower = out.toLowerCase();
+    if (!/(ulang|kirim\s+ulang|tulis\s+ulang)/i.test(outLower)) {
+      out = out.trim() + '\n\n' + repeatHint;
     }
+    if (!/\badmin\b/i.test(outLower)) {
+      out = out.trim() + '\n' + adminHint;
+    }
+
+    await sendBotMessage(chatId, out);
 
     res.send({ ok: true, ragUsed: false, source: 'fallback' });
     } catch (err) {
