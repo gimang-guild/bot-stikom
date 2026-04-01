@@ -1194,6 +1194,8 @@ describe('Provider webhook', () => {
     'siang min',
     'malem kak',
     'selamat malem kak',
+    'halo selamat pagi',
+    'halo selamat pagi kak',
     'met pagi',
     'met siang kak',
     'halo pak',
@@ -1215,7 +1217,11 @@ describe('Provider webhook', () => {
     expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
   });
 
-  test('pure greeting restarts session and re-sends welcome even if previously welcomed', async () => {
+  test.each([
+    'Halo',
+    'Halo selamat pagi',
+    'Halo selamat pagi kak'
+  ])('pure greeting "%s" restarts session and re-sends welcome even if previously welcomed', async (msg) => {
     prisma.setting.findUnique
       .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
       .mockResolvedValueOnce(null);
@@ -1236,7 +1242,7 @@ describe('Provider webhook', () => {
 
     const res = await request(app)
       .post('/provider/webhook')
-      .send({ chatId: 'user1', text: 'Halo' });
+      .send({ chatId: 'user1', text: msg });
 
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
@@ -1288,6 +1294,27 @@ describe('Provider webhook', () => {
     expect(res.body.source).not.toBe('welcome_restart');
     const sentWelcome = provider.sendMessage.mock.calls.some((c) => c[1] === 'WELCOME_MENU');
     expect(sentWelcome).toBe(true);
+  });
+
+  test('greeting-only (no welcome setting) is answered with a prompt (no RAG)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Halo selamat pagi' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('greeting');
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/selamat\s+pagi|halo/i);
+    expect(sentText).toMatch(/tanya|tanyakan|pertanyaan/i);
   });
 
   test('follow-up "boleh, coba hitung" sums butir 1-4 deterministically (no RPL/SKS clarifier)', async () => {

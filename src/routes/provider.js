@@ -1276,7 +1276,95 @@ module.exports = function (provider) {
       if (rr.length === 2 && /^(pagi|siang|sore|malam|malem)$/.test(rr[0]) && allowTail.has(rr[1])) return true;
     }
 
+    // Combined greeting-only messages like "halo selamat pagi" / "selamat pagi halo" (+ optional addressee).
+    // Keep strict: every word must belong to a greeting segment so we don't hijack
+    // messages like "halo mau tanya biaya".
+    const wordsAll = t.split(' ').filter(Boolean);
+    if (wordsAll.length >= 2 && wordsAll.length <= 6) {
+      let words = wordsAll;
+      const last = words[words.length - 1];
+      if (last && allowTail.has(last)) words = words.slice(0, -1);
+
+      const isStandaloneGreetingWord = (w) => {
+        if (!w) return false;
+        if (/^hal+o+$/.test(w)) return true;
+        if (w === 'hai' || w === 'hi' || w === 'hello' || w === 'assalamualaikum' || w === 'salam') return true;
+        if (w === 'pagi' || w === 'pgi' || w === 'pg' || w === 'siang' || w === 'siank' || w === 'sore' || w === 'malam' || w === 'mlm' || w === 'malem') return true;
+        return false;
+      };
+
+      const isSelamatTime = (w) => /^(pagi+|siang+|sang|sore+|malam+|malem+)$/.test(w);
+
+      if (words.length >= 2) {
+        let i = 0;
+        let ok = true;
+        while (i < words.length) {
+          const w = words[i];
+
+          if (/^hal+o+$/.test(w)) {
+            i += 1;
+            continue;
+          }
+
+          if (w === 'selamat' && (i + 1) < words.length && isSelamatTime(words[i + 1])) {
+            i += 2;
+            continue;
+          }
+
+          if (w === 'met' && (i + 1) < words.length && /^(pagi|siang|sore|malam|malem)$/.test(words[i + 1])) {
+            i += 2;
+            continue;
+          }
+
+          if (w === 'assalamu' && (i + 1) < words.length && words[i + 1] === 'alaikum') {
+            i += 2;
+            continue;
+          }
+
+          if (isStandaloneGreetingWord(w)) {
+            i += 1;
+            continue;
+          }
+
+          ok = false;
+          break;
+        }
+
+        if (ok) return true;
+      }
+    }
+
     return false;
+  }
+
+  function buildGreetingReply(text) {
+    const t = String(text || '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toLowerCase();
+
+    const isIslamic = /\bassalamualaikum\b/.test(t) || /\bassalamu\s+alaikum\b/.test(t);
+    const hasHaloWord = /\b(halo|hai|hi|hello)\b/.test(t) || /\bhal+o+\b/.test(t);
+
+    let time = null;
+    if (/\b(pagi|pgi|pg)\b/.test(t)) time = 'pagi';
+    else if (/\b(siang|siank|sang)\b/.test(t)) time = 'siang';
+    else if (/\b(sore)\b/.test(t)) time = 'sore';
+    else if (/\b(malam|mlm|malem)\b/.test(t)) time = 'malam';
+
+    let opening;
+    if (isIslamic) opening = "Wa'alaikumsalam, kak.";
+    else if (time && hasHaloWord) opening = `Halo, kak. Selamat ${time}.`;
+    else if (time) opening = `Selamat ${time}, kak.`;
+    else opening = 'Halo, kak.';
+
+    return (
+      opening +
+      '\n' +
+      'Silakan tanyakan apa yang ingin kakak ketahui tentang ITB STIKOM Bali ya.\n' +
+      'Contoh: PMB, biaya, program studi, jadwal, lokasi kampus, atau kontak PMB.'
+    );
   }
 
   function isShortAffirmation(text) {
@@ -4579,6 +4667,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         await sendBotMessage(chatId, 'Siap, kak. Terima kasih ya. Kalau ada pertanyaan lain, silakan chat lagi kapan saja.');
         return res.send({ ok: true, source: 'ack_only' });
       }
+    }
+
+    // Greeting-only intent: avoid falling into RAG/fallback for salutations like
+    // "halo", "pagi kak", "halo selamat pagi" when no welcome menu is configured.
+    if (isPureGreetingRestart(text)) {
+      await sendBotMessage(chatId, buildGreetingReply(text));
+      return res.send({ ok: true, source: 'greeting' });
     }
 
     // Permission-to-ask intent: answer "Boleh" and invite the user to ask.
