@@ -210,6 +210,23 @@ module.exports = function (provider) {
     return false;
   }
 
+  function isAdmissionScheduleQuestion(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+
+    const hasScheduleWord = /(jadwal|kalender|masa\s+pendaftaran|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|deadline|batas\s+waktu|penutupan|sampai\s+kapan)/i.test(t);
+    const mentionsWave = /\b(gelombang|gel\.?|gbg|khusus|sisipan)\b/i.test(t);
+    const mentionsAdmission = /(pmb|pendaftaran|penerimaan\s+mahasiswa\s+baru|mahasiswa\s+baru|registrasi)/i.test(t);
+
+    // Typical schedule questions (jadwal pmb / jadwal pendaftaran / testing / pengumuman)
+    if (hasScheduleWord && (mentionsAdmission || mentionsWave)) return true;
+
+    // Also accept phrasing like "gelombang pendaftaran" even if they don't say "jadwal".
+    if (mentionsWave && /(pendaftaran|registrasi|testing|test\b|pengumuman|daftar\s+ulang)/i.test(t)) return true;
+
+    return false;
+  }
+
   let cachedProgramList = null;
   let cachedProgramListMtimeMs = 0;
   let cachedDualDegreeList = null;
@@ -218,6 +235,27 @@ module.exports = function (provider) {
   let cachedFeeBasicsMtimeMs = 0;
   let cachedCampusLocations = null;
   let cachedCampusLocationsMtimeMs = 0;
+  let cachedAdmissionCalendar = null;
+  let cachedAdmissionCalendarMtimeMs = 0;
+
+  function romanToIntUpTo12(rawRoman) {
+    const r = String(rawRoman || '').trim().toUpperCase();
+    const map = {
+      I: 1,
+      II: 2,
+      III: 3,
+      IV: 4,
+      V: 5,
+      VI: 6,
+      VII: 7,
+      VIII: 8,
+      IX: 9,
+      X: 10,
+      XI: 11,
+      XII: 12
+    };
+    return map[r] || null;
+  }
 
   function titleCaseWords(s) {
     return String(s || '')
@@ -625,6 +663,158 @@ module.exports = function (provider) {
     // Insert a space in some CamelCase OCR merges (best-effort)
     out = out.replace(/([a-z])([A-Z])/g, '$1 $2');
     return out;
+  }
+
+  function extractAdmissionCalendarFromBundledIndex() {
+    try {
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+      if (cachedAdmissionCalendar && cachedAdmissionCalendarMtimeMs === mtimeMs) return cachedAdmissionCalendar;
+
+      const raw = fs.readFileSync(p, 'utf-8');
+      if (!raw || raw.length < 1000) return null;
+
+      // Turn JSON-escaped newlines into real newlines so regex is easier.
+      const norm = raw.replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+
+      if (!/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(norm)) return null;
+      if (!/GELOMBANG\s*\|\s*MASA\s+PENDAFTARAN\s*\|\s*TESTING\s*\|\s*PENGUMUMAN/i.test(norm)) return null;
+
+      let academicYear = null;
+      const ayMatch = /TAHUN\s+AJARAN\s*([0-9]{4}\s*\/\s*[0-9]{4})/i.exec(norm);
+      if (ayMatch && ayMatch[1]) academicYear = String(ayMatch[1]).replace(/\s+/g, '').trim();
+
+      const canonicalizeWaveKey = (rawKey) => {
+        const s = String(rawKey || '').toUpperCase().replace(/\s{2,}/g, ' ').trim();
+        if (!s) return '';
+        if (s === 'KHUSUS') return 'KHUSUS';
+
+        const compact = s.replace(/\s+/g, '');
+        const sis = /^SISIPAN([0-9]{1,2})$/.exec(compact);
+        if (sis && sis[1]) return `SISIPAN ${sis[1]}`;
+
+        const romanLetter = /^([IVX]{1,6})([A-C])$/.exec(compact);
+        if (romanLetter) return `${romanLetter[1]} ${romanLetter[2]}`;
+
+        const spacedRomanLetter = /^([IVX]{1,6})\s+([A-C])$/.exec(s);
+        if (spacedRomanLetter) return `${spacedRomanLetter[1]} ${spacedRomanLetter[2]}`;
+
+        return s;
+      };
+
+      const normalizeRange = (s) => normalizeOcrSnippet(String(s || ''))
+        .replace(/\s*s\s*\/\s*d\s*/gi, ' s/d ')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+
+      const scoreRow = (row) => {
+        const joined = [row.masaPendaftaran, row.testing, row.pengumuman, row.registrasi]
+          .map(v => String(v || ''))
+          .join(' | ');
+        return joined.length;
+      };
+
+      // Match complete-ish calendar rows; require the last column to contain "s/d" to avoid cut-off captures.
+      const rowRegex = /(?:^|\n)\s*(KHUSUS|SISIPAN\s*[0-9]{1,2}|[IVX]{1,6}\s*[A-C])\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|\s*([^\n]*?s\s*\/\s*d[^\n]*)/gi;
+      const bestByKey = new Map();
+      let m;
+      while ((m = rowRegex.exec(norm)) !== null) {
+        const key = canonicalizeWaveKey(m[1]);
+        if (!key) continue;
+
+        const row = {
+          key,
+          masaPendaftaran: normalizeRange(m[2]),
+          testing: normalizeRange(m[3]),
+          pengumuman: normalizeRange(m[4]),
+          registrasi: normalizeRange(m[5])
+        };
+
+        if (!row.masaPendaftaran || !row.testing || !row.pengumuman || !row.registrasi) continue;
+
+        const prev = bestByKey.get(key);
+        if (!prev || scoreRow(row) > scoreRow(prev)) bestByKey.set(key, row);
+        if (rowRegex.lastIndex === m.index) rowRegex.lastIndex++;
+      }
+
+      const rows = Array.from(bestByKey.values());
+      if (!rows.length) return null;
+
+      const sortParts = (key) => {
+        const k = String(key || '').toUpperCase().trim();
+        if (k === 'KHUSUS') return { group: 0, base: 0, letter: '', num: 0, raw: k };
+
+        const sis = /^SISIPAN\s+([0-9]{1,2})$/.exec(k);
+        if (sis && sis[1]) return { group: 2, base: 0, letter: '', num: parseInt(sis[1], 10) || 0, raw: k };
+
+        const romanLetter = /^([IVX]{1,6})\s+([A-C])$/.exec(k);
+        if (romanLetter) {
+          const base = romanToIntUpTo12(romanLetter[1]) || 99;
+          return { group: 1, base, letter: romanLetter[2], num: 0, raw: k };
+        }
+
+        return { group: 9, base: 999, letter: k, num: 0, raw: k };
+      };
+
+      rows.sort((a, b) => {
+        const A = sortParts(a.key);
+        const B = sortParts(b.key);
+        if (A.group !== B.group) return A.group - B.group;
+        if (A.base !== B.base) return A.base - B.base;
+        if (A.letter !== B.letter) return A.letter.localeCompare(B.letter);
+        if (A.num !== B.num) return A.num - B.num;
+        return A.raw.localeCompare(B.raw);
+      });
+
+      cachedAdmissionCalendar = { academicYear, rows };
+      cachedAdmissionCalendarMtimeMs = mtimeMs;
+      return cachedAdmissionCalendar;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function buildAdmissionCalendarOverviewMessage(cal) {
+    if (!cal || !Array.isArray(cal.rows) || !cal.rows.length) return '';
+
+    const header = cal.academicYear
+      ? `Kalender pendaftaran PMB (TA ${cal.academicYear}):`
+      : 'Kalender pendaftaran PMB:';
+
+    const lines = [header, '', 'Masa pendaftaran per gelombang:'];
+    for (const r of cal.rows) {
+      const key = String(r.key || '').trim();
+      if (!key || !r.masaPendaftaran) continue;
+      const label = key === 'KHUSUS' ? 'Khusus' : key;
+      lines.push(`- ${label}: ${r.masaPendaftaran}`);
+    }
+
+    lines.push(
+      '',
+      'Kalau kakak mau detail (testing/pengumuman/registrasi ulang), sebutkan gelombangnya ya (contoh: "2 B" / "Gelombang II B" / "Khusus").'
+    );
+
+    const hasRows = lines.some(l => /^-\s+/.test(l));
+    return hasRows ? lines.join('\n').trim() : '';
+  }
+
+  function buildAdmissionCalendarWaveDetailMessage(row) {
+    if (!row || !row.key) return '';
+    const key = String(row.key || '').trim().toUpperCase();
+    const pretty = key === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${key}`;
+
+    const lines = [
+      `Jadwal ${pretty}:`,
+      '',
+      `- Masa pendaftaran: ${row.masaPendaftaran}`,
+      `- Testing: ${row.testing}`,
+      `- Pengumuman: ${row.pengumuman}`,
+      `- Masa registrasi ulang: ${row.registrasi}`,
+      '',
+      'Mau saya bantu cek jadwal gelombang lain? (contoh: II A / II C)'
+    ];
+    return lines.join('\n').trim();
   }
 
   function extractCampusLocationsFromBundledIndex() {
@@ -5040,6 +5230,128 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
 
       return res.send({ ok: true, source: 'program_list' });
+    }
+
+    // Fast-path: jadwal PMB/gelombang deterministically from bundled training.
+    // Keeps schedule queries responsive under BOT_REPLY_TIMEOUT_MS + hard mode.
+    if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
+      const cal = extractAdmissionCalendarFromBundledIndex();
+      if (cal && Array.isArray(cal.rows) && cal.rows.length) {
+        const trimmed = String(text || '').trim();
+
+        // Try to extract a specific wave if user explicitly mentions it.
+        let waveKey = null;
+        try {
+          const compact = trimmed.replace(/\s+/g, '');
+          const hasWaveWord = /\b(gelombang|gel\.?|gbg|khusus|sisipan)\b/i.test(trimmed);
+          const looksLikeBareKey = /^([0-9]{1,2}|[ivx]{1,6})[a-c]$/i.test(compact) ||
+            /^(khusus|sisipan[0-9]{1,2})$/i.test(compact.toLowerCase());
+          if (hasWaveWord || looksLikeBareKey) waveKey = parseScheduleWaveKey(trimmed);
+        } catch (e) {
+          waveKey = null;
+        }
+
+        const normKey = (k) => String(k || '').trim().toUpperCase().replace(/\s{2,}/g, ' ');
+        const findRow = (k) => {
+          const key = normKey(k);
+          if (!key) return null;
+          return cal.rows.find(r => normKey(r && r.key ? r.key : '') === key) || null;
+        };
+
+        const waveKeyNorm = waveKey ? normKey(waveKey) : null;
+        const isRomanOnly = waveKeyNorm && /^[IVX]{1,6}$/.test(waveKeyNorm);
+
+        // Case 1: user asked a specific wave (e.g., "gelombang II B" / "khusus").
+        if (waveKeyNorm && !isRomanOnly) {
+          const row = findRow(waveKeyNorm);
+          const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
+          if (msg) {
+            await sendBotMessage(chatId, msg);
+
+            // Best-effort: remember we're waiting for a schedule wave selection.
+            // The detail message typically invites the user to check another wave.
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (fast detail)');
+            }
+
+            return res.send({ ok: true, source: 'pmb_schedule_fast', wave: waveKeyNorm });
+          }
+        }
+
+        // Case 2: user asked a base wave only (e.g., "gelombang II") -> show the sub-waves.
+        if (waveKeyNorm && isRomanOnly) {
+          const base = waveKeyNorm;
+          const grouped = cal.rows.filter(r => normKey(r && r.key ? r.key : '').startsWith(`${base} `));
+          if (grouped.length) {
+            const lines = [`Untuk Gelombang ${base}, masa pendaftarannya terbagi jadi:`, ''];
+            for (const r of grouped) {
+              if (!r || !r.key || !r.masaPendaftaran) continue;
+              lines.push(`- ${String(r.key).trim()}: ${r.masaPendaftaran}`);
+            }
+
+            const choicesArr = grouped.map(r => String(r.key || '').trim()).filter(Boolean);
+            const choices =
+              choicesArr.length <= 1
+                ? (choicesArr[0] || '')
+                : `${choicesArr.slice(0, -1).join(', ')}, atau ${choicesArr[choicesArr.length - 1]}`;
+
+            if (choices) {
+              lines.push('', `Kakak mau cek detail yang mana? (Balas: ${choices})`);
+            } else {
+              lines.push('', 'Kakak mau cek detail gelombang yang mana? (Contoh: "2 B" / "II B").');
+            }
+
+            await sendBotMessage(chatId, lines.join('\n').trim());
+
+            // Best-effort: remember we're waiting for a schedule wave selection.
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (fast grouped)');
+            }
+
+            return res.send({ ok: true, source: 'pmb_schedule_fast_grouped', wave: base, choices: choicesArr });
+          }
+        }
+
+        // Case 3: schedule asked without specifying wave -> show overview and ask which wave.
+        const overview = buildAdmissionCalendarOverviewMessage(cal);
+        if (overview) {
+          await sendBotMessage(chatId, overview);
+
+          // Best-effort: remember we're waiting for a schedule wave selection.
+          try {
+            const currentState = session ? session.state : 'root';
+            const prevData = sessionData || {};
+            const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (fast overview)');
+          }
+
+          return res.send({ ok: true, source: 'pmb_schedule_fast_overview' });
+        }
+      }
     }
 
     // RAG-powered reply: gunakan data training sebagai sumber utama

@@ -254,7 +254,7 @@ describe('Provider webhook', () => {
     prisma.trainingData.count.mockResolvedValue(1);
 
     const rag = require('../src/engine/ragEngine');
-    rag.query.mockResolvedValue({ success: true, answer: 'JADWAL_OK', contexts: [] });
+    rag.query.mockClear();
 
     await request(app)
       .post('/provider/webhook')
@@ -262,8 +262,9 @@ describe('Provider webhook', () => {
       .expect(200);
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sentText).toContain('JADWAL_OK');
+    expect(sentText).toMatch(/Kalender\s+pendaftaran\s+PMB/i);
     expect(sentText).not.toMatch(/Maaf, saya hanya bisa menjawab/i);
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test('PMB submenu numeric reply works when last bot message contains Menu PMB', async () => {
@@ -288,7 +289,7 @@ describe('Provider webhook', () => {
     prisma.trainingData.count.mockResolvedValue(1);
 
     const rag = require('../src/engine/ragEngine');
-    rag.query.mockResolvedValue({ success: true, answer: 'JADWAL_OK', contexts: [] });
+    rag.query.mockClear();
 
     await request(app)
       .post('/provider/webhook')
@@ -296,8 +297,9 @@ describe('Provider webhook', () => {
       .expect(200);
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sentText).toContain('JADWAL_OK');
+    expect(sentText).toMatch(/Kalender\s+pendaftaran\s+PMB/i);
     expect(sentText).not.toMatch(/Maaf, saya hanya bisa menjawab/i);
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test('keyword rules short-circuit before RAG (starts_with match)', async () => {
@@ -1931,12 +1933,10 @@ describe('Provider webhook', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
-    expect(res.body.ragUsed).toBe(true);
-    expect(rag.query).toHaveBeenCalled();
-    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
-    expect(q).toMatch(/jadwal/);
+    expect(res.body.source).toMatch(/pmb_schedule_fast_/i);
+    expect(rag.query).not.toHaveBeenCalled();
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
-    expect(String(provider.sendMessage.mock.calls[0][1])).toContain('JADWAL_OK');
+    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/Kalender\s+pendaftaran\s+PMB/i);
   });
 
   test('menu 3 (Biaya Pendidikan): prompts for prodi and persists pendingMenuCost', async () => {
@@ -2198,12 +2198,7 @@ describe('Provider webhook', () => {
     });
 
     const rag = require('../src/engine/ragEngine');
-    rag.query.mockResolvedValueOnce({
-      success: true,
-      answer: 'JADWAL_GELOMBANG_OK',
-      source: 'rag-schedule-rule',
-      contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }]
-    });
+    rag.query.mockClear();
 
     const res = await request(app)
       .post('/provider/webhook')
@@ -2211,15 +2206,11 @@ describe('Provider webhook', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
-    expect(rag.query).toHaveBeenCalled();
-
-    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
-    expect(q).toContain('jadwal');
-    expect(q).toContain('gelombang');
-    expect(q).toContain('ii b');
-
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
-    expect(String(provider.sendMessage.mock.calls[0][1])).toMatch(/JADWAL\s*GELOMBANG\s*OK/i);
+    const msg = String(provider.sendMessage.mock.calls[0][1] || '');
+    expect(msg).toMatch(/Jadwal\s+Gelombang\s+II\s*B/i);
+    expect(msg).toMatch(/Masa\s+pendaftaran/i);
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test('schedule rule follow-up prompt persists pendingScheduleWave so reply like "1c" is understood', async () => {
@@ -2234,18 +2225,7 @@ describe('Provider webhook', () => {
     });
 
     const rag = require('../src/engine/ragEngine');
-    rag.query.mockResolvedValueOnce({
-      success: true,
-      answer:
-        'Jadwal Gelombang II B adalah:\n\n' +
-        '- Masa pendaftaran: ...\n' +
-        '- Testing: ...\n' +
-        '- Pengumuman: ...\n' +
-        '- Masa registrasi ulang: ...\n\n' +
-        'Mau saya bantu cek juga jadwal gelombang lain (misalnya II A atau II C)?',
-      source: 'rag-schedule-rule',
-      contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }]
-    });
+    rag.query.mockClear();
 
     await request(app)
       .post('/provider/webhook')
@@ -2258,6 +2238,9 @@ describe('Provider webhook', () => {
       .filter(Boolean);
     expect(upserts.some((d) => d.pendingScheduleWave && d.pendingScheduleWave.ts)).toBe(true);
 
+    // Should be deterministic (no RAG call).
+    expect(rag.query).not.toHaveBeenCalled();
+
     // Second message: user replies with compact arabic+letter.
     prisma.session.findUnique.mockResolvedValueOnce({
       chatId: 'user-wave2',
@@ -2265,17 +2248,17 @@ describe('Provider webhook', () => {
       data: { pendingScheduleWave: { ts: new Date().toISOString() }, messages: [] }
     });
 
-    rag.query.mockResolvedValueOnce({ success: true, answer: 'OK', source: 'rag-schedule-rule', contexts: [{ chunk: 'KALENDER PENDAFTARAN MAHASISWA BARU' }] });
+    rag.query.mockClear();
 
     await request(app)
       .post('/provider/webhook')
       .send({ chatId: 'user-wave2', text: '1c' })
       .expect(200);
 
-    const q = String(rag.query.mock.calls[1][0] || '').toLowerCase();
-    expect(q).toContain('jadwal');
-    expect(q).toContain('gelombang');
-    expect(q).toContain('i c');
+    expect(provider.sendMessage).toHaveBeenCalled();
+    const lastMsg = String(provider.sendMessage.mock.calls[provider.sendMessage.mock.calls.length - 1][1] || '');
+    expect(lastMsg).toMatch(/Jadwal\s+Gelombang\s+I\s*C/i);
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test('pendingScheduleWave does not hijack unrelated questions (e.g., alur pendaftaran)', async () => {

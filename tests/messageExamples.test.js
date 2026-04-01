@@ -118,8 +118,16 @@ describe('Message examples (real WA phrasing)', () => {
     const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
     expect(sentTexts.length).toBeGreaterThanOrEqual(2);
     expect(sentTexts[0]).toBe('WELCOME_MENU');
-    expect(sentTexts.join('\n')).toContain('MAIN_ANSWER');
-    expect(rag.query).toHaveBeenCalled();
+
+    const joined = sentTexts.join('\n');
+    // Schedule queries are handled deterministically from bundled training (fast-path)
+    if (/\bjadwal\b/i.test(msg) && /\b(gelombang|gel\.?|gbg)\b/i.test(msg)) {
+      expect(joined).toMatch(/Jadwal\s+Gelombang/i);
+      expect(rag.query).not.toHaveBeenCalled();
+    } else {
+      expect(joined).toContain('MAIN_ANSWER');
+      expect(rag.query).toHaveBeenCalled();
+    }
   });
 
   test('wave-list question uses wave-list answer (no guessing)', async () => {
@@ -148,8 +156,6 @@ describe('Message examples (real WA phrasing)', () => {
   test.each([
     'biaya daftar brp?',
     'biaya pendaftaran brp ya min?',
-    'jadwal pmb',
-    'jadwal pendaftaran sampai kapan?',
     'syarat pendaftaran apa aja?',
     'dokumen yang dibutuhin apa aja?',
     'kontak pmb dong',
@@ -175,6 +181,46 @@ describe('Message examples (real WA phrasing)', () => {
     expect(sentTexts[0]).toBe('WELCOME_MENU');
     expect(sentTexts.join('\n')).toContain(`RAG_ANSWER: ${msg}`);
     expect(rag.query).toHaveBeenCalled();
+  });
+
+  test.each([
+    'jadwal pmb',
+    'jadwal pendaftaran sampai kapan?',
+    'jadwal pendaftaran',
+    'jadwal gelombang 2b'
+  ])('schedule question "%s" -> welcome + deterministic calendar answer', async (msg) => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: `RAG_ANSWER: ${msg}`, source: 'rag', contexts: [] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: msg });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
+    expect(sentTexts.length).toBeGreaterThanOrEqual(2);
+    expect(sentTexts[0]).toBe('WELCOME_MENU');
+
+    const joined = sentTexts.join('\n');
+
+    // If user asks a specific wave, the fast-path returns a detailed answer.
+    // Otherwise it returns an overview/calendar listing.
+    if (/\bgelombang\b/i.test(msg) && /([0-9]{1,2}|[ivx]{1,6})[a-c]/i.test(msg.replace(/\s+/g, ''))) {
+      expect(joined).toMatch(/Jadwal\s+Gelombang/i);
+      expect(joined).toMatch(/Masa\s+pendaftaran/i);
+      expect(joined).toMatch(/Testing/i);
+    } else {
+      expect(joined).toMatch(/Kalender\s+pendaftaran\s+PMB/i);
+      expect(joined).toMatch(/Masa\s+pendaftaran\s+per\s+gelombang/i);
+    }
+
+    // Ensure we didn't call RAG when calendar fast-path is available.
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test.each([
