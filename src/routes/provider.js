@@ -3902,6 +3902,48 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const waveKey = parseScheduleWaveKey(trimmed);
             const looksLikeWaveReply = looksLikeScheduleWaveSelectionReply(trimmed);
 
+            // If user answers "semua" / "semua gelombang" after we asked "gelombang yang mana?",
+            // show the calendar overview (all waves) instead of asking again.
+            const wantsAllWaves = (() => {
+              const tt = String(trimmed || '').toLowerCase().replace(/\s{2,}/g, ' ').trim();
+              if (!tt) return false;
+              if (tt.length > 80) return false;
+
+              // Pure replies like "semua" / "semuanya" / "all".
+              if (/^(semua(nya)?|seluruh(nya)?|all)(\s+(aja|dong|min|kak))?$/.test(tt)) return true;
+
+              // Explicit "semua gelombang" variants.
+              const hasWaveWord = /\bgelombang\b/.test(tt);
+              const hasAllWord = /\b(semua|semuanya|seluruh|all)\b/.test(tt);
+              if (hasWaveWord && hasAllWord) return true;
+
+              return false;
+            })();
+
+            if (wantsAllWaves && HAS_BUNDLED_RAG_INDEX) {
+              const cal = extractAdmissionCalendarFromBundledIndex();
+              const msg = cal ? buildAdmissionCalendarOverviewMessage(cal) : '';
+              if (msg) {
+                await sendBotMessage(chatId, msg);
+
+                // Best-effort: refresh pending context so the user can still reply with a specific wave.
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const prevData = sessionData || {};
+                  const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: newData },
+                    update: { state: currentState, data: newData }
+                  });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (all waves reply)');
+                }
+
+                return res.send({ ok: true, source: 'pending_schedule_wave_all' });
+              }
+            }
+
             // Only accept waveKey when reply is unambiguous.
             const isExplicitWaveWord = /\b(gelombang|gel\.?|gbg)\b/i.test(trimmed);
             const isSpecialWave = waveKey === 'KHUSUS' || /^SISIPAN\s+/i.test(String(waveKey || ''));

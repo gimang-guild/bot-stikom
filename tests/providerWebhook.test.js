@@ -2213,6 +2213,43 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('schedule wave follow-up: reply "semua gelombang" returns the calendar overview (all waves)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-wave-all',
+      state: 'root',
+      data: {
+        pendingScheduleWave: { ts: new Date().toISOString() },
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Jadwal PMB tersedia dan dibagi per gelombang.\n\n' +
+              'Kakak ingin cek jadwal gelombang yang mana? (Balas misalnya: "2 B" / "Gelombang II B" / "Khusus").',
+            at: new Date().toISOString()
+          }
+        ]
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+    provider.sendMessage.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-wave-all', text: 'semua gelombang' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    const msg = String(provider.sendMessage.mock.calls[0][1] || '');
+    expect(msg).toMatch(/Masa\s+pendaftaran\s+per\s+gelombang/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
   test('schedule rule follow-up prompt persists pendingScheduleWave so reply like "1c" is understood', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
