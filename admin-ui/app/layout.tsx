@@ -1,6 +1,5 @@
 import type { Metadata } from 'next'
 import { Geist, Geist_Mono } from 'next/font/google'
-import { Analytics } from '@vercel/analytics/next'
 import './globals.css'
 import { Sidebar } from '@/components/sidebar'
 import { Header } from '@/components/header'
@@ -48,7 +47,6 @@ export default function RootLayout({
           <main className="ml-64 pt-16 min-h-screen bg-background">
             {children}
           </main>
-          <Analytics />
         </ThemeProvider>
       </body>
     </html>
