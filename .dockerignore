@@ -18,7 +18,7 @@ __tests__
 
 # Uploads & generated data
 uploads
-src/data/rag_index.json
+
 
 # Prisma local artifacts
 prisma/*.db
