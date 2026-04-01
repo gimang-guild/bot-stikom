@@ -1046,6 +1046,23 @@ module.exports = function (provider) {
     return /(lokasi|alamat|denpasar|renon|jimbaran|abiansemal|kampus\s+(denpasar|jimbaran|abiansemal|renon))/i.test(t);
   }
 
+  function inferWelcomeMenuDirectQueryFromLabel(label) {
+    const t = String(label || '').toLowerCase().trim();
+    if (!t) return null;
+
+    // If the welcome menu is customized (e.g. PMB-specific options like "Cara Daftar"),
+    // route by the option text instead of by the numeric selection.
+    const isPmbContext = /(\bpmb\b|penerimaan\s+mahasiswa\s+baru|mahasiswa\s+baru|pendaftaran|\bdaftar\b)/i.test(t);
+    if (!isPmbContext) return null;
+
+    if (/(alur|cara\s+daftar|langkah|prosedur|tata\s+cara)/i.test(t)) return 'alur / cara daftar PMB';
+    if (/(syarat|dokumen|berkas|persyaratan)/i.test(t)) return 'syarat dan dokumen PMB';
+    if (/(jadwal|tanggal|deadline|penutupan|batas\s+waktu|sampai\s+kapan)/i.test(t)) return 'jadwal PMB';
+    if (/(kontak|hubungi|whats?app|\bwa\b|telepon|telp|email)/i.test(t)) return 'kontak PMB';
+
+    return null;
+  }
+
   function inferWelcomeMenuEffectiveSelectionFromLabel(label) {
     const t = String(label || '').toLowerCase().trim();
     if (!t) return null;
@@ -3824,11 +3841,81 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         if (selection && sessionData && sessionData.numericMenuActive && menuFresh && lastWasWelcomeMenu) {
+        // Backward-compatible numeric 7 still triggers handover even if labels weren't parsed.
+        if (selection === 7) {
+          // Offer handover (do not switch immediately), consistent with existing behavior.
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = { ...prevData, handoverOffered: true };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+
+          await sendBotMessage(
+            chatId,
+            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
+            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+          );
+          return res.send({ ok: true, source: 'numeric_menu', selection });
+        }
+
         // Dynamic routing based on the actual welcome menu option text.
         // This prevents mismatches when welcome_message numbering is customized.
         const welcomeLabel = resolveWelcomeMenuLabel(sessionData, welcomeSetting && welcomeSetting.value ? welcomeSetting.value : '', selection);
+
+        // If the label indicates a PMB-specific subtopic (e.g. "Cara Daftar"), rewrite the
+        // message into a concrete query and continue normal processing (RAG/keyword/etc).
+        const directQuery = welcomeLabel ? inferWelcomeMenuDirectQueryFromLabel(welcomeLabel) : null;
+        if (directQuery) {
+          text = directQuery;
+          contextualNumericHandled = true;
+          console.log('[ProviderRoute] Welcome menu direct routing applied', { chatId, selection, welcomeLabel, directQuery });
+
+          // Persist label for diagnostics/follow-ups.
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = {
+              ...(sessionData || {}),
+              lastNumericMenuSelection: selection,
+              lastNumericMenuLabel: welcomeLabel
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist welcome-menu direct routing state');
+          }
+        } else {
         const effective = welcomeLabel ? inferWelcomeMenuEffectiveSelectionFromLabel(welcomeLabel) : null;
 
+        // If we can parse the welcome-menu label but can't map it to our built-in numeric menu,
+        // DO NOT fall back to the hardcoded selection number (it may mismatch the shown menu).
+        // Instead, treat the label as the user's intended topic.
+        if (welcomeLabel && !effective) {
+          text = `Tolong jelaskan tentang: ${welcomeLabel}`;
+          contextualNumericHandled = true;
+          console.log('[ProviderRoute] Welcome menu unknown label routed as topic', { chatId, selection, welcomeLabel });
+
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = {
+              ...(sessionData || {}),
+              lastNumericMenuSelection: selection,
+              lastNumericMenuLabel: welcomeLabel
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist welcome-menu label routing state');
+          }
+        } else {
         if (welcomeLabel && (effective === 'handover' || labelLooksLikeAdminHandover(welcomeLabel))) {
           // Offer handover (do not switch immediately), consistent with existing behavior.
           const currentState = session ? session.state : 'root';
@@ -3881,26 +3968,6 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           await sendBotMessage(chatId, answer);
           return res.send({ ok: true, source: 'numeric_menu', selection, label: welcomeLabel, ragUsed: !!(answer && isRagEnabled()) });
-        }
-
-        // Backward-compatible numeric 7 still triggers handover even if labels weren't parsed.
-        if (selection === 7) {
-          // Offer handover (do not switch immediately), consistent with existing behavior.
-          const currentState = session ? session.state : 'root';
-          const prevData = sessionData || {};
-          const newData = { ...prevData, handoverOffered: true };
-          await prisma.session.upsert({
-            where: { chatId },
-            create: { chatId, state: currentState, data: newData },
-            update: { state: currentState, data: newData }
-          });
-
-          await sendBotMessage(
-            chatId,
-            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
-            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
-          );
-          return res.send({ ok: true, source: 'numeric_menu', selection });
         }
 
         const effectiveSelection = (typeof effective === 'number' && Number.isFinite(effective)) ? effective : selection;
@@ -4153,7 +4220,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           return res.send({ ok: true, source: 'numeric_menu', selection });
         }
-      }
+        }
+        }
+        }
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Numeric menu handler failed');

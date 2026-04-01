@@ -1633,6 +1633,56 @@ describe('Provider webhook', () => {
     expect(sentText.toLowerCase()).toMatch(/admin|cs|konsultasi|hubungkan/);
   });
 
+  test('numeric welcome menu: custom "3) Cara Daftar" routes by label (no biaya mismatch)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628777777777';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    // Simulate a previously shown custom welcome menu like the WhatsApp screenshot.
+    const welcomeMenu =
+      'Silakan pilih menu:\n' +
+      '1) Informasi PMB\n' +
+      '2) Biaya & Beasiswa\n' +
+      '3) Cara Daftar\n' +
+      '4) Jadwal Pendaftaran\n' +
+      '5) Kontak Admin PMB';
+
+    // Ensure this is NOT treated as first-time chat (avoid re-sending welcome here).
+    prisma.chat.findUnique.mockResolvedValueOnce({ chatId, status: 'BOT', lastSeenAt: new Date().toISOString() });
+
+    // Session indicates numeric menu context is active/fresh and includes the last bot menu text.
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: {
+        welcomeSent: true,
+        welcomeSentAt: new Date().toISOString(),
+        numericMenuActive: true,
+        numericMenuShownAt: new Date().toISOString(),
+        messages: [{ direction: 'bot', message: welcomeMenu, ts: new Date().toISOString() }]
+      }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'ALUR_OK', source: 'rag', contexts: [] });
+
+    const res = await request(app).post('/provider/webhook').send({ chatId, text: '3' }).expect(200);
+
+    expect(res.body.ok).toBe(true);
+    // Should NOT be handled as built-in menu 3 (biaya) which returns source numeric_menu.
+    expect(res.body.source).not.toBe('numeric_menu');
+
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
+    expect(q).toContain('cara daftar');
+    expect(q).toContain('pmb');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n').toLowerCase();
+    expect(sentText).toContain('alur_ok');
+    expect(sentText).not.toContain('untuk biaya & skema pembayaran');
+  });
+
   test('anchors short follow-up total request to Bisnis Digital (no prodi drift)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
