@@ -218,6 +218,20 @@ module.exports = function (provider) {
     const mentionsWave = /\b(gelombang|gel\.?|gbg|khusus|sisipan)\b/i.test(t);
     const mentionsAdmission = /(pmb|pendaftaran|penerimaan\s+mahasiswa\s+baru|mahasiswa\s+baru|registrasi)/i.test(t);
 
+    // If they say "jadwal ..." and include a wave token like "2A"/"II B"/"Khusus",
+    // treat it as a PMB schedule question even if they didn't explicitly say "pmb"/"gelombang".
+    if (hasScheduleWord) {
+      try {
+        const waveKey = parseScheduleWaveKey(rawText);
+        const norm = waveKey ? String(waveKey).trim().toUpperCase().replace(/\s{2,}/g, ' ') : '';
+        const isSpecial = norm === 'KHUSUS' || /^SISIPAN\s+[0-9]{1,2}$/.test(norm);
+        const hasLetter = /\b[A-C]\b/.test(norm);
+        if (norm && (isSpecial || hasLetter)) return true;
+      } catch (e) {
+        // ignore
+      }
+    }
+
     // Typical schedule questions (jadwal pmb / jadwal pendaftaran / testing / pengumuman)
     if (hasScheduleWord && (mentionsAdmission || mentionsWave)) return true;
 
@@ -3895,21 +3909,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const acceptWave = (isSpecialWave || hasLetter) && (looksLikeWaveReply || isExplicitWaveWord);
 
             if (acceptWave && waveKey) {
-              // Clear pending state early so we don't re-trigger if RAG takes time.
-              try {
-                const currentState = session ? session.state : 'root';
-                const clearedData = { ...(sessionData || {}) };
-                delete clearedData.pendingScheduleWave;
-                delete sessionData.pendingScheduleWave;
-                await prisma.session.upsert({
-                  where: { chatId },
-                  create: { chatId, state: currentState, data: clearedData },
-                  update: { state: currentState, data: clearedData }
-                });
-              } catch (e) {
-                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingScheduleWave');
-              }
-
+              // IMPORTANT: do not block on DB writes here.
+              // A slow upsert can exceed BOT_REPLY_TIMEOUT_MS (especially when BEHAVIOR=hard)
+              // and cause the real schedule answer to be suppressed.
               if (waveKey === 'KHUSUS') text = 'jadwal gelombang khusus';
               else text = `jadwal gelombang ${waveKey}`;
             } else {
@@ -5232,6 +5234,63 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       return res.send({ ok: true, source: 'program_list' });
     }
 
+    // Fast-path: user replies with only the wave key (e.g., "2 b", "1c", "khusus").
+    // This often happens right after we ask "gelombang yang mana?".
+    // IMPORTANT: do NOT hijack explicit "gelombang 3a" messages here — those are ambiguous
+    // (jadwal/potongan/biaya) and should go through the clarify-wave flow.
+    if (HAS_BUNDLED_RAG_INDEX) {
+      const trimmedWaveOnly = String(text || '').trim();
+      const hasExplicitWaveWord = /\b(gelombang|gel\.?|gbg)\b/i.test(trimmedWaveOnly);
+
+      if (trimmedWaveOnly && !hasExplicitWaveWord && !isAdmissionScheduleQuestion(trimmedWaveOnly)) {
+        const programMaybe = parseS1ProgramChoice(trimmedWaveOnly);
+        const mentionsCostOrDiscount = /\b(biaya|dpp|cicil|cicilan|potongan|diskon|pembayaran|semester)\b/i.test(trimmedWaveOnly);
+        const waveKeyOnly = parseScheduleWaveKey(trimmedWaveOnly);
+        const waveKeyOnlyNorm = waveKeyOnly
+          ? String(waveKeyOnly).trim().toUpperCase().replace(/\s{2,}/g, ' ')
+          : null;
+
+        const isRomanOnly = waveKeyOnlyNorm && /^[IVX]{1,6}$/.test(waveKeyOnlyNorm);
+        const isSpecialWave = waveKeyOnlyNorm === 'KHUSUS' || /^SISIPAN\s+[0-9]{1,2}$/.test(String(waveKeyOnlyNorm || ''));
+        const hasLetter = waveKeyOnlyNorm && /\b[A-C]\b/.test(waveKeyOnlyNorm);
+
+        const looksLikeBareWave = waveKeyOnlyNorm &&
+          !isRomanOnly &&
+          (isSpecialWave || hasLetter) &&
+          !programMaybe &&
+          !mentionsCostOrDiscount &&
+          looksLikeScheduleWaveSelectionReply(trimmedWaveOnly);
+
+        if (looksLikeBareWave) {
+          const cal = extractAdmissionCalendarFromBundledIndex();
+          if (cal && Array.isArray(cal.rows) && cal.rows.length) {
+            const normKey = (k) => String(k || '').trim().toUpperCase().replace(/\s{2,}/g, ' ');
+            const row = cal.rows.find(r => normKey(r && r.key ? r.key : '') === normKey(waveKeyOnlyNorm)) || null;
+            const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
+            if (msg) {
+              await sendBotMessage(chatId, msg);
+
+              // Best-effort: keep the wave-selection context alive so the user can ask another wave.
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (bare wave fast-path)');
+              }
+
+              return res.send({ ok: true, source: 'pmb_schedule_fast_wave_only', wave: waveKeyOnlyNorm });
+            }
+          }
+        }
+      }
+    }
+
     // Fast-path: jadwal PMB/gelombang deterministically from bundled training.
     // Keeps schedule queries responsive under BOT_REPLY_TIMEOUT_MS + hard mode.
     if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
@@ -5246,7 +5305,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const hasWaveWord = /\b(gelombang|gel\.?|gbg|khusus|sisipan)\b/i.test(trimmed);
           const looksLikeBareKey = /^([0-9]{1,2}|[ivx]{1,6})[a-c]$/i.test(compact) ||
             /^(khusus|sisipan[0-9]{1,2})$/i.test(compact.toLowerCase());
-          if (hasWaveWord || looksLikeBareKey) waveKey = parseScheduleWaveKey(trimmed);
+          const hasWaveToken = /\b([0-9]{1,2}|[ivx]{1,6})\s*[a-c]\b/i.test(trimmed);
+          if (hasWaveWord || looksLikeBareKey || hasWaveToken) waveKey = parseScheduleWaveKey(trimmed);
         } catch (e) {
           waveKey = null;
         }

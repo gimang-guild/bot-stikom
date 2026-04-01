@@ -548,7 +548,7 @@ describe('Provider webhook', () => {
     expect(afterFollowup && afterFollowup.data && afterFollowup.data.pendingFeeDetail).toBeUndefined();
   });
 
-  test('schedule shorthand: "jadwal lengkapnya 2 a" is normalized to "jadwal gelombang II A"', async () => {
+  test('schedule shorthand: "jadwal lengkapnya 2 a" is answered deterministically (Gelombang II A)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
 
@@ -560,12 +560,13 @@ describe('Provider webhook', () => {
       .send({ chatId: 'user-shorthand', text: 'jadwal lengkapnya 2 a' })
       .expect(200);
 
-    expect(rag.query).toHaveBeenCalled();
-    const q = String(rag.query.mock.calls[0] ? rag.query.mock.calls[0][0] : '');
-    expect(q).toMatch(/jadwal\s+gelombang\s+II\s+A/i);
+    expect(rag.query).not.toHaveBeenCalled();
+    const sent = provider.sendMessage.mock.calls.map(c => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Jadwal\s+Gelombang\s+II\s*A/i);
+    expect(sent).toMatch(/Masa\s+pendaftaran/i);
   });
 
-  test('schedule shorthand no-answer: bot replies with assist formatting (not silent)', async () => {
+  test('schedule shorthand no-answer: still returns a deterministic schedule (not a format prompt)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
 
@@ -580,9 +581,8 @@ describe('Provider webhook', () => {
       .expect(200);
 
     const sent = provider.sendMessage.mock.calls.map(c => String(c[1] || '')).join('\n');
-    expect(sent).toMatch(/format/i);
-    expect(sent).toMatch(/jadwal\s+gelombang/i);
-    expect(sent).toMatch(/II\s+A/i);
+    expect(sent).toMatch(/Jadwal\s+Gelombang\s+II\s*A/i);
+    expect(sent).toMatch(/Masa\s+pendaftaran/i);
   });
 
   test('post-program follow-up: "hitung total" triggers anchored RAG calculation', async () => {
