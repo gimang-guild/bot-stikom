@@ -211,6 +211,30 @@ describe('Provider webhook', () => {
     expect(sentText).toContain('WEB SNIPPET ANSWER');
     expect(web.webSearchFallbackAnswer).toHaveBeenCalledTimes(1);
   });
+
+  test('location question: when RAG has no answer, uses website excerpt fallback when enabled', async () => {
+    process.env.ENABLE_RAG = 'true';
+    process.env.ENABLE_WEB_SEARCH_FALLBACK = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValue({ success: true, answer: null, source: 'rag-no-match', contexts: [] });
+
+    const web = require('../src/engine/webSearchFallback');
+    web.webSearchFallbackAnswer.mockResolvedValue({ ok: true, answer: 'WEB_LOCATION', intent: 'location' });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-loc', text: 'lokasi kampus stikom bali dimana?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('web_search_fallback');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('WEB_LOCATION');
+    expect(web.webSearchFallbackAnswer).toHaveBeenCalledTimes(1);
+  });
   
   test('PMB submenu numeric reply works even if last bot menu text is missing (pendingPmbMenu)', async () => {
     process.env.ENABLE_RAG = 'true';
