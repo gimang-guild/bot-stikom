@@ -24,6 +24,9 @@ logs/
 # Uploads and generated files
 uploads/
 
+# Admin UI build output (generated)
+admin-ui/out/
+
 # OS / editor
 .DS_Store
 Thumbs.db

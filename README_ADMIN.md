@@ -97,6 +97,8 @@ Jika Anda menjalankan server dengan PM2 (contoh process name: `bot-stikom`), lan
 3. Install dependencies backend: `npm ci --omit=dev`
 4. Build admin UI (agar halaman seperti `/setting` memakai UI terbaru):
   - `npm --prefix admin-ui ci`
+  - (opsional, disarankan) bersihkan output lama agar tidak stale dan tidak mengganggu update Git:
+    - `rm -rf admin-ui/out`
   - `npm --prefix admin-ui run build`
 5. Restart proses: `pm2 restart bot-stikom --update-env`
 6. Verifikasi backend yang aktif benar-benar terbaru:
@@ -111,6 +113,7 @@ Jika Anda deploy manual di VPS/panel dan tidak memakai `npm run`, gunakan direct
 Catatan:
 - Server akan menggunakan UI terbaru jika folder `admin-ui/out` ada.
 - Jika sebelumnya UI baru belum pernah ter-build di VPS, restart PM2 diperlukan setelah build agar server mendeteksi `admin-ui/out`.
+- Folder `admin-ui/out` adalah hasil build (generated) dan sebaiknya tidak di-commit ke Git. Build ulang di VPS setelah `git pull`.
 - Lihat [TRAINING_UPLOAD_DEPLOY_CHECKLIST.md](TRAINING_UPLOAD_DEPLOY_CHECKLIST.md) untuk checklist upload training yang lebih lengkap.
 - Jangan salin `node_modules` dari Windows ke Linux VPS. Install dependency di Linux host agar binary native cocok.
 
