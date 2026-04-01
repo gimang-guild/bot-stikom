@@ -239,14 +239,14 @@ module.exports = function (provider) {
     const t = s.toLowerCase();
 
     // Targeted canonicalization to prevent double-printing the same prodi.
-    if (/manajemen\s+informatika/.test(t)) return 'Manajemen Informatika (Diploma)';
+    if (/manajemen\s*informatika/.test(t)) return 'Manajemen Informatika (Diploma)';
     if (/pascasarjana|magister|\bs\s*2\b|\bs2\b/.test(t)) return 'Pascasarjana (S2)';
 
     // Keep common S1 program labels stable.
-    if (/sistem\s+informasi/.test(t)) return 'Sistem Informasi';
-    if (/teknologi\s+informasi/.test(t)) return 'Teknologi Informasi';
-    if (/bisnis\s+digital/.test(t)) return 'Bisnis Digital';
-    if (/sistem\s+komputer/.test(t)) return 'Sistem Komputer';
+    if (/sistem\s*informasi/.test(t)) return 'Sistem Informasi';
+    if (/teknologi\s*informasi/.test(t)) return 'Teknologi Informasi';
+    if (/bisnis\s*digital/.test(t)) return 'Bisnis Digital';
+    if (/sistem\s*komputer/.test(t)) return 'Sistem Komputer';
 
     return s;
   }
@@ -302,7 +302,7 @@ module.exports = function (provider) {
     }
 
     if (Array.isArray(dualDegreeLines) && dualDegreeLines.length) {
-      lines.push('', 'Program Dual Degree:', ...dualDegreeLines.map(d => `- ${d}`));
+      lines.push('', 'Program International / Dual Degree:', ...dualDegreeLines.map(d => `- ${d}`));
     }
 
     if (footerLine) {
@@ -360,6 +360,10 @@ module.exports = function (provider) {
       const raw = fs.readFileSync(p, 'utf-8');
       if (!raw || raw.length < 1000) return null;
 
+      // Normalize a joined uppercase form so we can detect OCR that removed spaces/newlines.
+      // Example: "PROGRAMSTUDISISTEMINFORMASI" should still match "SISTEM INFORMASI".
+      const rawUpperJoined = raw.toUpperCase().replace(/[^A-Z0-9]+/g, '');
+
       const found = new Set();
 
       // Look for official-style uppercase lines: "PROGRAM STUDI ..."
@@ -380,18 +384,21 @@ module.exports = function (provider) {
         if (found.size >= 20) break;
       }
 
-      // Add known labels if present anywhere.
+      // Add known labels if present anywhere (robust to OCR that removes spaces).
       const known = [
-        { label: 'Sistem Informasi', re: /\bSistem\s+Informasi\b/i },
-        { label: 'Teknologi Informasi', re: /\bTeknologi\s+Informasi\b/i },
-        { label: 'Bisnis Digital', re: /\bBisnis\s+Digital\b/i },
-        { label: 'Sistem Komputer', re: /\bSistem\s+Komputer\b/i },
-        { label: 'Manajemen Informatika (Diploma)', re: /\bManajemen\s+Informatika\b/i },
-        { label: 'Pascasarjana (S2)', re: /\bPascasarjana\b|\bMagister\b|\bS\s*2\b/i }
+        { label: 'Sistem Informasi', re: /Sistem\s*Informasi/i, joinedNeedle: 'SISTEMINFORMASI' },
+        { label: 'Teknologi Informasi', re: /Teknologi\s*Informasi/i, joinedNeedle: 'TEKNOLOGIINFORMASI' },
+        { label: 'Bisnis Digital', re: /Bisnis\s*Digital/i, joinedNeedle: 'BISNISDIGITAL' },
+        { label: 'Sistem Komputer', re: /Sistem\s*Komputer/i, joinedNeedle: 'SISTEMKOMPUTER' },
+        { label: 'Manajemen Informatika (Diploma)', re: /Manajemen\s*Informatika/i, joinedNeedle: 'MANAJEMENINFORMATIKA' },
+        { label: 'Pascasarjana (S2)', re: /Pascasarjana|Magister|\bS\s*2\b/i, joinedNeedle: 'PASCASARJANA' }
       ];
       for (const k of known) {
-        if (k.re.test(raw)) found.add(k.label);
+        if ((k.re && k.re.test(raw)) || (k.joinedNeedle && rawUpperJoined.includes(k.joinedNeedle))) {
+          found.add(k.label);
+        }
       }
+      if (rawUpperJoined.includes('MAGISTER')) found.add('Pascasarjana (S2)');
 
       const preferredOrder = [
         'Sistem Informasi',
@@ -4900,31 +4907,52 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         // Deterministic program list: avoids AI omissions for queries like "prodi/jurusan apa saja".
-        if (isProgramListQuestion(text) && HAS_BUNDLED_RAG_INDEX) {
-          const programs = extractProgramListFromBundledIndex();
-          if (programs && programs.length) {
-            const msg = buildProgramListMessage(
-              programs,
-              'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.'
-            );
-            await sendBotMessage(chatId, msg || 'Kakak mau info lebih detail untuk prodi yang mana?');
+        if (isProgramListQuestion(text)) {
+          const footer =
+            'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
 
-            // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
-            try {
-              const currentState = session ? session.state : 'root';
-              const prevData = sessionData || {};
-              const newData = { ...prevData, pendingProgramSelection: { ts: new Date().toISOString() } };
-              await prisma.session.upsert({
-                where: { chatId },
-                create: { chatId, state: currentState, data: newData },
-                update: { state: currentState, data: newData }
-              });
-            } catch (e) {
-              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection');
-            }
-
-            return res.send({ ok: true, source: 'program_list' });
+          let programs = null;
+          let dualDegreeLines = null;
+          if (HAS_BUNDLED_RAG_INDEX) {
+            programs = extractProgramListFromBundledIndex();
+            dualDegreeLines = extractDualDegreeListFromBundledIndex();
           }
+
+          let msg = '';
+          if (programs && programs.length) {
+            msg = buildProgramListMessage(programs, footer, dualDegreeLines);
+          }
+
+          const hasCoreS1 = msg && /(Sistem\s*Informasi|Teknologi\s*Informasi|Bisnis\s*Digital|Sistem\s*Komputer)/i.test(msg);
+          const looksIncomplete = !msg || !hasCoreS1 || /\(tidak\s+terdeteksi\)/i.test(msg);
+          if (looksIncomplete) {
+            const core = [
+              'Sistem Informasi (SI)',
+              'Teknologi Informasi (TI)',
+              'Bisnis Digital (BD)',
+              'Sistem Komputer (SK)'
+            ];
+            const merged = (programs && programs.length) ? [...core, ...programs] : core;
+            msg = buildProgramListMessage(merged, footer, dualDegreeLines);
+          }
+
+          await sendBotMessage(chatId, msg || 'Kakak mau info lebih detail untuk prodi yang mana?');
+
+          // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
+          try {
+            const currentState = session ? session.state : 'root';
+            const prevData = sessionData || {};
+            const newData = { ...prevData, pendingProgramSelection: { ts: new Date().toISOString() } };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection');
+          }
+
+          return res.send({ ok: true, source: 'program_list' });
         }
 
         // Follow-up handling: short confirmations like "iya kak" should be resolved

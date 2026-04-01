@@ -376,6 +376,34 @@ describe('Provider webhook', () => {
     expect(sentTexts).toMatch(/Kakak\s+mau\s+info\s+yang\s+mana/i);
   });
 
+  test('program list question includes all core S1 programs and dual degree (no "tidak terdeteksi")', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-prodi-list', text: 'prodi apa saja yang ada di stikom?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('program_list');
+
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Sistem\s+Informasi/i);
+    expect(sentText).toMatch(/Teknologi\s+Informasi/i);
+    expect(sentText).toMatch(/Bisnis\s+Digital/i);
+    expect(sentText).toMatch(/Sistem\s+Komputer/i);
+    expect(sentText).not.toMatch(/tidak\s+terdeteksi/i);
+
+    // International program (dual degree) should be surfaced when present in the bundled index.
+    expect(sentText).toMatch(/Dual\s+Degree/i);
+    expect(sentText).toMatch(/UTB|Universitas\s+Teknologi\s+Bandung/i);
+  });
+
   test('post-program follow-up: offers and handles biaya/kontak/alur keywords', async () => {
     process.env.ENABLE_RAG = 'true';
 
