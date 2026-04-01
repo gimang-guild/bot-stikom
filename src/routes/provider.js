@@ -4991,11 +4991,69 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
     }
 
+    // Deterministic program list: avoids AI omissions for queries like "prodi/jurusan apa saja".
+    // IMPORTANT: keep this before DB-heavy RAG checks so it works reliably with
+    // BOT_REPLY_TIMEOUT_MS + BOT_REPLY_TIMEOUT_BEHAVIOR=hard.
+    if (isProgramListQuestion(text)) {
+      const footer =
+        'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+
+      let programs = null;
+      let dualDegreeLines = null;
+      if (HAS_BUNDLED_RAG_INDEX) {
+        programs = extractProgramListFromBundledIndex();
+        dualDegreeLines = extractDualDegreeListFromBundledIndex();
+      }
+
+      let msg = '';
+      if (programs && programs.length) {
+        msg = buildProgramListMessage(programs, footer, dualDegreeLines);
+      }
+
+      const hasCoreS1 = msg && /(Sistem\s*Informasi|Teknologi\s*Informasi|Bisnis\s*Digital|Sistem\s*Komputer)/i.test(msg);
+      const looksIncomplete = !msg || !hasCoreS1 || /\(tidak\s+terdeteksi\)/i.test(msg);
+      if (looksIncomplete) {
+        const core = [
+          'Sistem Informasi (SI)',
+          'Teknologi Informasi (TI)',
+          'Bisnis Digital (BD)',
+          'Sistem Komputer (SK)'
+        ];
+        const merged = (programs && programs.length) ? [...core, ...programs] : core;
+        msg = buildProgramListMessage(merged, footer, dualDegreeLines);
+      }
+
+      await sendBotMessage(chatId, msg || 'Kakak mau info lebih detail untuk prodi yang mana?');
+
+      // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
+      try {
+        const currentState = session ? session.state : 'root';
+        const prevData = sessionData || {};
+        const newData = { ...prevData, pendingProgramSelection: { ts: new Date().toISOString() } };
+        await prisma.session.upsert({
+          where: { chatId },
+          create: { chatId, state: currentState, data: newData },
+          update: { state: currentState, data: newData }
+        });
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection');
+      }
+
+      return res.send({ ok: true, source: 'program_list' });
+    }
+
     // RAG-powered reply: gunakan data training sebagai sumber utama
     let shouldCountAsBotFail = false;
     if (isRagEnabled()) {
-      const trainingCount = await prisma.trainingData.count().catch(() => 0);
-      if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+      // If we have a bundled index, don't block on DB existence checks here.
+      // Otherwise, use a cheap existence check (findFirst) instead of count().
+      let hasTrainingOrIndex = HAS_BUNDLED_RAG_INDEX;
+      if (!hasTrainingOrIndex) {
+        const anyTraining = await prisma.trainingData.findFirst({ select: { id: true } }).catch(() => null);
+        hasTrainingOrIndex = !!anyTraining;
+      }
+
+      if (hasTrainingOrIndex) {
         // If the bot just asked the user to pick a program (e.g., after sending program list)
         // and the user replies with a short code like "prodi sk", treat it as a program selection
         // (Sistem Komputer) instead of letting RAG interpret "SK" as "SKS".
@@ -5061,55 +5119,6 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
         } catch (e) {
           logger.warn({ err: e.message }, '[Provider] Program pick follow-up handler failed');
-        }
-
-        // Deterministic program list: avoids AI omissions for queries like "prodi/jurusan apa saja".
-        if (isProgramListQuestion(text)) {
-          const footer =
-            'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
-
-          let programs = null;
-          let dualDegreeLines = null;
-          if (HAS_BUNDLED_RAG_INDEX) {
-            programs = extractProgramListFromBundledIndex();
-            dualDegreeLines = extractDualDegreeListFromBundledIndex();
-          }
-
-          let msg = '';
-          if (programs && programs.length) {
-            msg = buildProgramListMessage(programs, footer, dualDegreeLines);
-          }
-
-          const hasCoreS1 = msg && /(Sistem\s*Informasi|Teknologi\s*Informasi|Bisnis\s*Digital|Sistem\s*Komputer)/i.test(msg);
-          const looksIncomplete = !msg || !hasCoreS1 || /\(tidak\s+terdeteksi\)/i.test(msg);
-          if (looksIncomplete) {
-            const core = [
-              'Sistem Informasi (SI)',
-              'Teknologi Informasi (TI)',
-              'Bisnis Digital (BD)',
-              'Sistem Komputer (SK)'
-            ];
-            const merged = (programs && programs.length) ? [...core, ...programs] : core;
-            msg = buildProgramListMessage(merged, footer, dualDegreeLines);
-          }
-
-          await sendBotMessage(chatId, msg || 'Kakak mau info lebih detail untuk prodi yang mana?');
-
-          // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
-          try {
-            const currentState = session ? session.state : 'root';
-            const prevData = sessionData || {};
-            const newData = { ...prevData, pendingProgramSelection: { ts: new Date().toISOString() } };
-            await prisma.session.upsert({
-              where: { chatId },
-              create: { chatId, state: currentState, data: newData },
-              update: { state: currentState, data: newData }
-            });
-          } catch (e) {
-            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection');
-          }
-
-          return res.send({ ok: true, source: 'program_list' });
         }
 
         // Follow-up handling: short confirmations like "iya kak" should be resolved
