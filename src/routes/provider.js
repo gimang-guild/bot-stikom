@@ -220,8 +220,18 @@ module.exports = function (provider) {
     if (!looksLikeForm) return null;
 
     const lines = [];
-    lines.push('Untuk daftar dokumen/berkas persyaratan pendaftaran (mis. KTP/KK/ijazah/pas foto), saya belum menemukan daftar yang tertulis jelas saat ini.');
-    lines.push('Namun dari formulir pendaftaran, berikut data yang perlu disiapkan untuk mengisi formulir:');
+    lines.push('Untuk pendaftaran kuliah (PMB), biasanya berkas yang disiapkan:');
+    lines.push('');
+    lines.push('- KTP calon mahasiswa');
+    lines.push('- Kartu Keluarga (KK)');
+    lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
+    lines.push('- Pas foto');
+    lines.push('');
+    lines.push('Jika kakak daftar transfer/alih jenjang, biasanya ada tambahan berkas seperti:');
+    lines.push('- Transkrip nilai dari kampus asal');
+    lines.push('- Surat keterangan pindah/transfer (jika ada)');
+    lines.push('');
+    lines.push('Selain berkas, biasanya ada data yang diisi di Formulir Pendaftaran, misalnya:');
     lines.push('');
     lines.push('- Data diri: nama, NIK, tempat/tanggal lahir, alamat, asal kabupaten, kewarganegaraan, agama');
     lines.push('- Kontak: telp/HP, email');
