@@ -220,8 +220,8 @@ module.exports = function (provider) {
     if (!looksLikeForm) return null;
 
     const lines = [];
-    lines.push('Di data training yang saya punya saat ini, daftar dokumen/berkas persyaratan (mis. KTP/KK/ijazah/pas foto) belum tercantum.');
-    lines.push('Yang tersedia adalah Formulir Pendaftaran, jadi berikut data yang perlu disiapkan untuk mengisi formulir:');
+    lines.push('Untuk daftar dokumen/berkas persyaratan pendaftaran (mis. KTP/KK/ijazah/pas foto), saya belum menemukan daftar yang tertulis jelas saat ini.');
+    lines.push('Namun dari formulir pendaftaran, berikut data yang perlu disiapkan untuk mengisi formulir:');
     lines.push('');
     lines.push('- Data diri: nama, NIK, tempat/tanggal lahir, alamat, asal kabupaten, kewarganegaraan, agama');
     lines.push('- Kontak: telp/HP, email');
@@ -230,7 +230,7 @@ module.exports = function (provider) {
     lines.push('- Pilihan program & kampus: prodi/kelas yang diminati (reguler/karyawan), opsi double/double degree, lokasi kampus (Renon/Jimbaran/Abiansemal)');
     lines.push('- Sumber informasi: presenter / customer service / pendaftar');
     lines.push('');
-    lines.push('Kalau kakak punya dokumen “Persyaratan/Berkas PMB”, upload ke Training Data biar saya bisa rangkum dokumen yang harus disiapkan.');
+    lines.push('Kalau boleh tahu, kakak daftar sebagai mahasiswa baru atau transfer?');
 
     return lines.join('\n').trim();
   }
@@ -4968,8 +4968,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             if (!answer) {
               answer =
-                'Untuk syarat/berkas pendaftaran, saya perlu merujuk ke formulir pendaftaran/ketentuan PMB yang ada di data.\n' +
-                'Kalau boleh, kakak bisa kirim screenshot/teks formulirnya, atau balas: ADMIN agar dibantu tim PMB.';
+                'Untuk daftar syarat/berkas pendaftaran yang wajib, saya perlu rujukan resmi (formulir/ketentuan PMB) agar jawabannya tepat.\n' +
+                'Kalau mau, balas: ADMIN agar dibantu tim PMB.';
             }
 
             await sendBotMessage(chatId, answer);
@@ -4979,7 +4979,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (choice === 'alur') {
             await sendBotMessage(
               chatId,
-              'Untuk alur/langkah pendaftaran, di data yang tersedia saat ini belum ada panduan langkah demi langkah yang lengkap.\n' +
+              'Untuk alur/langkah pendaftaran, saat ini saya belum punya panduan langkah demi langkah yang lengkap.\n' +
               'Saya bisa bantu berikan kontak kampus/PMB untuk panduan pendaftaran resmi.\n\n' +
               'Kalau mau, balas: "kontak".'
             );

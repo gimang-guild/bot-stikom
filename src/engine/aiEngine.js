@@ -55,7 +55,7 @@ Jika di dalam data ada daftar bertingkat (misalnya beberapa gelombang, paket, sk
 - Sebutkan SEMUA item yang relevan yang tertulis di data (misalnya semua gelombang yang ada beserta biayanya), jangan hanya sebagian.
 - Jangan menyimpulkan bahwa suatu gelombang/tahap "tidak ada" bila sebenarnya tertulis di data.
 
-Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan jujur bahwa informasi tersebut belum ada di data training dan sarankan pengguna menghubungi admin/human agent.
+Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan jujur bahwa informasinya belum tersedia saat ini dan sarankan pengguna menghubungi admin/human agent untuk konfirmasi.
 `;
 
     if (trainingData) {
