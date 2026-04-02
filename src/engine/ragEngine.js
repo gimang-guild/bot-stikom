@@ -1376,7 +1376,7 @@ function buildExtendedContextForQuestion(question, top) {
     !qLower.includes('potongan') &&
     !qLower.includes('diskon');
 
-  const isRequirementsQuestion = /(syarat|dokumen)/i.test(qLower);
+  const isRequirementsQuestion = /(syarat|persyaratan|dokumen|berkas|formulir|lampiran)/i.test(qLower);
 
   // PMB overview often asks multiple sections (alur/syarat/jadwal/kontak).
   const isPmbOverviewQuestion =
@@ -1444,7 +1444,11 @@ function buildExtendedContextForQuestion(question, top) {
     /(jadwal\s+(pmb|pendaftaran))/gi,
     /\|\s*masa\s+pendaftaran\s*\|/gi
   ];
-  const requirementsRegexes = [/(syarat|dokumen)/gi, /(ktp|kk|ijazah|rapor|pas\s*f?oto|foto)/gi];
+  const requirementsRegexes = [
+    /(syarat|persyaratan|dokumen|berkas|formulir|lampiran)/gi,
+    /(ktp|kk|ijazah|rapor|raport|pas\s*f?oto|foto|akta\s+lahir)/gi,
+    /(scan|fotokopi|legalisir|pdf|jpg|jpeg|png)/gi
+  ];
   const flowRegexes = [/(alur|cara\s+daftar|langkah|prosedur|registrasi)/gi];
   const contactRegexes = [/(kontak|hotline|email|website|wa\b|whatsapp|telepon|telp)/gi];
 

@@ -4845,6 +4845,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
               const reqAnswerQ =
                 reqQuery +
+                ' Gabungkan semua poin persyaratan yang tercantum di seluruh dokumen training yang relevan (formulir pendaftaran + ketentuan PMB lainnya). ' +
+                'Jika ada poin yang sama/duplikat, tulis satu kali saja. ' +
                 ' Jika informasi untuk menjawab tidak tercantum, tulis: "tidak tercantum". ' +
                 'Jangan membahas biaya kecuali user menanyakan biaya.';
 
@@ -4877,6 +4879,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
                 const answerQ =
                   q +
+                  ' Gabungkan semua poin persyaratan yang tercantum di seluruh dokumen training yang relevan (formulir pendaftaran + ketentuan PMB lainnya). ' +
+                  'Jika ada poin yang sama/duplikat, tulis satu kali saja. ' +
                   ' Jika informasi untuk menjawab tidak tercantum, tulis: "tidak tercantum". ' +
                   'Jangan membahas biaya kecuali user menanyakan biaya.';
 
@@ -6007,6 +6011,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             const reqAnswerQ =
               reqQ +
+              ' Gabungkan semua poin persyaratan yang tercantum di seluruh dokumen training yang relevan (formulir pendaftaran + ketentuan PMB lainnya). ' +
+              'Jika ada poin yang sama/duplikat, tulis satu kali saja. ' +
               ' Jika informasi untuk menjawab tidak tercantum, tulis: "tidak tercantum". ' +
               'Jangan membahas biaya kecuali user menanyakan biaya.';
 
