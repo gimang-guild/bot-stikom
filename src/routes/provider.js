@@ -3623,6 +3623,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const clearedData = { ...(sessionData || {}) };
           delete clearedData.pendingAdmissionApplicantType;
           clearedData.admissionApplicantType = choice;
+          // Mark that we just sent the requirements/docs list so we can avoid repeating
+          // it immediately after the user picks a program.
+          clearedData.admissionDocsLastSentAt = new Date().toISOString();
 
           await prisma.session.upsert({
             where: { chatId },
@@ -4885,12 +4888,104 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.stage === 'done') {
         const flow = sessionData.registrationFlow;
         const program = flow && flow.program ? String(flow.program) : (sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+        const pendingOffer = sessionData && sessionData.pendingRegistrationCostOffer ? sessionData.pendingRegistrationCostOffer : null;
+        const pendingOfferTs = pendingOffer && pendingOffer.ts ? new Date(pendingOffer.ts) : null;
+        const pendingOfferFresh = pendingOfferTs && !Number.isNaN(pendingOfferTs.getTime())
+          ? ((now - pendingOfferTs) / (1000 * 60)) <= 60
+          : false; // 60 minutes
         const pendingFee = sessionData && sessionData.pendingFeeDetail ? sessionData.pendingFeeDetail : null;
         const pendingFeeTs = pendingFee && pendingFee.ts ? new Date(pendingFee.ts) : null;
         const pendingFeeFresh = pendingFeeTs && !Number.isNaN(pendingFeeTs.getTime()) ? ((now - pendingFeeTs) / (1000 * 60)) <= 30 : false; // 30 minutes
         const wantsTotal = isTotalCostRequest(trimmed);
-        const choice = parseRegistrationInfoChoice(trimmed);
+        let choice = parseRegistrationInfoChoice(trimmed);
         const keywordOnly = /^(alur|biaya|kontak)$/i.test(trimmed);
+
+        // If we just offered: "mau saya jelaskan biaya juga?", interpret short replies.
+        // This prevents "iya/boleh/ok" from drifting into unrelated flows.
+        let fromCostOffer = false;
+        if (program && pendingOffer && pendingOfferFresh) {
+          if (isShortNegation(trimmed)) {
+            // User declined cost explanation.
+            try {
+              const currentState = session ? session.state : 'root';
+              const newData = { ...sessionData };
+              delete newData.pendingRegistrationCostOffer;
+              delete sessionData.pendingRegistrationCostOffer;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingRegistrationCostOffer (declined)');
+            }
+
+            await sendBotMessage(chatId, 'Baik, kak. Kalau ada yang ingin ditanyakan lagi, silakan chat ya.');
+            return res.send({ ok: true, source: 'registration_cost_offer_declined', degree: 'S1', program });
+          }
+
+          // If user says a short "yes" without specifying a topic, treat it as accepting the cost offer.
+          if (!choice && isShortAffirmation(trimmed)) {
+            choice = 'biaya';
+            fromCostOffer = true;
+          }
+
+          // If user explicitly chose a topic (biaya/syarat/kontak/alur), clear the pending offer.
+          if (choice) {
+            if (choice === 'biaya') fromCostOffer = true;
+            try {
+              const currentState = session ? session.state : 'root';
+              const newData = { ...sessionData };
+              delete newData.pendingRegistrationCostOffer;
+              delete sessionData.pendingRegistrationCostOffer;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingRegistrationCostOffer');
+            }
+          } else {
+            // If reply is short/unclear and not a new question, reprompt and keep the pending offer alive.
+            const raw = String(trimmed || '').trim();
+            const looksLikeNewQuestion = looksLikeProgramSpecificQuestion(raw);
+            const isShort = raw && raw.length <= 24;
+            if (isShort && !looksLikeNewQuestion && !isAcknowledgementOnly(raw)) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...sessionData, pendingRegistrationCostOffer: { ts: new Date().toISOString(), program } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to refresh pendingRegistrationCostOffer');
+              }
+
+              await sendBotMessage(chatId, 'Kalau kakak mau saya jelaskan biayanya, balas: biaya.\nKalau tidak, balas: tidak.');
+              return res.send({ ok: true, source: 'registration_cost_offer_reprompt', degree: 'S1', program });
+            }
+
+            // If user changes topic / asks a question, clear pending so it won't interfere later.
+            if (looksLikeNewQuestion) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...sessionData };
+                delete newData.pendingRegistrationCostOffer;
+                delete sessionData.pendingRegistrationCostOffer;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingRegistrationCostOffer (new topic)');
+              }
+            }
+          }
+        }
 
         // If we previously asked the user to clarify which "biaya" they mean, answer only the chosen topic.
         if (flow && flow.degree === 'S1' && program && pendingFeeFresh) {
@@ -5131,7 +5226,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             // If user just says "biaya" (too broad), ask a clarifying question instead of returning a generic RAG answer.
             // This prevents irrelevant policy bullets (cuti/refund/wisuda) from showing up unless asked.
             const isGenericBiaya = /^biaya[\s\?\!\.]*$/i.test(trimmed);
-            if (isGenericBiaya) {
+            if (isGenericBiaya && !fromCostOffer) {
               try {
                 const currentState = session ? session.state : 'root';
                 const newData = { ...sessionData, pendingFeeDetail: { ts: new Date().toISOString(), program } };
@@ -5342,16 +5437,75 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
         }
 
-        await sendBotMessage(
-          chatId,
-          `Oke, kak. Untuk S1 Program Studi ${s1Program}.\n` +
-            'Kakak mau info yang mana?\n' +
-            '- Alur/langkah pendaftaran\n' +
-            '- Biaya\n' +
-            '- Kontak\n\n' +
-            'Balas: alur / biaya / kontak.'
-        );
-        return res.send({ ok: true, source: 'registration_flow', stage: 'done', degree: 'S1', program: s1Program });
+        // Default UX after program pick: requirements/docs first, then offer costs.
+        // Avoid repeating the docs list if we already sent it recently.
+        // Persist a short-lived pending flag so replies like "iya/boleh" don't drift.
+        const docsLastSentAt = sessionData && sessionData.admissionDocsLastSentAt ? new Date(sessionData.admissionDocsLastSentAt) : null;
+        const docsFresh = docsLastSentAt && !Number.isNaN(docsLastSentAt.getTime())
+          ? ((now - docsLastSentAt) / (1000 * 60)) <= 60
+          : false; // 60 minutes
+
+        try {
+          const currentState = session ? session.state : 'root';
+          const offerData = {
+            ...sessionData,
+            registrationFlow: { stage: 'done', degree: 'S1', program: s1Program, startedAt: now.toISOString() },
+            lastProgramHint: s1Program,
+            pendingRegistrationCostOffer: { ts: new Date().toISOString(), program: s1Program },
+            // Only update this timestamp when we will actually include the docs list.
+            ...(docsFresh ? {} : { admissionDocsLastSentAt: new Date().toISOString() })
+          };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: offerData },
+            update: { state: currentState, data: offerData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist pendingRegistrationCostOffer');
+        }
+
+        const applicantType = sessionData && sessionData.admissionApplicantType ? String(sessionData.admissionApplicantType) : '';
+        const lines = [];
+        lines.push(`Oke, kak. Untuk S1 Program Studi ${s1Program}.`);
+        lines.push('');
+
+        if (docsFresh) {
+          lines.push('Syarat & dokumen pendaftaran sudah saya kirim di pesan sebelumnya ya, kak.');
+        } else {
+          if (applicantType === 'baru') {
+            lines.push('Untuk mahasiswa baru, berkas yang umumnya disiapkan:');
+            lines.push('');
+            lines.push('- KTP calon mahasiswa');
+            lines.push('- Kartu Keluarga (KK)');
+            lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
+            lines.push('- Pas foto');
+          } else if (applicantType === 'transfer') {
+            lines.push('Untuk transfer/alih jenjang, berkas yang umumnya disiapkan:');
+            lines.push('');
+            lines.push('- KTP calon mahasiswa');
+            lines.push('- Kartu Keluarga (KK)');
+            lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
+            lines.push('- Pas foto');
+            lines.push('- Transkrip nilai dari kampus asal');
+            lines.push('- (Jika ada) surat keterangan pindah/transfer');
+          } else {
+            lines.push('Syarat & dokumen pendaftaran (umumnya):');
+            lines.push('');
+            lines.push('- KTP calon mahasiswa');
+            lines.push('- Kartu Keluarga (KK)');
+            lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
+            lines.push('- Pas foto');
+            lines.push('');
+            lines.push('Catatan: kalau transfer/alih jenjang biasanya diminta juga transkrip nilai dari kampus asal.');
+          }
+        }
+
+        lines.push('');
+        lines.push('Kalau kakak mau, saya bisa jelaskan biayanya juga untuk prodi ini.');
+        lines.push('Balas: biaya / tidak.');
+
+        await sendBotMessage(chatId, lines.join('\n').trim());
+        return res.send({ ok: true, source: 'registration_flow', stage: 'done', degree: 'S1', program: s1Program, followupPrompt: 'requirements_then_cost' });
       }
 
       // If the bot asked Denpasar campus follow-up and user replies "boleh", answer that directly (avoid RAG drift).

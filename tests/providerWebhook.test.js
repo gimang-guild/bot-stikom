@@ -1374,6 +1374,91 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('registration flow: after prodi pick, sends requirements/docs first and offers biaya; short "iya" triggers biaya follow-up', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-reg-req-then-cost';
+
+    // Seed flow as if we are waiting for S1 program choice.
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: {
+        registrationFlow: { stage: 'choose_program', degree: 'S1', startedAt: new Date().toISOString() },
+        admissionApplicantType: 'baru'
+      }
+    });
+
+    // 1) User picks program
+    const res1 = await request(app).post('/provider/webhook').send({ chatId, text: 'prodi ti' });
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('registration_flow');
+    expect(res1.body.stage).toBe('done');
+    expect(String(res1.body.program || '')).toMatch(/Teknologi\s+Informasi/i);
+
+    const msg1 = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(msg1.toLowerCase()).toContain('berkas');
+    expect(msg1.toLowerCase()).toContain('ktp');
+    expect(msg1.toLowerCase()).toContain('balas: biaya / tidak');
+    expect(msg1.toLowerCase()).not.toContain('balas: alur / biaya / kontak');
+
+    const persisted1 = sessionStore.get(chatId);
+    expect(persisted1).toBeTruthy();
+    expect(persisted1.data && persisted1.data.pendingRegistrationCostOffer && persisted1.data.pendingRegistrationCostOffer.ts).toBeTruthy();
+
+    // 2) Short yes -> should be interpreted as accepting cost offer
+    provider.sendMessage.mockClear();
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'RINCIAN_BIAYA_OK', source: 'rag', contexts: [] });
+
+    const res2 = await request(app).post('/provider/webhook').send({ chatId, text: 'iya' });
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('registration_followup');
+    expect(res2.body.choice).toBe('biaya');
+
+    const msg2 = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(msg2).toMatch(/RINCIAN_?BIAYA_?OK/i);
+
+    const persisted2 = sessionStore.get(chatId);
+    expect(persisted2).toBeTruthy();
+    expect(persisted2.data && persisted2.data.pendingRegistrationCostOffer).toBeFalsy();
+  });
+
+  test('registration flow: does not repeat docs list if it was just sent recently', async () => {
+    const chatId = 'user-reg-no-repeat-docs';
+    const recently = new Date(Date.now() - 2 * 60 * 1000).toISOString(); // 2 minutes ago
+
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: {
+        registrationFlow: { stage: 'choose_program', degree: 'S1', startedAt: new Date().toISOString() },
+        admissionApplicantType: 'baru',
+        admissionDocsLastSentAt: recently
+      }
+    });
+
+    const res = await request(app).post('/provider/webhook').send({ chatId, text: 'TI' });
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('registration_flow');
+    expect(res.body.stage).toBe('done');
+
+    const msg = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(msg.toLowerCase()).toContain('sudah saya kirim');
+    expect(msg.toLowerCase()).toContain('balas: biaya / tidak');
+    expect(msg.toLowerCase()).not.toContain('ktp');
+    expect(msg.toLowerCase()).not.toContain('kartu keluarga');
+
+    const persisted = sessionStore.get(chatId);
+    expect(persisted).toBeTruthy();
+    expect(persisted.data && persisted.data.pendingRegistrationCostOffer).toBeTruthy();
+  });
+
   test('registration flow: stage choose_degree accepts "S1" reply even if lastBot context is missing (race-safe)', async () => {
     const chatId = 'user-reg-degree-followup-race';
 
