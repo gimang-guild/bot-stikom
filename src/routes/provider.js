@@ -3539,16 +3539,28 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             /\?/.test(raw) ||
             /\b(berapa|apa|bagaimana|gimana|kapan|dimana|di\s*mana|jadwal|syarat|dokumen|kontak|biaya|pendaftaran|registrasi|dpp|semester|cicil|cicilan|prodi|program\s+studi|akreditasi|beasiswa|lokasi|alamat|fasilitas|karier|karir|lulusan)\b/i.test(raw);
 
+          if (!looksLikeNewQuestion) {
+            // Re-persist pending flag so the next reply (1/2/total/potongan)
+            // is reliably interpreted as a follow-up selection.
+            const repromptData = {
+              ...clearedData,
+              pendingFollowupChoice: { type: 'total_vs_discount', ts: new Date().toISOString() }
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: repromptData },
+              update: { state: currentState, data: repromptData }
+            });
+
+            await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
+            return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
+          }
+
           await prisma.session.upsert({
             where: { chatId },
             create: { chatId, state: currentState, data: clearedData },
             update: { state: currentState, data: clearedData }
           });
-
-          if (!looksLikeNewQuestion) {
-            await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
-            return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
-          }
           // Otherwise, continue normal flow below.
         }
       }
@@ -5203,9 +5215,12 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
       // If last bot asked degree choice, and user replies just S1/S2, move to program choice.
       if (degree && !s1Program) {
+        const flow = sessionData && sessionData.registrationFlow ? sessionData.registrationFlow : null;
+        const stage = flow && flow.stage ? String(flow.stage) : '';
         const ctx = await getConversationContext(chatId);
         const lastBot = ctx && ctx.lastBot ? ctx.lastBot : '';
-        if (!lastBotAskedDegreeChoice(lastBot)) {
+        const askedInFlow = stage === 'choose_degree';
+        if (!askedInFlow && !lastBotAskedDegreeChoice(lastBot)) {
           // If the bot didn't ask, don't force the flow.
         } else {
         try {

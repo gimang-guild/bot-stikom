@@ -1374,6 +1374,38 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('registration flow: stage choose_degree accepts "S1" reply even if lastBot context is missing (race-safe)', async () => {
+    const chatId = 'user-reg-degree-followup-race';
+
+    // Seed flow state as if we already asked the user to pick S1/S2.
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: { registrationFlow: { stage: 'choose_degree', startedAt: new Date().toISOString() } }
+    });
+
+    // No chat history -> ctx.lastBot will be empty.
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app).post('/provider/webhook').send({ chatId, text: 'S1' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('registration_flow');
+    expect(res.body.stage).toBe('choose_program');
+    expect(res.body.degree).toBe('S1');
+
+    const msg = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(msg).toMatch(/Balas:\s*SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
+
+    const persisted = sessionStore.get(chatId);
+    expect(persisted).toBeTruthy();
+    expect(persisted.data && persisted.data.registrationFlow).toBeTruthy();
+    expect(persisted.data.registrationFlow.stage).toBe('choose_program');
+    expect(persisted.data.registrationFlow.degree).toBe('S1');
+  });
+
   test('returns 400 when chatId missing', async () => {
     const res = await request(app)
       .post('/provider/webhook')
@@ -1730,6 +1762,65 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toContain('Total biaya awal masuk: Rp 16.000.000');
     expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('pending dual-offer: unclear reply triggers reprompt and keeps pending so next choice works', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-followup-reprompt';
+
+    // Seed pending follow-up choice in session (as if we already asked the 1/2 question)
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: { pendingFollowupChoice: { type: 'total_vs_discount', ts: new Date().toISOString() } }
+    });
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    // 1) Unclear reply -> reprompt + pending should remain
+    const res1 = await request(app).post('/provider/webhook').send({ chatId, text: 'iya' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('followup_disambiguate_total_vs_discount');
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const repromptText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(repromptText).toMatch(/Mau pilih yang mana/i);
+    expect(repromptText).toMatch(/1\)\s*Hitung/i);
+    expect(repromptText).toMatch(/2\)\s*Jelaskan/i);
+
+    const persistedAfterReprompt = sessionStore.get(chatId);
+    expect(persistedAfterReprompt).toBeTruthy();
+    expect(persistedAfterReprompt.data && persistedAfterReprompt.data.pendingFollowupChoice).toBeTruthy();
+    expect(persistedAfterReprompt.data.pendingFollowupChoice.type).toBe('total_vs_discount');
+
+    // 2) User picks option 2 -> should call RAG and clear pending
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'DISCOUNT_OK',
+      source: 'rag',
+      contexts: []
+    });
+
+    const res2 = await request(app).post('/provider/webhook').send({ chatId, text: '2' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('followup_discount_gelombang');
+    expect(rag.query).toHaveBeenCalled();
+
+    const discountText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(discountText).toMatch(/DISCOUNT_?OK/i);
+
+    const persistedAfterChoice = sessionStore.get(chatId);
+    expect(persistedAfterChoice).toBeTruthy();
+    expect(persistedAfterChoice.data && persistedAfterChoice.data.pendingFollowupChoice).toBeFalsy();
   });
 
   test('pending dual-offer choice does not hijack a new explicit question (clears pending and answers deterministically)', async () => {
