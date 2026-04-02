@@ -147,8 +147,11 @@ module.exports = function (provider) {
 
     // Common selection formats after the bot asked user to choose a prodi.
     if (/^(si|ti|bd|sk)$/.test(normalized)) return true;
+    if (/^(utb|dnui)$/.test(normalized)) return true;
+    if (/^help(\s+university)?$/.test(normalized)) return true;
     if (/\b(prodi|jurusan|program\s+studi)\b/i.test(t)) return true;
     if (/\b(sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer)\b/i.test(t)) return true;
+    if (/\b(dual\s*degree|international\s+class|kelas\s+internasional|internasional)\b/i.test(t)) return true;
     return false;
   }
 
@@ -158,6 +161,28 @@ module.exports = function (provider) {
     if (!t) return '';
     // Strip common fillers.
     return t.replace(/^(prodi|program\s+studi|jurusan)\s*[:\-]?\s*/i, '').trim();
+  }
+
+  function extractDualDegreeHint(rawText) {
+    const raw = String(rawText || '').trim();
+    if (!raw) return null;
+    const t = raw.toLowerCase().replace(/\s{2,}/g, ' ').trim();
+
+    // Accept ultra-short partner picks (the bot sometimes asks users to reply with UTB/DNUI/HELP).
+    if (t === 'utb') return 'Dual Degree UTB (Bisnis Digital)';
+    if (t === 'dnui') return 'Dual Degree DNUI (Bisnis Digital)';
+    if (t === 'help') return 'Dual Degree HELP University (Sistem Informasi)';
+
+    const hasUtb = /(\butb\b|universitas\s+teknologi\s+bandung)/i.test(t);
+    const hasDnui = /(\bdnui\b|dalian\s+neusoft)/i.test(t);
+    const hasHelpUni = /help\s+university/i.test(t);
+
+    if (hasUtb) return 'Dual Degree UTB (Bisnis Digital)';
+    if (hasDnui) return 'Dual Degree DNUI (Bisnis Digital)';
+    if (hasHelpUni) return 'Dual Degree HELP University (Sistem Informasi)';
+
+    if (/dual\s*degree/i.test(t)) return 'Program Dual Degree';
+    return null;
   }
 
   function parseFeeDetailChoice(rawText) {
@@ -176,7 +201,7 @@ module.exports = function (provider) {
     if (/\b(biaya|uang)\s+(pendaftaran|daftar|registrasi)\b/i.test(t)) return 'pendaftaran';
     if (/^\s*(daftar|registrasi)\s*$/i.test(t)) return 'pendaftaran';
     if (/\bdpp\b/.test(t)) return 'dpp';
-    if (/(per\s*semester|biaya\s+semester|uang\s+kuliah|ukt\b)/.test(t)) return 'semester';
+    if (/(per\s*semester|biaya\s+semester|biaya\s+kuliah|uang\s+kuliah|ukt\b)/.test(t)) return 'semester';
     if (/(cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/.test(t)) return 'cicilan';
 
     if (/(ketentuan\s+biaya|aturan\s+biaya|syarat\s+biaya|berlaku\s+selama\s+masa\s+studi|masa\s+studi\s+normal)/.test(t)) return 'general_terms';
@@ -5276,6 +5301,55 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       return res.send({ ok: true, source: 'program_list' });
     }
 
+    // Tuition fee question without specifying prodi/program: ask a follow-up first.
+    // This avoids generic fallbacks and enables RAG to retrieve the right fee table.
+    try {
+      const trimmedFee = String(text || '').trim();
+      const feeChoice = parseFeeDetailChoice(trimmedFee);
+      const wantsTuition = feeChoice === 'semester' || /\b(biaya|uang)\s+kuliah\b/i.test(trimmedFee) || /\bukt\b/i.test(trimmedFee);
+
+      const hasProgramInText = !!(extractProgramHint(trimmedFee) || parseS1ProgramChoice(trimmedFee) || extractDualDegreeHint(trimmedFee));
+      const hasProgramInSession = !!(sessionData && sessionData.lastProgramHint);
+
+      if (isRagEnabled() && wantsTuition && !hasProgramInText && !hasProgramInSession) {
+        await sendBotMessage(
+          chatId,
+          'Untuk info biaya kuliah, kakak ingin mendaftar prodi atau program Dual Degree yang mana?\n' +
+            '- Sistem Informasi (SI)\n' +
+            '- Teknologi Informasi (TI)\n' +
+            '- Bisnis Digital (BD)\n' +
+            '- Sistem Komputer (SK)\n\n' +
+            'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
+        );
+
+        // Persist the original question so a short reply like "SI" can be expanded into a full RAG query.
+        try {
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = {
+            ...prevData,
+            pendingProgramSelection: {
+              ts: new Date().toISOString(),
+              intent: 'tuition_fee',
+              question: trimmedFee,
+              feeChoice: feeChoice || null
+            }
+          };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection (tuition_fee)');
+        }
+
+        return res.send({ ok: true, source: 'tuition_fee_need_program' });
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Tuition-fee follow-up prompt failed');
+    }
+
     // Fast-path: user replies with only the wave key (e.g., "2 b", "1c", "khusus").
     // This often happens right after we ask "gelombang yang mana?".
     // IMPORTANT: do NOT hijack explicit "gelombang 3a" messages here — those are ambiguous
@@ -5489,8 +5563,39 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           if (enableContextFollowupsEarly && shortEarly && looksLikePickEarly && (pendingFresh || lastBotAsks)) {
             const normalizedPick = normalizeProgramSelectionText(trimmedEarly);
-            const programPick = extractProgramHint(normalizedPick) || extractProgramHint(trimmedEarly);
+            const programPick =
+              extractProgramHint(normalizedPick) ||
+              extractProgramHint(trimmedEarly) ||
+              parseS1ProgramChoice(normalizedPick) ||
+              parseS1ProgramChoice(trimmedEarly) ||
+              extractDualDegreeHint(normalizedPick) ||
+              extractDualDegreeHint(trimmedEarly);
             if (programPick) {
+              // If user only said "dual degree" without picking the partner, ask a 1-step clarification.
+              if (/^Program\s+Dual\s+Degree$/i.test(String(programPick).trim())) {
+                // Keep the pending selection alive.
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const prevData = sessionData || {};
+                  const newPending = { ...(pendingSel || {}), ts: new Date().toISOString() };
+                  const newData = { ...prevData, pendingProgramSelection: newPending };
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: newData },
+                    update: { state: currentState, data: newData }
+                  });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to refresh pendingProgramSelection (dual degree)');
+                }
+
+                await sendBotMessage(chatId, 'Siap, kakak pilih program Dual Degree yang mana?\nBalas: UTB / DNUI / HELP.');
+                return res.send({ ok: true, source: 'dual_degree_need_partner' });
+              }
+
+              const pendingIntent = pendingSel && pendingSel.intent ? String(pendingSel.intent) : '';
+              const pendingQuestion = pendingSel && pendingSel.question ? String(pendingSel.question || '').trim() : '';
+              const pendingFeeChoice = pendingSel && pendingSel.feeChoice ? String(pendingSel.feeChoice) : null;
+
               // Persist lastProgramHint and clear pending flag.
               try {
                 const currentState = session ? session.state : 'root';
@@ -5504,6 +5609,40 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 });
               } catch (e) {
                 logger.warn({ err: e.message }, '[Provider] Failed to persist program selection');
+              }
+
+              // If the program pick was requested as a clarification for a tuition-fee question,
+              // answer it immediately using the original question + selected program.
+              if (pendingIntent === 'tuition_fee' && pendingQuestion) {
+                const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+
+                // Rewrite to the doc's canonical phrasing so retrieval is more reliable.
+                const inferred = pendingFeeChoice || parseFeeDetailChoice(pendingQuestion);
+                const answerQ = inferred === 'semester'
+                  ? 'Berapa biaya pendidikan per semester (biaya kuliah) yang tertulis untuk program studi ini? Sebutkan nominalnya.'
+                  : pendingQuestion;
+
+                const q = `Program Studi: ${programPick}\n${answerQ}`;
+                const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: answerQ, minScore: 0 });
+                if (ragResult && ragResult.success && ragResult.answer) {
+                  await sendBotMessage(chatId, ragResult.answer);
+                  return res.send({ ok: true, source: 'tuition_fee_program_pick_rag', program: programPick, ragUsed: true });
+                }
+
+                // Deterministic fallback (bundled fee table) if RAG didn't return an answer.
+                try {
+                  if (HAS_BUNDLED_RAG_INDEX) {
+                    const choice = inferred;
+                    const feeBasics = extractFeeBasicsFromBundledIndex();
+                    const fast = buildFastFeeAnswer(programPick, choice, feeBasics);
+                    if (fast) {
+                      await sendBotMessage(chatId, fast);
+                      return res.send({ ok: true, source: 'tuition_fee_program_pick_fast', program: programPick, choice });
+                    }
+                  }
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Tuition-fee fast fallback failed');
+                }
               }
 
               // If user already asked a specific question along with the pick, answer via RAG.

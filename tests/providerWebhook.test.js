@@ -183,6 +183,64 @@ describe('Provider webhook', () => {
     expect(sentText).toMatch(/admin/);
   });
 
+  test('tuition fee question without prodi -> asks program/dual degree, then answers after program pick', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-chat', text: 'Berapa biaya kuliah di STIKOM Bali?' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('tuition_fee_need_program');
+
+    // First reply should be a follow-up question (no RAG call yet).
+    expect(rag.query).toHaveBeenCalledTimes(0);
+    const firstText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(firstText).toMatch(/biaya\s+kuliah/i);
+    expect(firstText).toMatch(/prodi|program/i);
+    expect(firstText).toMatch(/dual\s*degree/i);
+    expect(firstText).toMatch(/\bSI\b|\bTI\b|\bBD\b|\bSK\b/);
+
+    // Pending selection should be persisted in session.
+    const s1 = sessionStore.get('fee-chat');
+    expect(s1).toBeTruthy();
+    expect(s1.data).toBeTruthy();
+    expect(s1.data.pendingProgramSelection).toBeTruthy();
+    expect(s1.data.pendingProgramSelection.intent).toBe('tuition_fee');
+    expect(String(s1.data.pendingProgramSelection.question || '')).toMatch(/biaya\s+kuliah/i);
+
+    // Now user picks a program code.
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'RAG FEE ANSWER SI', source: 'rag', contexts: [] });
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-chat', text: 'SI' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('tuition_fee_program_pick_rag');
+
+    expect(rag.query).toHaveBeenCalledTimes(1);
+    expect(String(rag.query.mock.calls[0][0] || '')).toMatch(/Program\s+Studi:\s*Sistem\s+Informasi/i);
+    expect(String(rag.query.mock.calls[0][0] || '')).toMatch(/biaya\s+pendidikan\s+per\s+semester|biaya\s+kuliah/i);
+
+    const secondText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(secondText).toContain('RAG FEE ANSWER SI');
+
+    // Pending selection should be cleared and program hint remembered.
+    const s2 = sessionStore.get('fee-chat');
+    expect(s2).toBeTruthy();
+    expect(s2.data.pendingProgramSelection).toBeUndefined();
+    expect(s2.data.lastProgramHint).toBe('Sistem Informasi');
+  });
+
   test('faculty question: if RAG says "not in data", route uses website excerpt fallback when enabled', async () => {
     process.env.ENABLE_RAG = 'true';
     process.env.ENABLE_WEB_SEARCH_FALLBACK = 'true';
