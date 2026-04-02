@@ -242,6 +242,67 @@ describe('Provider webhook', () => {
     expect(s2.data.lastProgramHint).toBe('Sistem Informasi');
   });
 
+  test('program-pick menu: reply "syarat dan dokumen" after program_pick_prompt is handled deterministically (no fallback)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'prog-pick-syarat';
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    // 1) Ask program list to trigger pendingProgramSelection.
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'prodi apa saja yang ada?' })
+      .expect(200);
+
+    const s1 = sessionStore.get(chatId);
+    expect(s1).toBeTruthy();
+    expect(s1.data && s1.data.pendingProgramSelection).toBeTruthy();
+
+    // 2) Pick a program -> bot should show the program info menu prompt.
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'SK' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('program_pick_prompt');
+
+    const s2 = sessionStore.get(chatId);
+    expect(s2).toBeTruthy();
+    expect(s2.data && s2.data.pendingProgramSelection).toBeUndefined();
+    expect(s2.data && s2.data.lastProgramHint).toBe('Sistem Komputer');
+    expect(s2.data && s2.data.pendingProgramInfoMenu).toBeTruthy();
+
+    // 3) Choose "syarat dan dokumen" -> should be answered without slow RAG/fallback.
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    const res3 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'syarat dan dokumen' });
+
+    expect(res3.status).toBe(200);
+    expect(res3.body.ok).toBe(true);
+    expect(res3.body.source).toBe('program_pick_info_menu');
+    expect(res3.body.choice).toBe('syarat');
+
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/KTP/i);
+    expect(sentText).toMatch(/KK|Kartu\s*Keluarga/i);
+    expect(sentText).not.toMatch(/Maaf\s+kak,\s+saya\s+belum\s+bisa\s+menjawab/i);
+
+    const s3 = sessionStore.get(chatId);
+    expect(s3).toBeTruthy();
+    expect(s3.data && s3.data.pendingProgramInfoMenu).toBeUndefined();
+  });
+
   test('faculty question: if RAG says "not in data", route uses website excerpt fallback when enabled', async () => {
     process.env.ENABLE_RAG = 'true';
     process.env.ENABLE_WEB_SEARCH_FALLBACK = 'true';

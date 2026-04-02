@@ -140,6 +140,22 @@ module.exports = function (provider) {
       /(prodi|program\s+studi|jurusan)[\s\S]{0,40}yang\s+mana\?/i.test(t);
   }
 
+  function lastBotAskedProgramInfoMenu(lastBotText) {
+    const t = String(lastBotText || '').toLowerCase();
+    if (!t.trim()) return false;
+
+    const asks = /\bmau\s+(info|tanya\s+info)\s+yang\s+mana\?/i.test(t);
+    if (!asks) return false;
+
+    // Require all key options so we don't mis-detect unrelated questions.
+    const hasBiaya = /\bbiaya\b/i.test(t);
+    const hasJadwal = /\bjadwal\b/i.test(t);
+    const hasSyarat = /\b(syarat|dokumen|berkas|persyaratan)\b/i.test(t);
+    const hasKontak = /\bkontak\b/i.test(t);
+
+    return hasBiaya && hasJadwal && hasSyarat && hasKontak;
+  }
+
   function looksLikeProgramSelectionReply(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return false;
@@ -2582,6 +2598,23 @@ module.exports = function (provider) {
     return null;
   }
 
+  function parseProgramInfoMenuChoice(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return null;
+    if (t.length > 80) return null;
+
+    // Avoid unrelated intents that might overlap with these keywords.
+    if (/\b(beasiswa|akreditasi|fasilitas|karier|karir|lokasi|alamat)\b/i.test(t)) return null;
+
+    if (/\b(syarat|persyaratan|dokumen|berkas|formulir)\b/i.test(t)) return 'syarat';
+    if (/\b(jadwal|kalender|tanggal|deadline|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang)\b/i.test(t)) return 'jadwal';
+    if (/\b(kontak|hubungi|nomor|telepon|telp|wa\b|whatsapp|email|website)\b/i.test(t)) return 'kontak';
+    // Keep biaya last; it is broad.
+    if (/\b(biaya|dpp|semester|per\s*semester|ukt\b|uang\s+kuliah|cicil|cicilan|pembayaran)\b/i.test(t)) return 'biaya';
+
+    return null;
+  }
+
   function isTotalCostRequest(text) {
     const t = String(text || '').trim().toLowerCase();
     if (!t) return false;
@@ -3701,6 +3734,70 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Scholarship shorthand expansion failed');
+    }
+
+    // Pending program-pick info menu:
+    // After the bot shows: "Kakak mau info yang mana? (Biaya/Jadwal PMB/Syarat & dokumen/Kontak PMB)",
+    // accept short replies like "syarat dan dokumen" even if they omit the words PMB/pendaftaran.
+    // This prevents falling into the slow generic RAG path (timeout + fallback).
+    try {
+      const trimmed = String(text || '').trim();
+      const short = trimmed && trimmed.length <= 60;
+      const choice = short ? parseProgramInfoMenuChoice(trimmed) : null;
+
+      if (choice === 'syarat') {
+        const pending = sessionData && sessionData.pendingProgramInfoMenu ? sessionData.pendingProgramInfoMenu : null;
+        const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+        const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime())
+          ? ((now - pendingTs) / (1000 * 60)) <= 60
+          : false; // 60 minutes
+
+        // If the pending flag isn't available (race/older prompt), fall back to last-bot detection.
+        let lastBotAsks = false;
+        if (!pendingFresh) {
+          const ctx = await getConversationContext(chatId);
+          lastBotAsks = lastBotAskedProgramInfoMenu(ctx && ctx.lastBot ? ctx.lastBot : '');
+        }
+
+        if (pendingFresh || lastBotAsks) {
+          const program =
+            (pending && pending.program ? String(pending.program) : null) ||
+            (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+            null;
+
+          const lines = [];
+          if (program) lines.push(`Siap, kak. Untuk Prodi ${program}, syarat & dokumen pendaftaran (umumnya):`);
+          else lines.push('Siap, kak. Syarat & dokumen pendaftaran (umumnya):');
+          lines.push('');
+          lines.push('- KTP calon mahasiswa');
+          lines.push('- Kartu Keluarga (KK)');
+          lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
+          lines.push('- Pas foto');
+          lines.push('');
+          lines.push('Catatan: kalau transfer/alih jenjang biasanya diminta juga transkrip nilai dari kampus asal (dan jika ada, surat keterangan pindah/transfer).');
+
+          await sendBotMessage(chatId, lines.join('\n').trim());
+
+          // Best-effort: clear pending menu + remember docs were just sent to avoid repeats.
+          try {
+            const currentState = session ? session.state : 'root';
+            const prevData = sessionData || {};
+            const newData = { ...prevData, admissionDocsLastSentAt: new Date().toISOString() };
+            delete newData.pendingProgramInfoMenu;
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pendingProgramInfoMenu / set admissionDocsLastSentAt');
+          }
+
+          return res.send({ ok: true, source: 'program_pick_info_menu', choice: 'syarat', program });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending program-pick info menu handler failed');
     }
 
     // Pending total-cost computation:
@@ -6079,6 +6176,26 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   '- Kontak PMB\n\n' +
                   'Balas misalnya: "biaya" atau "rincian biaya".'
               );
+              // Persist a short-lived flag so a fast reply like "syarat dan dokumen" is interpreted
+              // as choosing this menu (even if it omits "PMB/pendaftaran").
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = {
+                  ...prevData,
+                  lastProgramHint: programPick,
+                  pendingProgramInfoMenu: { ts: new Date().toISOString(), program: programPick }
+                };
+                delete newData.pendingProgramSelection;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramInfoMenu');
+              }
+
               return res.send({ ok: true, source: 'program_pick_prompt', program: programPick });
             }
           }
