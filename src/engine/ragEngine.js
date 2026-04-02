@@ -1781,7 +1781,14 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   // Only handle fee/cost breakdown requests (not discounts/schedule).
   // NOTE: do not treat the bare word "semester" as a cost trigger, because it also appears
   // in scholarship/ranking contexts (e.g., "semester 1 ranking 1").
-  const asksCost = /(biaya|rincian|detail|komponen|lainnya|dpp|per\s*semester|biaya\s*semester|pendaftaran|registrasi|pembayaran)/i.test(qLower);
+  // Also: do NOT treat the bare word "pendaftaran" as a fee trigger, because users often ask
+  // "persyaratan pendaftaran" and that must not drift to biaya.
+  const mentionsCostCore = /(biaya|rincian|detail|komponen|lainnya|dpp|per\s*semester|biaya\s*semester|pembayaran|cicil|cicilan|\brp\b|rupiah)/i.test(qLower);
+  const mentionsRegistrationFee = /(pendaftaran|registrasi)/i.test(qLower) && (mentionsCostCore || /(berapa|nominal|tarif|uang)/i.test(qLower));
+  const mentionsRequirements = /(syarat|persyaratan|dokumen|berkas|formulir|lampiran)/i.test(qLower);
+  if (mentionsRequirements && !mentionsCostCore) return null;
+
+  const asksCost = mentionsCostCore || mentionsRegistrationFee;
   if (!asksCost) return null;
   if (/(potongan|diskon)/i.test(qLower)) return null;
   if (/(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|tanggal)/i.test(qLower)) return null;

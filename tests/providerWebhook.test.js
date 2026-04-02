@@ -15,7 +15,8 @@ jest.mock('../src/db', () => ({
     findUnique: jest.fn().mockResolvedValue(null)
   },
   trainingData: {
-    count: jest.fn().mockResolvedValue(0)
+    count: jest.fn().mockResolvedValue(0),
+    findFirst: jest.fn().mockResolvedValue(null)
   },
   session: {
     findUnique: jest.fn().mockResolvedValue(null),
@@ -657,6 +658,47 @@ describe('Provider webhook', () => {
     // Pending fee detail should be cleared because user switched topic.
     const afterFollowup = sessionStore.get(chatId);
     expect(afterFollowup && afterFollowup.data && afterFollowup.data.pendingFeeDetail).toBeUndefined();
+  });
+
+  test('requirements fallback: when RAG has no answer, respond using FORMULIR PENDAFTARAN training content', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-req-form-fallback';
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: null, source: 'rag-no-match', contexts: [] });
+
+    prisma.trainingData.findFirst.mockResolvedValueOnce({
+      filename: 'FORMULIR PENDAFTARAN - ITB STIKOM BALI.xlsx',
+      content:
+        '[Sheet: Sheet1]\n' +
+        'FORMULIR APLIKAN / PENDAFTARAN\n' +
+        'NAMA | :\n' +
+        'NIK | :\n' +
+        'TEMPAT/ TANGGAL LAHIR | :\n' +
+        'ALAMAT TEMPAT TINGGAL | :\n' +
+        'TELP/ HP | :\n' +
+        'EMAIL | :\n' +
+        'STATUS CALON MAHASISWA | : | BARU | TRANSFER | ALIH JENJANG\n' +
+        'PROGRAM YANG DIMINATI | : | REGULER | SISTEM INFORMASI (S1)\n' +
+        'DOUBLE DEGREE | ...\n' +
+        'TEMPAT KULIAH | : | KAMPUS  RENON | KAMPUS JIMBARAN | KAMPUS ABIANSEMAL\n' +
+        'SUMBER INFORMASI\n:'
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Apa persyaratan untuk melakukan pendaftaran kuliah di STIKOM Bali?' })
+      .expect(200);
+
+    expect(rag.query).toHaveBeenCalled();
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Formulir\s+Pendaftaran/i);
+    expect(sentText).toMatch(/Data\s+diri/i);
+    expect(sentText).toMatch(/NIK/i);
+    expect(sentText).not.toMatch(/rincian\s+biaya|\bdpp\b|per\s*semester/i);
   });
 
   test('schedule shorthand: "jadwal lengkapnya 2 a" is answered deterministically (Gelombang II A)', async () => {

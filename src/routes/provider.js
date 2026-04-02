@@ -203,6 +203,83 @@ module.exports = function (provider) {
     return true;
   }
 
+  // Best-effort fallback: if requirements questions can't be answered by RAG (no match / strict guard),
+  // answer based on the uploaded registration form training data (FORMULIR PENDAFTARAN).
+  // This keeps the bot on-topic (requirements/registration) and avoids drifting to fee breakdown.
+  let cachedAdmissionFormTraining = null; // { ts, filename, content }
+  const ADMISSION_FORM_CACHE_MS = (() => {
+    const ms = parseInt(process.env.ADMISSION_FORM_CACHE_MS || '300000', 10); // 5 minutes
+    return Number.isFinite(ms) && ms > 0 ? ms : 300000;
+  })();
+
+  function buildAdmissionRequirementsAnswerFromFormTraining(filename, content) {
+    const text = String(content || '').trim();
+    if (!text) return null;
+
+    const looksLikeForm = /\bFORMULIR\b/i.test(text) && /(APLIKAN|PENDAFTARAN)/i.test(text);
+    if (!looksLikeForm) return null;
+
+    const lines = [];
+    lines.push('Di data training yang saya punya saat ini, daftar dokumen/berkas persyaratan (mis. KTP/KK/ijazah/pas foto) belum tercantum.');
+    lines.push('Yang tersedia adalah Formulir Pendaftaran, jadi berikut data yang perlu disiapkan untuk mengisi formulir:');
+    lines.push('');
+    lines.push('- Data diri: nama, NIK, tempat/tanggal lahir, alamat, asal kabupaten, kewarganegaraan, agama');
+    lines.push('- Kontak: telp/HP, email');
+    lines.push('- Status calon mahasiswa: baru / transfer / alih jenjang');
+    lines.push('- Data pendidikan asal: asal sekolah/kampus, jurusan/jenjang (D1/D2/D3/S1 + IPK), tahun lulus, NEM');
+    lines.push('- Pilihan program & kampus: prodi/kelas yang diminati (reguler/karyawan), opsi double/double degree, lokasi kampus (Renon/Jimbaran/Abiansemal)');
+    lines.push('- Sumber informasi: presenter / customer service / pendaftar');
+    lines.push('');
+    lines.push('Kalau kakak punya dokumen “Persyaratan/Berkas PMB”, upload ke Training Data biar saya bisa rangkum dokumen yang harus disiapkan.');
+
+    return lines.join('\n').trim();
+  }
+
+  async function getAdmissionFormTrainingContent() {
+    try {
+      const nowMs = Date.now();
+      if (cachedAdmissionFormTraining && cachedAdmissionFormTraining.content && (nowMs - cachedAdmissionFormTraining.ts) <= ADMISSION_FORM_CACHE_MS) {
+        return cachedAdmissionFormTraining;
+      }
+
+      if (!prisma || !prisma.trainingData || typeof prisma.trainingData.findFirst !== 'function') return null;
+
+      let row = await prisma.trainingData.findFirst({
+        where: {
+          active: true,
+          filename: { contains: 'FORMULIR PENDAFTARAN' }
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { filename: true, content: true }
+      }).catch(() => null);
+
+      if (!row || !row.content || !String(row.content || '').trim()) {
+        row = await prisma.trainingData.findFirst({
+          where: {
+            active: true,
+            content: { contains: 'FORMULIR APLIKAN' }
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { filename: true, content: true }
+        }).catch(() => null);
+      }
+
+      const content = row && row.content ? String(row.content) : '';
+      if (!content.trim()) return null;
+
+      cachedAdmissionFormTraining = { ts: nowMs, filename: row && row.filename ? String(row.filename) : null, content };
+      return cachedAdmissionFormTraining;
+    } catch {
+      return null;
+    }
+  }
+
+  async function tryAnswerAdmissionRequirementsFromTrainingForm() {
+    const form = await getAdmissionFormTrainingContent();
+    if (!form || !form.content) return null;
+    return buildAdmissionRequirementsAnswerFromFormTraining(form.filename, form.content);
+  }
+
   function parseFeeDetailChoice(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return null;
@@ -6142,6 +6219,20 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
 
           return res.send({ ok: true, ragUsed: true });
+        }
+
+        // Requirements fallback: if RAG couldn't answer (no match / strict guard / AI error),
+        // answer based on the uploaded registration form training data.
+        try {
+          if (looksLikeAdmissionRequirementsQuestion(trimmed)) {
+            const formAnswer = await tryAnswerAdmissionRequirementsFromTrainingForm();
+            if (formAnswer) {
+              await sendBotMessage(chatId, formAnswer);
+              return res.send({ ok: true, ragUsed: true, source: 'requirements_form_fallback' });
+            }
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Requirements form fallback failed');
         }
 
         // If RAG can't answer, avoid staying silent or sending a generic fallback for common shorthand.
