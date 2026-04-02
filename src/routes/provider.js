@@ -203,6 +203,15 @@ module.exports = function (provider) {
     return true;
   }
 
+  function parseAdmissionApplicantTypeChoice(rawText) {
+    const t = String(rawText || '').trim().toLowerCase().replace(/\s{2,}/g, ' ');
+    if (!t) return null;
+    // Keep this conservative; only used when a pending flag is set.
+    if (/(^|\b)(mahasiswa\s*)?baru(\b|$)/i.test(t) || /\bmaba\b/i.test(t)) return 'baru';
+    if (/\btransfer\b/i.test(t) || /\balih\s*jenjang\b/i.test(t) || /\bpindah(an)?\b/i.test(t)) return 'transfer';
+    return null;
+  }
+
   // Best-effort fallback: if requirements questions can't be answered by RAG (no match / strict guard),
   // answer based on the uploaded registration form training data (FORMULIR PENDAFTARAN).
   // This keeps the bot on-topic (requirements/registration) and avoids drifting to fee breakdown.
@@ -3587,6 +3596,79 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Pending scholarship choice handler failed');
     }
 
+    // Pending admission applicant type selection:
+    // After the bot asks: "kakak daftar sebagai mahasiswa baru atau transfer?",
+    // interpret a short follow-up like "mahasiswa baru" as the selection instead of a new unrelated question.
+    try {
+      const pending = sessionData && sessionData.pendingAdmissionApplicantType ? sessionData.pendingAdmissionApplicantType : null;
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 24 * 60 : false; // 24 hours
+
+      if (pending && pendingFresh) {
+        const choice = parseAdmissionApplicantTypeChoice(text);
+        if (choice) {
+          const currentState = session ? session.state : 'root';
+          const clearedData = { ...(sessionData || {}) };
+          delete clearedData.pendingAdmissionApplicantType;
+          clearedData.admissionApplicantType = choice;
+
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: clearedData },
+            update: { state: currentState, data: clearedData }
+          });
+
+          const lines = [];
+          if (choice === 'baru') {
+            lines.push('Siap kak, untuk mahasiswa baru biasanya berkas yang disiapkan:');
+            lines.push('');
+            lines.push('- KTP calon mahasiswa');
+            lines.push('- Kartu Keluarga (KK)');
+            lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
+            lines.push('- Pas foto');
+            lines.push('');
+            lines.push('Kakak minat prodi yang mana? (SI / TI / BD / SK, atau Dual Degree: UTB / DNUI / HELP)');
+          } else {
+            lines.push('Siap kak, untuk transfer/alih jenjang biasanya berkas yang disiapkan:');
+            lines.push('');
+            lines.push('- KTP calon mahasiswa');
+            lines.push('- Kartu Keluarga (KK)');
+            lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
+            lines.push('- Pas foto');
+            lines.push('- Transkrip nilai dari kampus asal');
+            lines.push('- (Jika ada) surat keterangan pindah/transfer');
+            lines.push('');
+            lines.push('Kakak pindah dari jenjang/prodi apa, dan ingin masuk ke prodi apa?');
+          }
+
+          await sendBotMessage(chatId, lines.join('\n').trim());
+          return res.send({ ok: true, source: 'admission_applicant_type_followup', choice });
+        }
+
+        // If user sends a new explicit question, clear pending and proceed with normal handling.
+        const raw = String(text || '').trim();
+        const looksLikeNewQuestion =
+          /\?/.test(raw) ||
+          /\b(berapa|apa|bagaimana|gimana|kapan|dimana|di\s*mana|jadwal|syarat|dokumen|berkas|kontak|biaya|pendaftaran|registrasi|dpp|semester|cicil|cicilan|prodi|program\s+studi|akreditasi|beasiswa|lokasi|alamat)\b/i.test(raw);
+
+        if (looksLikeNewQuestion) {
+          const currentState = session ? session.state : 'root';
+          const clearedData = { ...(sessionData || {}) };
+          delete clearedData.pendingAdmissionApplicantType;
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: clearedData },
+            update: { state: currentState, data: clearedData }
+          });
+        } else {
+          await sendBotMessage(chatId, 'Kakak daftar sebagai mahasiswa baru atau transfer ya?\nBalas: baru / transfer.');
+          return res.send({ ok: true, source: 'admission_applicant_type_reprompt' });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Pending admission applicant type handler failed');
+    }
+
     // Scholarship selection shorthand (even without pending state):
     // If the user replies with a very short selection like "ranking kelas" after a long delay,
     // expand it so RAG retrieval + structured rules have enough signal.
@@ -6237,6 +6319,21 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (looksLikeAdmissionRequirementsQuestion(trimmed)) {
             const formAnswer = await tryAnswerAdmissionRequirementsFromTrainingForm();
             if (formAnswer) {
+              // Remember we're waiting for the applicant type follow-up.
+              // This avoids the next reply like "mahasiswa baru" falling into generic fallback.
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, pendingAdmissionApplicantType: { ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingAdmissionApplicantType');
+              }
+
               await sendBotMessage(chatId, formAnswer);
               return res.send({ ok: true, ragUsed: true, source: 'requirements_form_fallback' });
             }

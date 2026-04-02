@@ -701,6 +701,62 @@ describe('Provider webhook', () => {
     expect(sentText).not.toMatch(/rincian\s+biaya|\bdpp\b|per\s*semester/i);
   });
 
+  test('requirements follow-up: reply "mahasiswa baru" after bot asks applicant type is handled (no generic fallback)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-req-applicant-type-followup';
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: null, source: 'rag-no-match', contexts: [] });
+
+    prisma.trainingData.findFirst.mockResolvedValueOnce({
+      filename: 'FORMULIR PENDAFTARAN - ITB STIKOM BALI.xlsx',
+      content:
+        '[Sheet: Sheet1]\n' +
+        'FORMULIR APLIKAN / PENDAFTARAN\n' +
+        'NAMA | :\n' +
+        'NIK | :\n' +
+        'TEMPAT/ TANGGAL LAHIR | :\n' +
+        'ALAMAT TEMPAT TINGGAL | :\n' +
+        'TELP/ HP | :\n' +
+        'EMAIL | :\n' +
+        'STATUS CALON MAHASISWA | : | BARU | TRANSFER | ALIH JENJANG\n'
+    });
+
+    // 1) Ask requirements; bot should respond with fallback and set pending applicant type.
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Apa persyaratan untuk melakukan pendaftaran kuliah di STIKOM Bali?' })
+      .expect(200);
+
+    const s1 = sessionStore.get(chatId);
+    expect(s1).toBeTruthy();
+    expect(s1.data && s1.data.pendingAdmissionApplicantType).toBeTruthy();
+
+    // 2) Reply with the follow-up choice.
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'saya sebagai mahasiswa baru' })
+      .expect(200);
+
+    // Follow-up should be deterministic (no RAG call, no generic fallback copy).
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sentText2 = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText2).toMatch(/mahasiswa\s+baru/i);
+    expect(sentText2).toMatch(/KTP/i);
+    expect(sentText2).toMatch(/KK|Kartu\s*Keluarga/i);
+    expect(sentText2).not.toMatch(/Maaf\s+kak,\s+saya\s+belum\s+bisa\s+menjawab/i);
+
+    const s2 = sessionStore.get(chatId);
+    expect(s2).toBeTruthy();
+    expect(s2.data && s2.data.pendingAdmissionApplicantType).toBeUndefined();
+  });
+
   test('schedule shorthand: "jadwal lengkapnya 2 a" is answered deterministically (Gelombang II A)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
