@@ -44,6 +44,21 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
   });
 
+  test('confidence threshold: below 0.65 is treated as no answer', async () => {
+    const prev = process.env.RAG_MIN_CONFIDENCE_SCORE;
+    process.env.RAG_MIN_CONFIDENCE_SCORE = '0.65';
+
+    const res = await query('Apa persyaratan untuk melakukan pendaftaran kuliah di STIKOM Bali?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-low-confidence');
+    expect(res.answer).toBeNull();
+    expect(typeof res.confidenceScore).toBe('number');
+    expect(res.confidenceScore).toBeLessThan(0.65);
+
+    if (prev === undefined) delete process.env.RAG_MIN_CONFIDENCE_SCORE;
+    else process.env.RAG_MIN_CONFIDENCE_SCORE = prev;
+  });
+
   test('program registration fee question returns short answer (SI)', async () => {
     const res = await query('berapa biaya pendaftaran prodi si');
     expect(res && res.success).toBe(true);

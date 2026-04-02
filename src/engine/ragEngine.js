@@ -2633,6 +2633,21 @@ async function query(question, topK = 3, options = null) {
     const scored = indexForQuery.map(item => ({ item, score: cosineSimilarity(qEmb, item.embedding) }));
     scored.sort((a, b) => b.score - a.score);
 
+    // Confidence score is based on the best cosine similarity from retrieval.
+    // Typical range is [-1, 1] (often behaves like [0, 1] for relevant matches).
+    const topScoreAll = (scored && scored.length && typeof scored[0].score === 'number') ? scored[0].score : null;
+
+    const minConfidenceOverride = (typeof opts.minConfidenceScore === 'number' && Number.isFinite(opts.minConfidenceScore))
+      ? opts.minConfidenceScore
+      : null;
+    const minConfidenceEnvRaw = process.env.RAG_MIN_CONFIDENCE_SCORE;
+    const minConfidenceEnv = (minConfidenceEnvRaw !== undefined && minConfidenceEnvRaw !== null && String(minConfidenceEnvRaw).trim() !== '')
+      ? parseFloat(String(minConfidenceEnvRaw))
+      : null;
+    const minConfidenceScore = minConfidenceOverride !== null
+      ? minConfidenceOverride
+      : (Number.isFinite(minConfidenceEnv) ? minConfidenceEnv : null);
+
     const minScoreOverride = (typeof opts.minScore === 'number' && Number.isFinite(opts.minScore)) ? opts.minScore : null;
     let minScore = minScoreOverride !== null ? minScoreOverride : parseFloat(process.env.RAG_MIN_SCORE || '0.3');
 
@@ -2664,12 +2679,14 @@ async function query(question, topK = 3, options = null) {
         answer: null,
         source: 'rag-no-match',
         contexts: [],
-        debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore }
+        confidenceScore: topScoreAll,
+        debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore, minConfidenceScore: minConfidenceScore !== null ? minConfidenceScore : undefined }
       };
     }
 
     const topScored = filtered.slice(0, topK);
     const top = topScored.map(s => ({ id: s.item.id, score: s.score, chunk: s.item.chunk, trainingId: s.item.trainingId }));
+    const confidenceScoreTop = (top && top[0] && typeof top[0].score === 'number') ? top[0].score : topScoreAll;
 
     if (strict) {
       const tokens = tokenizeForRelevanceGuard(question);
@@ -2684,7 +2701,8 @@ async function query(question, topK = 3, options = null) {
           answer: null,
           source: 'rag-low-coverage',
           contexts: top,
-          debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore: top[0] ? top[0].score : null, coverage, minCoverage }
+          confidenceScore: (top && top[0] && typeof top[0].score === 'number') ? top[0].score : topScoreAll,
+          debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore: top[0] ? top[0].score : null, coverage, minCoverage, minConfidenceScore: minConfidenceScore !== null ? minConfidenceScore : undefined }
         };
       }
     }
@@ -2702,7 +2720,8 @@ async function query(question, topK = 3, options = null) {
           success: true,
           answer: cleanAnswerLanguage(currentOpen.answer),
           source: currentOpen.source || 'rag-current-open-waves',
-          contexts: top
+          contexts: top,
+          confidenceScore: confidenceScoreTop
         };
       }
 
@@ -2720,7 +2739,8 @@ async function query(question, topK = 3, options = null) {
             success: true,
             answer: `Gelombang PMB yang tersedia: ${listed}.\n\nKakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")`,
             source: 'rag-wave-list',
-            contexts: top
+            contexts: top,
+            confidenceScore: confidenceScoreTop
           };
         }
 
@@ -2728,7 +2748,8 @@ async function query(question, topK = 3, options = null) {
           success: true,
           answer: 'Gelombang PMB dibagi per gelombang. Kakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")',
           source: 'rag-wave-list',
-          contexts: top
+          contexts: top,
+          confidenceScore: confidenceScoreTop
         };
       }
 
@@ -2747,7 +2768,8 @@ async function query(question, topK = 3, options = null) {
 \n- Potongan biaya pendaftaran
 \n- Biaya pendaftaran (tanpa potongan)`,
           source: 'rag-clarify-wave',
-          contexts: top
+          contexts: top,
+          confidenceScore: confidenceScoreTop
         };
       }
     } catch (e) {
@@ -2762,7 +2784,8 @@ async function query(question, topK = 3, options = null) {
           success: true,
           answer: cleanAnswerLanguage(scheduleOverview.answer),
           source: scheduleOverview.source,
-          contexts: top
+          contexts: top,
+          confidenceScore: confidenceScoreTop
         };
       }
 
@@ -2772,7 +2795,8 @@ async function query(question, topK = 3, options = null) {
           success: true,
           answer: cleanAnswerLanguage(schedule.answer),
           source: schedule.source,
-          contexts: top
+          contexts: top,
+          confidenceScore: confidenceScoreTop
         };
       }
     } catch (e) {
@@ -2786,7 +2810,8 @@ async function query(question, topK = 3, options = null) {
         success: true,
         answer: structured.answer,
         source: structured.source,
-        contexts: top
+        contexts: top,
+        confidenceScore: confidenceScoreTop
       };
     }
 
@@ -2797,7 +2822,8 @@ async function query(question, topK = 3, options = null) {
         success: true,
         answer: cleanAnswerLanguage(feeBreakdown.answer),
         source: feeBreakdown.source,
-        contexts: top
+        contexts: top,
+        confidenceScore: confidenceScoreTop
       };
     }
 
@@ -2816,7 +2842,8 @@ async function query(question, topK = 3, options = null) {
         success: true,
         answer: cleanAnswerLanguage(scholarship.answer),
         source: scholarship.source,
-        contexts: top
+        contexts: top,
+        confidenceScore: confidenceScoreTop
       };
     }
 
@@ -2830,6 +2857,26 @@ async function query(question, topK = 3, options = null) {
       ? `Konteks percakapan terbaru:\n${conversationContext}\n\nPertanyaan user saat ini:\n${answerQuestion}`
       : answerQuestion;
 
+    // Confidence threshold (optional): if the best retrieval match is below the threshold,
+    // treat it as "no answer" so upstream can fallback/handover instead of forcing an AI reply.
+    if (minConfidenceScore !== null && Number.isFinite(confidenceScoreTop) && confidenceScoreTop < minConfidenceScore) {
+      return {
+        success: true,
+        answer: null,
+        source: 'rag-low-confidence',
+        contexts: top,
+        confidenceScore: confidenceScoreTop,
+        debug: {
+          divisionKey: divisionKey || null,
+          includeGlobal,
+          usedGlobalFallback,
+          minScoreUsed: minScore,
+          topScore: confidenceScoreTop,
+          minConfidenceScore
+        }
+      };
+    }
+
     // Gunakan AI engine (OpenAI) untuk menjawab berdasarkan konteks yang sudah ditemukan
     if (!process.env.OPENAI_API_KEY) {
       logger.error('[RAG] OPENAI_API_KEY tidak dikonfigurasi, tidak bisa memanggil OpenAI');
@@ -2837,7 +2884,8 @@ async function query(question, topK = 3, options = null) {
         success: true,
         answer: 'Maaf, engine AI belum dikonfigurasi (OPENAI_API_KEY kosong), jadi saya belum bisa menjawab saat ini.',
         source: 'rag-no-ai',
-        contexts: top
+        contexts: top,
+        confidenceScore: confidenceScoreTop
       };
     }
 
@@ -2855,6 +2903,7 @@ async function query(question, topK = 3, options = null) {
         answer: null,
         source: 'rag-ai-error',
         contexts: top,
+        confidenceScore: confidenceScoreTop,
         error: aiResult && aiResult.error ? aiResult.error : 'AI engine failed'
       };
     }
@@ -2893,7 +2942,8 @@ async function query(question, topK = 3, options = null) {
       success: true,
       answer: finalAnswer,
       source: aiResult.model || 'ai',
-      contexts: top
+      contexts: top,
+      confidenceScore: confidenceScoreTop
     };
   } catch (err) {
     logger.error({ err: err.message }, '[RAG] Query error');

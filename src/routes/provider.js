@@ -59,7 +59,7 @@ module.exports = function (provider) {
   function shouldQueueRagEval(ragResult) {
     if (!ragResult || !ragResult.success) return false;
     if (ragResult.answer) return false;
-    return ragResult.source === 'rag-no-match' || ragResult.source === 'rag-low-coverage';
+    return ragResult.source === 'rag-no-match' || ragResult.source === 'rag-low-coverage' || ragResult.source === 'rag-low-confidence';
   }
 
   async function queueRagEvalItem(chatId, questionText, divisionKey, ragResult) {
