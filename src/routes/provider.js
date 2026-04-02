@@ -185,6 +185,24 @@ module.exports = function (provider) {
     return null;
   }
 
+  function looksLikeAdmissionRequirementsQuestion(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+
+    // Requirement / document / form wording.
+    const hasReq = /(syarat|persyaratan|dokumen|berkas|formulir|lampiran|scan|fotokopi|pas\s*foto|ijazah|rapor|raport|kk\b|kartu\s+keluarga|ktp\b|akta\s+lahir)/i.test(t);
+    if (!hasReq) return false;
+
+    // Must be about admissions/registration (avoid "syarat beasiswa" etc).
+    const hasAdmission = /(pmb|pendaftaran|daftar|registrasi|penerimaan\s+mahasiswa\s+baru|mahasiswa\s+baru|kuliah)/i.test(t);
+    if (!hasAdmission) return false;
+
+    // If it explicitly asks about fee-terms, let fee handlers deal with it.
+    if (/(syarat\s+(biaya|pembayaran|cicil|cicilan)|ketentuan\s+biaya)/i.test(t)) return false;
+
+    return true;
+  }
+
   function parseFeeDetailChoice(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return null;
@@ -193,13 +211,19 @@ module.exports = function (provider) {
     // Example: "daftar ulang" / "registrasi ulang" is not the same as "biaya pendaftaran".
     if (/\b(daftar\s+ulang|registrasi\s+ulang|heregistrasi|her\s*registrasi)\b/i.test(t)) return null;
 
+    // If user is asking for admission requirements/documents, do NOT interpret "pendaftaran" as a fee choice.
+    // Example: "Apa persyaratan untuk pendaftaran?" should not become "biaya pendaftaran".
+    if (looksLikeAdmissionRequirementsQuestion(t)) {
+      const hasCostWord = /(biaya|uang|\brp\b|\bdpp\b|semester|per\s*semester|ukt\b|cicil|cicilan|pembayaran|potongan|diskon)/i.test(t);
+      if (!hasCostWord) return null;
+    }
+
     if (/\bcuti\b/.test(t)) return 'cuti';
     if (/(\bpengembalian\b|refund|dana\s+kembali|uang\s+kembali|pembatalan|batal\s+daftar)/.test(t)) return 'refund';
     if (/(sertifikasi|yudisium|wisuda)/.test(t)) return 'graduation_fees';
 
-    if (/\bpendaftaran\b/.test(t)) return 'pendaftaran';
     if (/\b(biaya|uang)\s+(pendaftaran|daftar|registrasi)\b/i.test(t)) return 'pendaftaran';
-    if (/^\s*(daftar|registrasi)\s*$/i.test(t)) return 'pendaftaran';
+    if (/^pendaftaran[\s\?\!\.]*$/.test(t)) return 'pendaftaran';
     if (/\bdpp\b/.test(t)) return 'dpp';
     if (/(per\s*semester|biaya\s+semester|biaya\s+kuliah|uang\s+kuliah|ukt\b)/.test(t)) return 'semester';
     if (/(cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/.test(t)) return 'cicilan';
@@ -2454,9 +2478,10 @@ module.exports = function (provider) {
     if (t.length > 60) return null;
 
     if (/\b(alur|cara\s+daftar|langkah|prosedur|tata\s+cara)\b/i.test(t)) return 'alur';
+    if (/\b(syarat|dokumen|berkas|persyaratan)\b/i.test(t)) return 'syarat';
     // "registrasi ulang" / "daftar ulang" is typically schedule/admin info, not cost.
     if (/\b(daftar\s+ulang|registrasi\s+ulang|heregistrasi|her\s*registrasi)\b/i.test(t)) return null;
-    if (/\b(biaya|dpp|pembayaran|cicil|cicilan|semester|pendaftaran|registrasi)\b/i.test(t)) return 'biaya';
+    if (/\b(biaya|dpp|pembayaran|cicil|cicilan|semester|per\s*semester|ukt\b|uang\s+kuliah)\b/i.test(t)) return 'biaya';
     if (/\b(kontak|hubungi|nomor|telepon|telp|wa\b|whatsapp|email|website)\b/i.test(t)) return 'kontak';
     return null;
   }
@@ -4689,7 +4714,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // If we previously asked the user to clarify which "biaya" they mean, answer only the chosen topic.
         if (flow && flow.degree === 'S1' && program && pendingFeeFresh) {
           const feeChoice = parseFeeDetailChoice(trimmed);
-          const looksLikeDifferentTopic = /\b(jadwal|syarat|dokumen|kontak|alur|beasiswa|akreditasi|fasilitas|karier|karir|lulusan|daftar\s+ulang|registrasi\s+ulang|heregistrasi|her\s*registrasi)\b/i.test(trimmed);
+            const looksLikeDifferentTopic = /\b(jadwal|syarat|persyaratan|dokumen|berkas|formulir|kontak|alur|beasiswa|akreditasi|fasilitas|karier|karir|lulusan|daftar\s+ulang|registrasi\s+ulang|heregistrasi|her\s*registrasi)\b/i.test(trimmed);
 
           if (feeChoice && !looksLikeDifferentTopic) {
             // Clear pending flag.
@@ -4812,8 +4837,22 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const trainingCount = await prisma.trainingData.count().catch(() => 0);
             if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
-              const q = `Program Studi: ${program}\n${trimmed}`;
-              const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
+              const isReq = looksLikeAdmissionRequirementsQuestion(trimmed);
+              const reqQuery =
+                'Apa saja persyaratan (syarat) dan dokumen/berkas yang dibutuhkan untuk pendaftaran kuliah (PMB) di ITB STIKOM Bali? ' +
+                'Jawab berdasarkan formulir pendaftaran/dokumen PMB yang ada. ' +
+                'Jika ada ketentuan format/ukuran/scan, sebutkan.';
+
+              const reqAnswerQ =
+                reqQuery +
+                ' Jika informasi untuk menjawab tidak tercantum, tulis: "tidak tercantum". ' +
+                'Jangan membahas biaya kecuali user menanyakan biaya.';
+
+              const q = isReq
+                ? reqQuery
+                : `Program Studi: ${program}\n${trimmed}`;
+
+              const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: isReq ? reqAnswerQ : q, minScore: 0 });
               if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
             }
           }
@@ -4825,6 +4864,37 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         if (flow && flow.degree === 'S1' && program && choice) {
+          if (choice === 'syarat') {
+            let answer = null;
+            if (isRagEnabled()) {
+              const trainingCount = await prisma.trainingData.count().catch(() => 0);
+              if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+                const q =
+                  'Apa saja persyaratan (syarat) dan dokumen/berkas yang dibutuhkan untuk pendaftaran kuliah (PMB) di ITB STIKOM Bali? ' +
+                  'Jawab berdasarkan formulir pendaftaran/dokumen PMB yang ada. ' +
+                  'Jika ada ketentuan format/ukuran/scan, sebutkan.';
+
+                const answerQ =
+                  q +
+                  ' Jika informasi untuk menjawab tidak tercantum, tulis: "tidak tercantum". ' +
+                  'Jangan membahas biaya kecuali user menanyakan biaya.';
+
+                const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: answerQ, minScore: 0 });
+                if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
+              }
+            }
+
+            if (!answer) {
+              answer =
+                'Untuk syarat/berkas pendaftaran, saya perlu merujuk ke formulir pendaftaran/ketentuan PMB yang ada di data.\n' +
+                'Kalau boleh, kakak bisa kirim screenshot/teks formulirnya, atau balas: ADMIN agar dibantu tim PMB.';
+            }
+
+            await sendBotMessage(chatId, answer);
+            return res.send({ ok: true, source: 'registration_followup', choice, degree: 'S1', program });
+          }
+
           if (choice === 'alur') {
             await sendBotMessage(
               chatId,
@@ -5924,6 +5994,28 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
         } catch (e) {
           // ignore normalization failure
+        }
+
+        // Requirements question: answer from training data (formulir pendaftaran) and avoid cost drift.
+        // This prevents cases where the user asks "persyaratan pendaftaran" but gets a fee breakdown.
+        try {
+          if (looksLikeAdmissionRequirementsQuestion(trimmed)) {
+            const reqQ =
+              'Apa saja persyaratan (syarat) dan dokumen/berkas yang dibutuhkan untuk pendaftaran kuliah (PMB) di ITB STIKOM Bali? ' +
+              'Jawab berdasarkan formulir pendaftaran/dokumen PMB yang ada. ' +
+              'Jika ada ketentuan format/ukuran/scan, sebutkan.';
+
+            const reqAnswerQ =
+              reqQ +
+              ' Jika informasi untuk menjawab tidak tercantum, tulis: "tidak tercantum". ' +
+              'Jangan membahas biaya kecuali user menanyakan biaya.';
+
+            ragQuestion = reqQ;
+            // Drop transcript anchoring here to avoid prior cost context hijacking the answer.
+            ragOptions = { answerQuestion: reqAnswerQ, minScore: 0 };
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Requirements question override failed');
         }
 
         // Fast-path: answer common fee basics deterministically from bundled index

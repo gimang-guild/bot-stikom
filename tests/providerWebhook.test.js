@@ -606,6 +606,59 @@ describe('Provider webhook', () => {
     expect(afterFollowup && afterFollowup.data && afterFollowup.data.pendingFeeDetail).toBeUndefined();
   });
 
+  test('pendingFeeDetail: requirements question uses formulir pendaftaran training data (not fee breakdown)', async () => {
+    process.env.ENABLE_RAG = 'true';
+
+    const chatId = '628111111113';
+    const session = {
+      id: 'sess-req-1',
+      chatId,
+      data: {
+        messages: [],
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Teknologi Informasi' },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    };
+
+    sessionStore.set(chatId, session);
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'SYARAT_OK', source: 'rag', contexts: [] });
+
+    // 1) Trigger pending fee detail clarification.
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'biaya' })
+      .expect(200);
+
+    const afterPrompt = sessionStore.get(chatId);
+    expect(afterPrompt && afterPrompt.data && afterPrompt.data.pendingFeeDetail).toBeTruthy();
+
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    // 2) Ask requirements; must NOT be interpreted as fee selection (pendaftaran) and must not answer with biaya.
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Apa persyaratan untuk melakukan pendaftaran kuliah di STIKOM Bali?' })
+      .expect(200);
+
+    expect(rag.query).toHaveBeenCalled();
+    const q = String(rag.query.mock.calls[0][0] || '').toLowerCase();
+    expect(q).toMatch(/syarat|persyaratan/);
+    expect(q).toMatch(/dokumen|berkas|formulir/);
+    expect(q).toMatch(/pmb|pendaftaran/);
+    expect(q).not.toMatch(/rincian\s+biaya|\bdpp\b|per\s*semester/);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('SYARAT_OK');
+
+    // Pending fee detail should be cleared because user switched topic.
+    const afterFollowup = sessionStore.get(chatId);
+    expect(afterFollowup && afterFollowup.data && afterFollowup.data.pendingFeeDetail).toBeUndefined();
+  });
+
   test('schedule shorthand: "jadwal lengkapnya 2 a" is answered deterministically (Gelombang II A)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
