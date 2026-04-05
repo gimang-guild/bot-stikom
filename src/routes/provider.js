@@ -3310,7 +3310,7 @@ module.exports = function (provider) {
 
         const incident = createIncident({
           kind: 'wrong_answer_feedback',
-          summary: `User reported wrong answer (chatId=${chatId})`,
+          summary: 'User reported wrong answer',
           details: {
             chatId,
             userText: String(text || '').slice(0, 800),

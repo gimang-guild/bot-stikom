@@ -2,10 +2,14 @@ const express = require('express');
 const prisma = require('../db');
 const logger = require('../logger');
 const { getTelegramConfig, isAllowedTelegramChatId, sendTelegramMessage } = require('../utils/telegram');
+const { dispatchIncidentToGitHub, getGitHubIncidentConfig } = require('../utils/githubIncidentDispatch');
 const {
+  getLatestPendingIncident,
+  getPendingIncidentByCode,
   consumeIncidentByCode,
-  consumeLatestPendingIncident,
 } = require('../utils/incidentManager');
+
+let warnedMissingWebhookSecret = false;
 
 function isRepairEnabled() {
   const raw = String(process.env.ENABLE_TELEGRAM_REPAIR || '').trim().toLowerCase();
@@ -42,6 +46,23 @@ module.exports = function createTelegramRouter(provider) {
     try {
       const cfg = getTelegramConfig();
       const expectedSecret = cfg.webhookSecret;
+
+      const ghCfg = getGitHubIncidentConfig();
+      const needsVerifiedWebhook = isRepairEnabled() || (ghCfg && ghCfg.enabled === true);
+
+      // Security: when actions are enabled (PR dispatch / runtime repair), require Telegram's secret token header.
+      if (needsVerifiedWebhook && !expectedSecret) {
+        if (!warnedMissingWebhookSecret) {
+          warnedMissingWebhookSecret = true;
+          void sendTelegramMessage(
+            'Konfigurasi tidak aman: TELEGRAM_WEBHOOK_SECRET wajib diisi untuk menerima perintah YA/repair.\n' +
+              'Set webhook Telegram dengan parameter: secret_token=<nilai ini>.',
+          );
+        }
+        logger.warn('[TelegramWebhook] Rejected: missing TELEGRAM_WEBHOOK_SECRET (required for PR/repair)');
+        return;
+      }
+
       if (expectedSecret) {
         const got = String(req.header('x-telegram-bot-api-secret-token') || '').trim();
         if (!got || got !== expectedSecret) {
@@ -69,24 +90,59 @@ module.exports = function createTelegramRouter(provider) {
       const { yes, code } = parseYesMessage(text);
       if (!yes) return;
 
-      const incident = code ? consumeIncidentByCode(code) : consumeLatestPendingIncident();
-      if (!incident) {
-        await sendTelegramMessage('Tidak ada incident pending yang bisa direpair (mungkin sudah expired).', { chatId: fromChatId });
+      const pending = code ? getPendingIncidentByCode(code) : getLatestPendingIncident();
+      if (!pending) {
+        await sendTelegramMessage('Tidak ada incident pending yang bisa diproses (mungkin sudah expired).', { chatId: fromChatId });
         return;
       }
 
-      if (!isRepairEnabled()) {
-        await sendTelegramMessage(
-          `Repair diterima untuk incident ${incident.code}, tapi ENABLE_TELEGRAM_REPAIR belum aktif di server.`,
-          { chatId: fromChatId }
-        );
-        return;
+      // OPTION A: dispatch to GitHub only after confirmation.
+      // If dispatch fails, keep the incident pending so user can retry.
+      let gh = null;
+      try {
+        gh = await dispatchIncidentToGitHub(pending);
+      } catch (e) {
+        gh = { ok: false, error: e && e.message ? e.message : String(e) };
       }
 
-      const actionType = incident.action && incident.action.type ? String(incident.action.type) : 'none';
+      const runtimeRepairEnabled = isRepairEnabled();
+      const actionType = pending.action && pending.action.type ? String(pending.action.type) : 'none';
+
+      // Consume incident if GitHub dispatch succeeded (avoid duplicate PRs)
+      // or if GitHub dispatch is disabled but runtime repair will run.
+      let incident = null;
+      if (gh && gh.ok === true) {
+        incident = consumeIncidentByCode(pending.code) || pending;
+      } else if ((gh && gh.disabled === true) && runtimeRepairEnabled) {
+        incident = consumeIncidentByCode(pending.code) || pending;
+      } else {
+        incident = pending;
+      }
+
+      const prLine = (gh && gh.ok === true)
+        ? `PR: OK (incident ${pending.code} dikirim ke GitHub, workflow akan buat PR + npm test).`
+        : (gh && gh.disabled === true)
+          ? 'PR: OFF (ENABLE_GITHUB_INCIDENT_PR=false).'
+          : (gh && gh.ok === false)
+            ? `PR: GAGAL (cek ENABLE_GITHUB_INCIDENT_PR / token / repo; coba lagi: YA ${pending.code})`
+            : null;
+
+      if (!runtimeRepairEnabled) {
+        const lines = [
+          prLine,
+          `Runtime repair: OFF (ENABLE_TELEGRAM_REPAIR=false).`,
+        ].filter(Boolean);
+
+        await sendTelegramMessage(lines.join('\n'), { chatId: fromChatId });
+        return;
+      }
 
       if (actionType === 'restart') {
-        await sendTelegramMessage(`OK. Menjalankan repair: restart proses. (incident ${incident.code})`, { chatId: fromChatId });
+        const lines = [
+          prLine,
+          `OK. Menjalankan runtime repair: restart proses. (incident ${incident.code})`,
+        ].filter(Boolean);
+        await sendTelegramMessage(lines.join('\n'), { chatId: fromChatId });
 
         // Give webhook & outbound message a moment before exiting.
         setTimeout(() => {
@@ -131,11 +187,19 @@ module.exports = function createTelegramRouter(provider) {
           // ignore
         }
 
-        await sendTelegramMessage(`OK. Repair: chat ${chatId} dipindah ke HUMAN. (incident ${incident.code})`, { chatId: fromChatId });
+        const lines = [
+          prLine,
+          `OK. Runtime repair: chat ${chatId} dipindah ke HUMAN. (incident ${incident.code})`,
+        ].filter(Boolean);
+        await sendTelegramMessage(lines.join('\n'), { chatId: fromChatId });
         return;
       }
 
-      await sendTelegramMessage(`Incident ${incident.code} tidak memiliki aksi repair yang dikenal: ${actionType}`, { chatId: fromChatId });
+      const lines = [
+        prLine,
+        `Incident ${incident.code} tidak memiliki aksi runtime repair yang dikenal: ${actionType}`,
+      ].filter(Boolean);
+      await sendTelegramMessage(lines.join('\n'), { chatId: fromChatId });
     } catch (err) {
       logger.error({ err: err && err.message ? err.message : String(err) }, '[TelegramWebhook] handler error');
       try {

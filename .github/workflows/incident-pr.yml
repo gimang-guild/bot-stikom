@@ -1,0 +1,142 @@
+name: Bot Incident PR
+
+on:
+  repository_dispatch:
+    types: [bot_incident]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  incident_pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Write incident payload
+        id: incident
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          event_path = os.environ.get('GITHUB_EVENT_PATH')
+          with open(event_path, 'r', encoding='utf-8') as f:
+            event = json.load(f)
+
+          payload = event.get('client_payload') or {}
+          inc = payload.get('incident') or {}
+
+          code_raw = str(inc.get('code') or 'UNKNOWN')
+          code = re.sub(r'[^A-Za-z0-9]+', '', code_raw).upper()[:12] or 'UNKNOWN'
+          kind = str(inc.get('kind') or 'incident')[:60]
+          created = str(inc.get('createdAt') or inc.get('created') or payload.get('createdAt') or '')
+          summary = str(inc.get('summary') or '')[:160]
+
+          Path('incidents').mkdir(parents=True, exist_ok=True)
+          with open('incidents/_payload.json', 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+          with open(f'incidents/incident_{code}.json', 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+          out_path = os.environ['GITHUB_OUTPUT']
+          with open(out_path, 'a', encoding='utf-8') as out:
+            out.write(f'code={code}\n')
+            out.write(f'kind={kind}\n')
+            out.write(f'created={created}\n')
+            out.write(f'summary={summary}\n')
+          PY
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Run tests
+        id: test
+        continue-on-error: true
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: npm test
+
+      - name: Create PR branch + commit
+        id: commit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CODE='${{ steps.incident.outputs.code }}'
+          BRANCH="incident/${CODE,,}-${GITHUB_RUN_ID}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$BRANCH"
+          git add incidents/incident_${CODE}.json
+          git commit -m "incident: ${CODE}" || true
+          git push --set-upstream origin "$BRANCH"
+
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Open PR
+        id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          CODE='${{ steps.incident.outputs.code }}'
+          KIND='${{ steps.incident.outputs.kind }}'
+          SUMMARY='${{ steps.incident.outputs.summary }}'
+          CREATED='${{ steps.incident.outputs.created }}'
+          BRANCH='${{ steps.commit.outputs.branch }}'
+
+          TEST_OUTCOME='${{ steps.test.outcome }}'
+          if [ "$TEST_OUTCOME" = "success" ]; then
+            TEST_LINE="npm test: PASS"
+          else
+            TEST_LINE="npm test: FAIL (lihat Actions run)"
+          fi
+
+          TITLE="Incident ${CODE}: ${KIND}"
+          BODY=$(cat <<EOF
+Incident otomatis dari bot.
+
+- Code: ${CODE}
+- Kind: ${KIND}
+- Created: ${CREATED}
+- Summary: ${SUMMARY}
+- ${TEST_LINE}
+
+File incident: incidents/incident_${CODE}.json
+EOF
+)
+
+          URL=$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY" | tr -d '\r')
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Telegram (PR link)
+        if: ${{ secrets.TELEGRAM_BOT_TOKEN && secrets.TELEGRAM_CHAT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODE='${{ steps.incident.outputs.code }}'
+          URL='${{ steps.pr.outputs.url }}'
+
+          TEXT="[BOT INCIDENT] PR created for ${CODE}\n${URL}"
+
+          curl -sS -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d "chat_id=${{ secrets.TELEGRAM_CHAT_ID }}" \
+            --data-urlencode "text=${TEXT}" \
+            -d "disable_web_page_preview=true" > /dev/null

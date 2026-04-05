@@ -132,6 +132,25 @@ function getLatestPendingIncident() {
   return list.length ? list[0] : null;
 }
 
+function getPendingIncidentByCode(code) {
+  pruneMaps();
+
+  const c = safeString(code, 32).toUpperCase();
+  if (!c) return null;
+
+  const inc = pendingByCode.get(c);
+  if (!inc) return null;
+  if (inc.consumedAtMs) return null;
+
+  const now = nowMs();
+  if (inc.expiresAtMs && inc.expiresAtMs <= now) {
+    pendingByCode.delete(c);
+    return null;
+  }
+
+  return inc;
+}
+
 function consumeIncidentByCode(code) {
   pruneMaps();
 
@@ -171,9 +190,10 @@ function formatIncidentForTelegram(incident) {
     `Tipe: ${incident.kind}`,
     `Waktu: ${createdIso}`,
     incident.summary ? `Ringkas: ${incident.summary}` : null,
-    `Aksi repair: ${actionType}`,
+    `Aksi runtime repair: ${actionType}`,
     '',
-    'Balas: YA  (atau: YA <KODE>) untuk menjalankan repair.',
+    'Balas: YA (atau: YA <KODE>) untuk membuat PR di GitHub (Option A).',
+    'Runtime repair (restart/handover) hanya berjalan jika ENABLE_TELEGRAM_REPAIR=true.',
   ].filter(Boolean);
 
   // Include small details (avoid huge dumps)
@@ -201,6 +221,7 @@ module.exports = {
   createIncident,
   listPendingIncidents,
   getLatestPendingIncident,
+  getPendingIncidentByCode,
   consumeIncidentByCode,
   consumeLatestPendingIncident,
   formatIncidentForTelegram,
