@@ -22,6 +22,11 @@ const cors = require('cors');
 const crypto = require('crypto');
 const logger = require('./logger');
 
+// Telegram incident notifications + repair confirmation webhook
+const telegramRouterFactory = require('./routes/telegram');
+const { sendTelegramMessage } = require('./utils/telegram');
+const { createIncident, formatIncidentForTelegram } = require('./utils/incidentManager');
+
 // Provider adapter: saat ini kita menggunakan mock untuk mode lokal/dev
 const { MockWhatsAppProvider } = require('./providers/whatsappProvider');
 
@@ -339,6 +344,9 @@ if (isWatiMode) {
   logger.info('[Server] WATI mode: accepting inbound webhooks at /wati/webhook and /webhook');
 }
 
+// Telegram webhook for incident alerts + interactive repair confirmation
+app.use('/telegram', telegramRouterFactory(provider));
+
 // Mount admin routes dengan JWT verification
 // Endpoint: /admin/* (semua admin endpoint harus punya token)
 const adminRateLimitMax = parseInt(process.env.RATE_LIMIT_ADMIN_MAX_REQUESTS || '50', 10);
@@ -359,6 +367,39 @@ if (!disableScheduler) {
 // === ERROR HANDLING MIDDLEWARE ===
 app.use((err, req, res, next) => {
   logger.error({ requestId: req && req.requestId ? req.requestId : undefined, err }, '[Error Handler]');
+
+  // Best-effort incident notification to Telegram (do not block response)
+  try {
+    const status = err && err.status ? Number(err.status) : 500;
+    const isServerError = !Number.isFinite(status) || status >= 500;
+
+    if (isServerError) {
+      const requestId = req && req.requestId ? String(req.requestId) : null;
+      const method = req && req.method ? String(req.method) : '';
+      const url = req && (req.originalUrl || req.url) ? String(req.originalUrl || req.url) : '';
+      const msg = err && err.message ? String(err.message) : String(err);
+
+      const incident = createIncident({
+        kind: 'http_error',
+        summary: `${method} ${url} :: ${msg}`,
+        details: {
+          requestId,
+          method,
+          url,
+          message: msg,
+          code: err && err.code ? String(err.code) : null
+        },
+        action: { type: 'restart' }
+      });
+
+      if (incident) {
+        void sendTelegramMessage(formatIncidentForTelegram(incident));
+      }
+    }
+  } catch (e) {
+    // ignore
+  }
+
   res.status(err.status || 500).send({
     error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
     requestId: req && req.requestId ? req.requestId : undefined
@@ -431,5 +472,21 @@ process.on('SIGINT', async () => {
 // Handle unhandled promise rejections
 process.on('unhandledRejection', (reason, promise) => {
   logger.error({ reason, promise }, '[Error] Unhandled Rejection');
+
+  // Best-effort alert to Telegram (interactive repair can be triggered via reply "YA")
+  try {
+    const msg = reason && reason.message ? String(reason.message) : String(reason);
+    const incident = createIncident({
+      kind: 'unhandled_rejection',
+      summary: msg,
+      details: { message: msg },
+      action: { type: 'restart' }
+    });
+    if (incident) {
+      void sendTelegramMessage(formatIncidentForTelegram(incident));
+    }
+  } catch (e) {
+    // ignore
+  }
 });
 

@@ -13,6 +13,8 @@ const { AnalyticsEngine } = require('../engine/analyticsEngine');
 const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
 const { webSearchFallbackAnswer } = require('../engine/webSearchFallback');
 const { sanitizeWhatsappText } = require('../utils/textSanitizer');
+const { sendTelegramMessage } = require('../utils/telegram');
+const { createIncident, formatIncidentForTelegram } = require('../utils/incidentManager');
 
 const HAS_BUNDLED_RAG_INDEX = (() => {
   try {
@@ -32,6 +34,19 @@ const HAS_BUNDLED_RAG_INDEX = (() => {
 // expecting body: { chatId, text }
 module.exports = function (provider) {
   // provider is injected (adapter)
+
+  function looksLikeWrongAnswerFeedback(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+
+    // Keep conservative to reduce false positives.
+    // Trigger mainly when user explicitly calls the bot's answer wrong.
+    return (
+      /(jawaban|jawabannya)\s*(kok\s*)?(salah|keliru|nggak\s*benar|ga\s*benar|tidak\s*benar)/i.test(t) ||
+      /\bsalah\s*(jawab|respon|jawaban)\b/i.test(t) ||
+      /\bwrong\s*(answer|reply)\b/i.test(t)
+    );
+  }
 
   function envFlag(name, defaultValue = false) {
     const raw = process.env[name];
@@ -3282,6 +3297,42 @@ module.exports = function (provider) {
 
     // BOT mode confirmed: enforce reply deadline from this point.
     startReplyDeadline();
+
+    // User feedback: reported wrong/incorrect answer.
+    // We can't safely auto-edit code from production signals; the fastest "repair" is:
+    // - notify admin via Telegram
+    // - allow admin to trigger handover to HUMAN via Telegram reply "YA"
+    if (looksLikeWrongAnswerFeedback(text)) {
+      try {
+        const lastBot = (typeof getLastBotMessageFromSessionData === 'function')
+          ? (getLastBotMessageFromSessionData(sessionData) || '')
+          : '';
+
+        const incident = createIncident({
+          kind: 'wrong_answer_feedback',
+          summary: `User reported wrong answer (chatId=${chatId})`,
+          details: {
+            chatId,
+            userText: String(text || '').slice(0, 800),
+            lastBot: String(lastBot || '').slice(0, 900)
+          },
+          action: { type: 'handover', chatId }
+        });
+
+        if (incident) {
+          void sendTelegramMessage(formatIncidentForTelegram(incident));
+        }
+      } catch (e) {
+        // ignore
+      }
+
+      await sendBotMessage(
+        chatId,
+        'Maaf ya kak kalau jawaban saya kurang tepat.\n' +
+          'Kalau mau dibantu admin/human agent, balas: ADMIN.'
+      );
+      return res.send({ ok: true, source: 'wrong_answer_feedback' });
+    }
 
     // Out-of-scope/technical question guard
     if (isOutOfScopeTechnicalQuestion(text)) {
@@ -6737,6 +6788,32 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     res.send({ ok: true, ragUsed: false, source: 'fallback' });
     } catch (err) {
       logger.error({ err: err && err.message ? err.message : String(err), stack: err && err.stack ? err.stack : undefined }, '[ProviderRoute] Unhandled webhook error');
+
+      // Best-effort incident notification to Telegram (non-blocking)
+      try {
+        const msg = err && err.message ? String(err.message) : String(err);
+        const stack = err && err.stack ? String(err.stack) : '';
+        const stackPreview = stack ? stack.split('\n').slice(0, 6).join('\n') : '';
+
+        const incident = createIncident({
+          kind: 'provider_webhook_error',
+          summary: msg,
+          details: {
+            chatId,
+            messageId: messageId || null,
+            error: msg,
+            stack: stackPreview
+          },
+          action: { type: 'restart' }
+        });
+
+        if (incident) {
+          void sendTelegramMessage(formatIncidentForTelegram(incident));
+        }
+      } catch (e) {
+        // ignore
+      }
+
       try {
         await sendBotMessage(
           chatId,
