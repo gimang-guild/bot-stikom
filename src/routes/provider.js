@@ -5420,6 +5420,54 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         let choice = parseRegistrationInfoChoice(trimmed);
         const keywordOnly = /^(alur|biaya|kontak)$/i.test(trimmed);
 
+        // IMPORTANT: UKT/biaya per semester without an explicit prodi should NOT be auto-answered
+        // using prior context (registrationFlow program / lastProgramHint). Ask the user to pick.
+        // This matches the desired UX: tanya prodi dulu, baru jawab UKT per semester.
+        try {
+          const feeChoiceNow = parseFeeDetailChoice(trimmed);
+          const hasProgramInText = !!(extractProgramHint(trimmed) || parseS1ProgramChoice(trimmed) || extractDualDegreeHint(trimmed));
+          if (!pendingFeeFresh && feeChoiceNow === 'semester' && !hasProgramInText) {
+            await sendBotMessage(
+              chatId,
+              'Untuk info biaya kuliah, kakak ingin mendaftar prodi atau program Dual Degree yang mana?\n' +
+                '- Sistem Informasi (SI)\n' +
+                '- Teknologi Informasi (TI)\n' +
+                '- Bisnis Digital (BD)\n' +
+                '- Sistem Komputer (SK)\n\n' +
+                'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
+            );
+
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = {
+                ...prevData,
+                pendingProgramSelection: {
+                  ts: new Date().toISOString(),
+                  intent: 'tuition_fee',
+                  question: trimmed,
+                  feeChoice: feeChoiceNow
+                }
+              };
+              // Clear other pending flags so short replies (e.g., "SI") are routed correctly.
+              delete newData.pendingFeeDetail;
+              delete newData.pendingRegistrationCostOffer;
+
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection (tuition_fee) from registrationFlow');
+            }
+
+            return res.send({ ok: true, source: 'tuition_fee_need_program' });
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Tuition-fee prompt (registrationFlow done) failed');
+        }
+
         // If we just offered: "mau saya jelaskan biaya juga?", interpret short replies.
         // This prevents "iya/boleh/ok" from drifting into unrelated flows.
         let fromCostOffer = false;

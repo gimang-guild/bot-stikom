@@ -440,6 +440,45 @@ describe('Provider webhook', () => {
     expect(persisted.data && persisted.data.pendingProgramSelection && persisted.data.pendingProgramSelection.intent).toBe('tuition_fee');
   });
 
+  test('registrationFlow(done): UKT question without prodi still asks program (no auto-answer from stored prodi)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'fee-chat-reg-done';
+    sessionStore.set(chatId, {
+      id: 'sess-reg-done-1',
+      chatId,
+      state: 'root',
+      data: {
+        messages: [],
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Sistem Informasi' },
+        lastProgramHint: 'Sistem Informasi'
+      }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya ukt di stikom bali?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('tuition_fee_need_program');
+
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const msg = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(msg).toMatch(/ukt|biaya\s+kuliah|biaya\s+pendidikan/i);
+    expect(msg).toMatch(/prodi|program/i);
+    expect(msg).toMatch(/\bSI\b|\bTI\b|\bBD\b|\bSK\b/i);
+
+    const persisted = sessionStore.get(chatId);
+    expect(persisted).toBeTruthy();
+    expect(persisted.data && persisted.data.pendingProgramSelection && persisted.data.pendingProgramSelection.intent).toBe('tuition_fee');
+  });
+
   test('program-pick menu: reply "syarat dan dokumen" after program_pick_prompt is handled deterministically (no fallback)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);

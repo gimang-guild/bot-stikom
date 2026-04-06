@@ -1810,6 +1810,14 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
 
   const wantsOtherOnly = /\b(lainnya|selain\s+itu|yang\s+lain)\b/i.test(qLower);
 
+  // If the user asks specifically about UKT / biaya per semester (and does not ask
+  // for rincian/detail/komponen), keep the answer narrowly scoped to the semester fee.
+  // This prevents over-answering (pendaftaran/DPP/atribut/etc.) for UKT questions.
+  const wantsSemesterOnly =
+    /(\bukt\b|per\s*semester|biaya\s+semester|biaya\s+kuliah|uang\s+kuliah|biaya\s+pendidikan)/i.test(qLower) &&
+    !wantsOtherOnly &&
+    !/(rincian|detail|komponen|lengkap|biaya\s+lain|selain\s+itu|yang\s+lain|dpp|pendaftaran|registrasi|jas|kaos|pengalaman\s+industri|total|cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/i.test(qLower);
+
   // Prefer explicit program anchors so this rule is deterministic even when embeddings are mocked.
   // IMPORTANT: use the current user question first.
   // In WhatsApp follow-ups, the full `question` string may include prior context (e.g., DNUI)
@@ -2477,13 +2485,6 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
 
   const consolidatedItems = pickBestPerLabelAmount(dedupedItems);
 
-  // If user asked for "biaya lainnya", focus on non-registration components.
-  const filteredItems = wantsOtherOnly
-    ? consolidatedItems.filter(x => !/\bpendaftaran\b/i.test(x.label))
-    : consolidatedItems;
-
-  if (!filteredItems.length) return null;
-
   const prettyHeader =
     programKey === 'dnui'
       ? 'Dual Degree (International Class) DNUI (China)'
@@ -2502,6 +2503,31 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
                   : (programKey === 'si'
                     ? 'Kelas Reguler — Program Studi Sistem Informasi'
                     : 'rincian biaya')))))));
+
+  if (wantsSemesterOnly) {
+    const semesterRow = consolidatedItems.find(it => /biaya\s*(pendidikan\s*)?per\s*semester/i.test(String(it && it.label ? it.label : '')));
+    if (!semesterRow || !semesterRow.amount) return null;
+
+    const amt = `Rp ${semesterRow.amount}`;
+    const timing = String(semesterRow.timing || '').trim();
+    const time = timing ? ` (${timing})` : '';
+
+    const header = (prettyHeader && prettyHeader !== 'rincian biaya')
+      ? `Untuk ${prettyHeader}, biaya pendidikan per semester (UKT): ${amt}${time}.`
+      : `Biaya pendidikan per semester (UKT): ${amt}${time}.`;
+
+    return {
+      answer: header.trim(),
+      source: 'rag-fee-semester-only'
+    };
+  }
+
+  // If user asked for "biaya lainnya", focus on non-registration components.
+  const filteredItems = wantsOtherOnly
+    ? consolidatedItems.filter(x => !/\bpendaftaran\b/i.test(x.label))
+    : consolidatedItems;
+
+  if (!filteredItems.length) return null;
 
   // Stable, user-friendly ordering (especially for regular programs).
   const orderKey = (label) => {

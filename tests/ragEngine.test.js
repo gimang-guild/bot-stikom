@@ -91,6 +91,22 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).not.toMatch(/\bfax\b/i);
   });
 
+  test('UKT/per-semester question for SI returns semester-only fee (no full breakdown)', async () => {
+    const res = await query('berapa biaya ukt prodi si?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-fee-semester-only');
+
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/Sistem\s+Informasi/i);
+    expect(answer).toMatch(/biaya\s+pendidikan\s+per\s+semester|UKT/i);
+    expect(answer).toMatch(/Rp\s*[0-9]/i);
+
+    // Should not include other components.
+    expect(answer).not.toMatch(/Dana\s+Pendidikan\s+Pokok/i);
+    expect(answer).not.toMatch(/\bPendaftaran\b/i);
+    expect(answer).not.toMatch(/Jas|Kaos|Pengalaman\s+Industri/i);
+  });
+
   test('fee breakdown: prior dual-degree mention does not override current SI shorthand', async () => {
     // Simulate provider anchoring: prior context + Follow-up marker.
     const anchored = 'Saya mau tanya HELP University dual degree.\nFollow-up: biaya lengkap si ada apa saja?';
