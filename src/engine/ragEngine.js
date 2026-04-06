@@ -1525,20 +1525,35 @@ function tryStructuredScholarshipAnswer(question, contextText) {
     lines.push('Ada beberapa jenis beasiswa/potongan yang biasanya tersedia atau ditanyakan di PMB:');
     lines.push('');
     lines.push('- Beasiswa ranking kelas');
-    lines.push('- Beasiswa prestasi lokal');
-    lines.push('- Beasiswa prestasi nasional');
-    lines.push('- Beasiswa prestasi internasional');
+    lines.push('- Beasiswa prestasi (lokal/nasional/internasional)');
     lines.push('- Beasiswa KIP');
     lines.push('- Beasiswa 1K1S');
-    lines.push('- Potongan biaya pendaftaran');
     lines.push('');
     lines.push(
-      'Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi lokal" / "prestasi nasional" / "prestasi internasional" / "KIP" / "1K1S" / "potongan pendaftaran".'
+      'Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi" / "KIP" / "1K1S".'
     );
 
     return {
       answer: lines.join('\n'),
       source: 'rag-scholarship-overview'
+    };
+  }
+
+  // If user asks about scholarship "prestasi" in general (without specifying lokal/nasional/internasional),
+  // ask a 1-step clarification so we don't assume a specific category.
+  const asksPrestasiGeneric =
+    /\bprestasi\b/i.test(qTrim) &&
+    !/\b(lokal|nasional|internasional)\b/i.test(qTrim) &&
+    !/\b(ranking|rangking|peringkat)\b/i.test(qTrim) &&
+    !asksSchoolCertainMeaning &&
+    !asksSchoolList;
+
+  if (asksPrestasiGeneric) {
+    return {
+      answer:
+        'Beasiswa prestasi biasanya dibagi: lokal/nasional/internasional.\n' +
+        'Kakak mau tanya yang mana? Balas saja: "lokal" / "nasional" / "internasional".',
+      source: 'rag-scholarship-prestasi-clarify'
     };
   }
 

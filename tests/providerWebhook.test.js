@@ -351,6 +351,40 @@ describe('Provider webhook', () => {
     expect(s2.data.lastProgramHint).toBe('Sistem Informasi');
   });
 
+  test('tuition fee/UKT question without prodi asks program again even if lastProgramHint exists (no direct answer)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'fee-chat-has-hint';
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: { lastProgramHint: 'Sistem Informasi' }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya ukt di stikom bali?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('tuition_fee_need_program');
+
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const msg = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(msg).toMatch(/biaya\s+kuliah|biaya\s+pendidikan|ukt/i);
+    expect(msg).toMatch(/prodi|program/i);
+    expect(msg).toMatch(/\bSI\b|\bTI\b|\bBD\b|\bSK\b/i);
+
+    const persisted = sessionStore.get(chatId);
+    expect(persisted).toBeTruthy();
+    expect(persisted.data && persisted.data.pendingProgramSelection && persisted.data.pendingProgramSelection.intent).toBe('tuition_fee');
+  });
+
   test('program-pick menu: reply "syarat dan dokumen" after program_pick_prompt is handled deterministically (no fallback)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
@@ -1540,6 +1574,7 @@ describe('Provider webhook', () => {
     expect(res.body.stage).toBe('choose_program');
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
     const msg = String(provider.sendMessage.mock.calls[0][1]);
+    expect(msg).toMatch(/Form\s+pendaftaran/i);
     expect(msg).toMatch(/Sistem Informasi|Teknologi Informasi|Bisnis Digital|Sistem Komputer/i);
     expect(rag.query).not.toHaveBeenCalled();
   });
@@ -1652,6 +1687,7 @@ describe('Provider webhook', () => {
     expect(res.body.degree).toBe('S1');
 
     const msg = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(msg).toMatch(/Form\s+pendaftaran/i);
     expect(msg).toMatch(/Balas:\s*SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
 
     const persisted = sessionStore.get(chatId);

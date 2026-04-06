@@ -244,8 +244,9 @@ describe('ragEngine schedule overview guard', () => {
     const answer = String(res.answer || '').toLowerCase();
     expect(answer).toMatch(/beberapa\s+jenis/);
     expect(answer).toMatch(/ranking/);
-    expect(answer).toMatch(/prestasi\s+nasional/);
-    expect(answer).toMatch(/potongan\s+biaya\s+pendaftaran/);
+    expect(answer).toMatch(/prestasi/);
+    expect(answer).toMatch(/lokal\s*\/\s*nasional\s*\/\s*internasional/);
+    expect(answer).not.toMatch(/potongan\s+biaya\s+pendaftaran/);
   });
 
   test('short reply "ranking" returns ranking scholarship explanation (not generic fallback)', async () => {

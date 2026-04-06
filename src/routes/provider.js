@@ -3983,8 +3983,14 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (isShort) {
         if (/^(ranking|rangking|peringkat)(\s+kelas)?$/.test(raw)) {
           text = 'beasiswa ranking kelas';
-        } else if (/^prestasi(\s+nasional)?$/.test(raw) || raw === 'nasional') {
+        } else if (raw === 'prestasi') {
+          text = 'beasiswa prestasi';
+        } else if (/^prestasi\s+lokal$/.test(raw) || raw === 'lokal') {
+          text = 'beasiswa prestasi lokal';
+        } else if (/^prestasi\s+nasional$/.test(raw) || raw === 'nasional') {
           text = 'beasiswa prestasi nasional';
+        } else if (/^prestasi\s+internasional$/.test(raw) || raw === 'internasional') {
+          text = 'beasiswa prestasi internasional';
         } else if (/^(potongan|diskon)(\s+pendaftaran)?$/.test(raw) || raw === 'pendaftaran') {
           text = 'potongan biaya pendaftaran';
         }
@@ -5847,7 +5853,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (degree === 'S1') {
           await sendBotMessage(
             chatId,
-            'Oke, untuk S1 Reguler. Mau pilih Program Studi/Jurusan yang mana?\n' +
+            'Oke, untuk S1 Reguler.\n\n' +
+            'Form pendaftaran (ringkas) — data yang biasanya diisi:\n' +
+            '- Data diri (nama, NIK, tempat/tanggal lahir, alamat)\n' +
+            '- Kontak (HP, email)\n' +
+            '- Pendidikan asal (asal sekolah/kampus, jurusan/jenjang, tahun lulus)\n' +
+            '- Pilihan prodi & kampus\n\n' +
+            'Mau pilih Program Studi/Jurusan yang mana?\n' +
             '- Sistem Informasi (SI)\n' +
             '- Teknologi Informasi (TI)\n' +
             '- Bisnis Digital (BD)\n' +
@@ -5859,7 +5871,12 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         await sendBotMessage(
           chatId,
-          'Oke, untuk S2 / Pascasarjana. Kakak ingin ambil program pascasarjana yang mana?\n' +
+          'Oke, untuk S2 / Pascasarjana.\n\n' +
+          'Form pendaftaran (ringkas) — data yang biasanya diisi:\n' +
+          '- Data diri & kontak\n' +
+          '- Pendidikan asal\n' +
+          '- Pilihan program/kelas & kampus\n\n' +
+          'Kakak ingin ambil program pascasarjana yang mana?\n' +
           'Kalau belum yakin, sebutkan minatnya (mis. manajemen TI, data, keamanan, dll) nanti saya bantu cek info yang tersedia.'
         );
         return res.send({ ok: true, source: 'registration_flow', stage: 'choose_program', degree });
@@ -5882,7 +5899,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         await sendBotMessage(
           chatId,
-          'Siap, kak. Untuk S1 Reguler, mau pilih Program Studi/Jurusan yang mana?\n' +
+          'Siap, kak. Untuk S1 Reguler.\n\n' +
+          'Form pendaftaran (ringkas) — data yang biasanya diisi:\n' +
+          '- Data diri (nama, NIK, tempat/tanggal lahir, alamat)\n' +
+          '- Kontak (HP, email)\n' +
+          '- Pendidikan asal (asal sekolah/kampus, jurusan/jenjang, tahun lulus)\n' +
+          '- Pilihan prodi & kampus\n\n' +
+          'Mau pilih Program Studi/Jurusan yang mana?\n' +
           '- Sistem Informasi (SI)\n' +
           '- Teknologi Informasi (TI)\n' +
           '- Bisnis Digital (BD)\n' +
@@ -6251,9 +6274,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         /\bukt\b/i.test(trimmedFee);
 
       const hasProgramInText = !!(extractProgramHint(trimmedFee) || parseS1ProgramChoice(trimmedFee) || extractDualDegreeHint(trimmedFee));
-      const hasProgramInSession = !!(sessionData && sessionData.lastProgramHint);
 
-      if (isRagEnabled() && wantsTuition && !hasProgramInText && !hasProgramInSession) {
+      if (isRagEnabled() && wantsTuition && !hasProgramInText) {
         await sendBotMessage(
           chatId,
           'Untuk info biaya kuliah, kakak ingin mendaftar prodi atau program Dual Degree yang mana?\n' +
