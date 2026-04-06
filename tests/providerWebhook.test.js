@@ -121,6 +121,49 @@ describe('Provider webhook', () => {
     expect(sentText.toLowerCase()).toContain('admin');
   });
 
+  test('non-marketing question shows department menu, and option 5 returns dummy admin contacts', async () => {
+    const chatId = 'user-non-marketing';
+
+    // 1) Ask an academic (non-marketing) question.
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Bagaimana cara KRS?' })
+      .expect(200);
+
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('non_marketing_menu_prompt');
+
+    const menuText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(menuText).toMatch(/Ketik\s+angka\s+menu/i);
+    expect(menuText).toMatch(/Akademik\s*&\s*Kemahasiswaan/i);
+    expect(menuText).toMatch(/Bantuan\s*\/\s*Kontak\s*Admin/i);
+
+    // Ensure the menu state is persisted.
+    const sess = sessionStore.get(chatId);
+    expect(sess && sess.data && sess.data.nonMarketingMenuActive).toBe(true);
+
+    // 2) Pick option 5 -> return dummy contacts.
+    provider.sendMessage.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: '5' })
+      .expect(200);
+
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('non_marketing_menu');
+    expect(res2.body.selection).toBe(5);
+
+    const contactText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(contactText).toMatch(/kontak\s+admin/i);
+    expect(contactText).toMatch(/0812-0000-0001/);
+    expect(contactText).toMatch(/0812-0000-0004/);
+
+    // Menu should be cleared after selection.
+    const sess2 = sessionStore.get(chatId);
+    expect(sess2 && sess2.data && sess2.data.nonMarketingMenuActive).toBeUndefined();
+  });
+
   test('permission-to-ask question is answered with "Boleh" and a prompt to ask', async () => {
     const res = await request(app)
       .post('/provider/webhook')

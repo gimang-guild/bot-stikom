@@ -1555,6 +1555,78 @@ module.exports = function (provider) {
     // 7 handled as admin handover
   };
 
+  // Non-marketing (non-PMB) department menu shown when users ask outside marketing scope.
+  // This is intentionally lightweight and deterministic to avoid RAG drift.
+  const NON_MARKETING_MENU_OPTIONS = {
+    1: 'Akademik & Kemahasiswaan',
+    2: 'Keuangan',
+    3: 'Program Internasional',
+    4: 'Kerjasama & Inkubator Bisnis',
+    5: 'Bantuan / Kontak Admin'
+  };
+
+  function buildNonMarketingMenuMessage() {
+    return (
+      'Silakan pilih menu yang tersedia atau ketik pertanyaan kamu 😊\n\n' +
+      'Ketik angka menu berikut:\n\n' +
+      '1) Akademik & Kemahasiswaan\n' +
+      '2) Keuangan\n' +
+      '3) Program Internasional\n' +
+      '4) Kerjasama & Inkubator Bisnis\n' +
+      '5) Bantuan / Kontak Admin'
+    );
+  }
+
+  function buildNonMarketingAdminContactsMessage() {
+    // NOTE: Dummy numbers only. Replace with real contacts when deploying.
+    return (
+      'Berikut kontak admin (dummy):\n\n' +
+      '- Akademik & Kemahasiswaan: 0812-0000-0001\n' +
+      '- Keuangan: 0812-0000-0002\n' +
+      '- Program Internasional: 0812-0000-0003\n' +
+      '- Kerjasama & Inkubator Bisnis: 0812-0000-0004\n\n' +
+      'Silakan chat nomor yang sesuai ya.'
+    );
+  }
+
+  function isNonMarketingDepartmentQuestion(rawText) {
+    const t = String(rawText || '').toLowerCase();
+    if (!t.trim()) return false;
+
+    // Akademik & Kemahasiswaan
+    if (/(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
+      return true;
+    }
+
+    // Keuangan (non-admission finance ops)
+    if (/(keuangan|tagihan|invoice|kwitansi|bukti\s*(bayar|pembayaran)|denda|refund|pengembalian|uang\s+kembali)/i.test(t)) {
+      return true;
+    }
+
+    // Program Internasional
+    if (/(program\s+internasional|international\s+(program|office)|pertukaran\s+pelajar|student\s+exchange|\bexchange\b|study\s+abroad)/i.test(t)) {
+      return true;
+    }
+
+    // Kerjasama & Inkubator Bisnis
+    if (/(kerja\s*sama|kerjasama|mou\b|memorandum\s+of\s+understanding|mitra|partnership|inkubator|incubator|startup|kewirausahaan|wirausaha|inkubasi)/i.test(t)) {
+      return true;
+    }
+
+    // Bantuan / Kontak Admin
+    if (/(bantuan|help\b|kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function looksLikeNonMarketingAdminContactRequest(rawText) {
+    const t = String(rawText || '').trim();
+    if (!t) return false;
+    return /(kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t);
+  }
+
   function resolveWelcomeMenuLabel(sessionData, welcomeSettingValue, selection) {
     if (!selection) return '';
 
@@ -4449,6 +4521,63 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Pending wave-clarification handler failed');
     }
 
+    // Non-marketing department menu selection (1-5):
+    // If we previously showed the non-marketing menu and the user replies with 1-5,
+    // handle it deterministically (esp. option 5 -> dummy admin contacts).
+    try {
+      const selection = getNumericMenuSelection(text);
+      const ttlHoursRaw = parseInt(process.env.NON_MARKETING_MENU_TTL_HOURS || '24', 10);
+      const ttlHours = (Number.isFinite(ttlHoursRaw) && ttlHoursRaw > 0) ? ttlHoursRaw : 24;
+
+      const shownAt = sessionData && sessionData.nonMarketingMenuShownAt
+        ? new Date(sessionData.nonMarketingMenuShownAt)
+        : null;
+      const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
+        ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+        : true;
+
+      if (
+        selection &&
+        selection >= 1 &&
+        selection <= 5 &&
+        sessionData &&
+        sessionData.nonMarketingMenuActive &&
+        menuFresh
+      ) {
+        // Clear the menu flag so future numbers aren't hijacked.
+        try {
+          const currentState = session ? session.state : 'root';
+          const clearedData = { ...(sessionData || {}) };
+          delete clearedData.nonMarketingMenuActive;
+          delete clearedData.nonMarketingMenuShownAt;
+          clearedData.lastNonMarketingMenuSelection = selection;
+
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: clearedData },
+            update: { state: currentState, data: clearedData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to clear nonMarketingMenuActive');
+        }
+
+        if (selection === 5) {
+          await sendBotMessage(chatId, buildNonMarketingAdminContactsMessage());
+          return res.send({ ok: true, source: 'non_marketing_menu', selection });
+        }
+
+        const label = NON_MARKETING_MENU_OPTIONS[selection] || `opsi ${selection}`;
+        await sendBotMessage(
+          chatId,
+          `Baik, Anda memilih: ${label}.\n` +
+            'Silakan tulis pertanyaan kamu terkait topik ini, atau pilih 5 untuk Bantuan / Kontak Admin.'
+        );
+        return res.send({ ok: true, source: 'non_marketing_menu', selection });
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Non-marketing menu selection handler failed');
+    }
+
     // Contextual numeric selection:
     // If the last bot message contains numbered options and the user replies with a bare number,
     // interpret it as selecting that option (prevents welcome menu from hijacking).
@@ -4995,6 +5124,60 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Numeric menu handler failed');
+    }
+
+    // Non-marketing department menu prompt:
+    // If the user asks about topics outside marketing/PMB (e.g. akademik/keuangan/internasional/kerjasama),
+    // show a deterministic menu so the user can pick where to go.
+    try {
+      const selection = getNumericMenuSelection(text);
+      // Only prompt on non-numeric messages (avoid interfering with menu selections).
+      if (!selection) {
+        // If user directly asks for admin contact (not PMB-specific), answer with dummy numbers.
+        if (looksLikeNonMarketingAdminContactRequest(text) && !/\bpmb\b/i.test(String(text || ''))) {
+          await sendBotMessage(chatId, buildNonMarketingAdminContactsMessage());
+          return res.send({ ok: true, source: 'non_marketing_admin_contact' });
+        }
+
+        if (isNonMarketingDepartmentQuestion(text)) {
+          const ttlHoursRaw = parseInt(process.env.NON_MARKETING_MENU_TTL_HOURS || '24', 10);
+          const ttlHours = (Number.isFinite(ttlHoursRaw) && ttlHoursRaw > 0) ? ttlHoursRaw : 24;
+          const shownAt = sessionData && sessionData.nonMarketingMenuShownAt
+            ? new Date(sessionData.nonMarketingMenuShownAt)
+            : null;
+          const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
+            ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+            : false;
+
+          // If we already showed the menu recently, just reprompt to pick a number.
+          if (sessionData && sessionData.nonMarketingMenuActive && menuFresh) {
+            await sendBotMessage(chatId, 'Silakan balas angka 1-5 sesuai menu sebelumnya ya.');
+            return res.send({ ok: true, source: 'non_marketing_menu_reprompt' });
+          }
+
+          // Persist menu active flag so numeric replies 1-5 are interpreted correctly.
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = {
+              ...(sessionData || {}),
+              nonMarketingMenuActive: true,
+              nonMarketingMenuShownAt: now.toISOString()
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist nonMarketingMenuActive');
+          }
+
+          await sendBotMessage(chatId, buildNonMarketingMenuMessage());
+          return res.send({ ok: true, source: 'non_marketing_menu_prompt' });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Non-marketing menu prompt handler failed');
     }
 
     // Gratitude / compliment: respond politely, don't trigger RAG.
