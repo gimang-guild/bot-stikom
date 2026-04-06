@@ -351,6 +351,61 @@ describe('Provider webhook', () => {
     expect(s2.data.lastProgramHint).toBe('Sistem Informasi');
   });
 
+  test('tuition fee program pick is not hijacked by active registrationFlow (session carryover)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'fee-vs-registration-flow';
+
+    // 1) Start a registration flow and stop at the program choice step.
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'mau daftar' })
+      .expect(200);
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'S1' })
+      .expect(200);
+
+    // 2) Ask tuition fee (without prodi) -> bot should ask to pick a program and persist pendingProgramSelection(intent=tuition_fee).
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya ukt stikom?' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('tuition_fee_need_program');
+
+    const s1 = sessionStore.get(chatId);
+    expect(s1 && s1.data && s1.data.pendingProgramSelection).toBeTruthy();
+    expect(s1.data.pendingProgramSelection.intent).toBe('tuition_fee');
+
+    // 3) Reply with a short prodi code -> must continue tuition-fee flow, NOT registration docs.
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'RAG FEE ANSWER SI', source: 'rag', contexts: [] });
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'SI' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('tuition_fee_program_pick_rag');
+    expect(rag.query).toHaveBeenCalledTimes(1);
+
+    const out = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(out).toContain('RAG FEE ANSWER SI');
+    expect(out).not.toMatch(/berkas\s+yang\s+umumnya\s+disiapkan/i);
+  });
+
   test('tuition fee/UKT question without prodi asks program again even if lastProgramHint exists (no direct answer)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);

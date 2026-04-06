@@ -5916,7 +5916,22 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       }
 
       // If user chooses an S1 program as part of registration flow, acknowledge and ask what details they need.
-      if (s1Program && (looksLikeRegistrationIntent(trimmed) || (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.degree === 'S1'))) {
+      // IMPORTANT: if we're waiting for a recent program pick as a clarification for another intent
+      // (e.g., tuition fee prompt -> user replies "SI"), don't hijack it as a registration-flow pick.
+      const pendingSel = sessionData && sessionData.pendingProgramSelection ? sessionData.pendingProgramSelection : null;
+      const pendingIntent = pendingSel && pendingSel.intent ? String(pendingSel.intent) : '';
+      const pendingTs = pendingSel && pendingSel.ts ? new Date(pendingSel.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime())
+        ? ((now - pendingTs) / (1000 * 60)) <= 30
+        : false; // 30 minutes
+
+      const shouldYieldToTuitionFeePick =
+        isRagEnabled() &&
+        pendingFresh &&
+        pendingIntent === 'tuition_fee' &&
+        looksLikeProgramSelectionReply(trimmed);
+
+      if (s1Program && !shouldYieldToTuitionFeePick && (looksLikeRegistrationIntent(trimmed) || (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.degree === 'S1'))) {
         try {
           const currentState = session ? session.state : 'root';
           const newData = {
