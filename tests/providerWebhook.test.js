@@ -121,7 +121,7 @@ describe('Provider webhook', () => {
     expect(sentText.toLowerCase()).toContain('admin');
   });
 
-  test('non-marketing question shows department menu, and option 5 returns dummy admin contacts', async () => {
+  test('non-marketing question offers the inferred department contact; declining shows menu and option 5 returns dummy contacts', async () => {
     const chatId = 'user-non-marketing';
 
     // 1) Ask an academic (non-marketing) question.
@@ -131,28 +131,47 @@ describe('Provider webhook', () => {
       .expect(200);
 
     expect(res1.body.ok).toBe(true);
-    expect(res1.body.source).toBe('non_marketing_menu_prompt');
+    expect(res1.body.source).toBe('non_marketing_dept_offer');
+
+    const offerText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(offerText).toMatch(/ranah\s*:\s*Akademik/i);
+    expect(offerText).toMatch(/Balas\s*:\s*YA/i);
+
+    // Ensure the pending offer state is persisted.
+    const sess = sessionStore.get(chatId);
+    expect(sess && sess.data && sess.data.pendingNonMarketingDeptContact).toBeTruthy();
+    expect(sess && sess.data && sess.data.nonMarketingMenuActive).toBeUndefined();
+
+    // 2) Decline -> show department menu.
+    provider.sendMessage.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'TIDAK' })
+      .expect(200);
+
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('non_marketing_dept_offer_declined');
 
     const menuText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(menuText).toMatch(/Ketik\s+angka\s+menu/i);
     expect(menuText).toMatch(/Akademik\s*&\s*Kemahasiswaan/i);
     expect(menuText).toMatch(/Bantuan\s*\/\s*Kontak\s*Admin/i);
 
-    // Ensure the menu state is persisted.
-    const sess = sessionStore.get(chatId);
-    expect(sess && sess.data && sess.data.nonMarketingMenuActive).toBe(true);
+    const sess2 = sessionStore.get(chatId);
+    expect(sess2 && sess2.data && sess2.data.nonMarketingMenuActive).toBe(true);
 
-    // 2) Pick option 5 -> return dummy contacts.
+    // 3) Pick option 5 -> return dummy contacts list.
     provider.sendMessage.mockClear();
 
-    const res2 = await request(app)
+    const res3 = await request(app)
       .post('/provider/webhook')
       .send({ chatId, text: '5' })
       .expect(200);
 
-    expect(res2.body.ok).toBe(true);
-    expect(res2.body.source).toBe('non_marketing_menu');
-    expect(res2.body.selection).toBe(5);
+    expect(res3.body.ok).toBe(true);
+    expect(res3.body.source).toBe('non_marketing_menu');
+    expect(res3.body.selection).toBe(5);
 
     const contactText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(contactText).toMatch(/kontak\s+admin/i);
@@ -160,8 +179,54 @@ describe('Provider webhook', () => {
     expect(contactText).toMatch(/0812-0000-0004/);
 
     // Menu should be cleared after selection.
-    const sess2 = sessionStore.get(chatId);
-    expect(sess2 && sess2.data && sess2.data.nonMarketingMenuActive).toBeUndefined();
+    const sess3 = sessionStore.get(chatId);
+    expect(sess3 && sess3.data && sess3.data.nonMarketingMenuActive).toBeUndefined();
+  });
+
+  test('non-marketing dept offer: replying YA returns the specific department contact', async () => {
+    const chatId = 'user-non-marketing-accept';
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Bagaimana cara KRS?' })
+      .expect(200);
+
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('non_marketing_dept_offer');
+
+    provider.sendMessage.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'YA' })
+      .expect(200);
+
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('non_marketing_dept_contact');
+    expect(res2.body.selection).toBe(1);
+
+    const contactText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(contactText).toMatch(/Kontak\s+admin\s+Akademik/i);
+    expect(contactText).toMatch(/0812-0000-0001/);
+
+    const sess = sessionStore.get(chatId);
+    expect(sess && sess.data && sess.data.pendingNonMarketingDeptContact).toBeUndefined();
+  });
+
+  test('study-mode question (online/offline/hybrid) is classified as academic and triggers the non-marketing dept offer', async () => {
+    const chatId = 'user-non-marketing-study-mode';
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Apakah perkuliahan di stikom bali memakai sistem online atau offline atau hybrid?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('non_marketing_dept_offer');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/ranah\s*:\s*Akademik/i);
+    expect(sentText).toMatch(/Balas\s*:\s*YA/i);
   });
 
   test('permission-to-ask question is answered with "Boleh" and a prompt to ask', async () => {

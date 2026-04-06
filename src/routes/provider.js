@@ -1565,8 +1565,77 @@ module.exports = function (provider) {
     5: 'Bantuan / Kontak Admin'
   };
 
-  function buildNonMarketingMenuMessage() {
+  const NON_MARKETING_DEPARTMENT_CONTACT_PHONES = {
+    1: '0812-0000-0001',
+    2: '0812-0000-0002',
+    3: '0812-0000-0003',
+    4: '0812-0000-0004'
+  };
+
+  function truncateForNonMarketingPrompt(rawText, maxLen = 140) {
+    const t = String(rawText || '').replace(/\s{2,}/g, ' ').trim();
+    if (!t) return '';
+    if (t.length <= maxLen) return t;
+    return t.slice(0, Math.max(0, maxLen - 1)).trimEnd() + '…';
+  }
+
+  function inferNonMarketingDepartmentSelection(rawText) {
+    const t = String(rawText || '').toLowerCase();
+    if (!t.trim()) return null;
+
+    // Bantuan / Kontak Admin
+    if (/(bantuan|help\b|kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t)) {
+      return 5;
+    }
+
+    // Akademik & Kemahasiswaan
+    const looksLikeStudyModeQuestion =
+      /\b(online|offline|hybrid|daring|luring)\b/i.test(t) &&
+      /\b(kuliah|perkuliahan|kelas)\b/i.test(t);
+
+    if (
+      looksLikeStudyModeQuestion ||
+      /(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)
+    ) {
+      return 1;
+    }
+
+    // Keuangan (non-admission finance ops)
+    if (/(keuangan|tagihan|invoice|kwitansi|bukti\s*(bayar|pembayaran)|denda|refund|pengembalian|uang\s+kembali)/i.test(t)) {
+      return 2;
+    }
+
+    // Program Internasional
+    if (/(program\s+internasional|international\s+(program|office)|pertukaran\s+pelajar|student\s+exchange|\bexchange\b|study\s+abroad)/i.test(t)) {
+      return 3;
+    }
+
+    // Kerjasama & Inkubator Bisnis
+    if (/(kerja\s*sama|kerjasama|mou\b|memorandum\s+of\s+understanding|mitra|partnership|inkubator|incubator|startup|kewirausahaan|wirausaha|inkubasi)/i.test(t)) {
+      return 4;
+    }
+
+    return null;
+  }
+
+  function buildNonMarketingMenuMessage(options) {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const inferredSelection = (typeof opts.inferredSelection === 'number' && Number.isFinite(opts.inferredSelection))
+      ? opts.inferredSelection
+      : null;
+    const label = inferredSelection ? (NON_MARKETING_MENU_OPTIONS[inferredSelection] || '') : '';
+    const q = truncateForNonMarketingPrompt(opts.questionText);
+
+    const header = label
+      ? (
+        (q ? `Pertanyaan: ${q}\n\n` : '') +
+        `Ini termasuk ranah: ${label}.\n` +
+        'Kalau kamu mau, saya bisa arahkan ke kontak admin terkait (pilih 5).\n\n'
+      )
+      : (q ? `Pertanyaan: ${q}\n\n` : '');
+
     return (
+      header +
       'Silakan pilih menu yang tersedia atau ketik pertanyaan kamu 😊\n\n' +
       'Ketik angka menu berikut:\n\n' +
       '1) Akademik & Kemahasiswaan\n' +
@@ -1589,42 +1658,66 @@ module.exports = function (provider) {
     );
   }
 
+  function buildNonMarketingDepartmentContactMessage(selection) {
+    const n = parseInt(String(selection || ''), 10);
+    if (!Number.isFinite(n) || n < 1 || n > 5) return buildNonMarketingAdminContactsMessage();
+    if (n === 5) return buildNonMarketingAdminContactsMessage();
+
+    const label = NON_MARKETING_MENU_OPTIONS[n] || 'admin terkait';
+    const phone = NON_MARKETING_DEPARTMENT_CONTACT_PHONES[n] || '';
+    if (!phone) return buildNonMarketingAdminContactsMessage();
+
+    return (
+      `Kontak admin ${label} (dummy): ${phone}\n\n` +
+      'Silakan chat nomor ini ya.'
+    );
+  }
+
+  function buildNonMarketingDepartmentOfferMessage(options) {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const inferredSelection = (typeof opts.inferredSelection === 'number' && Number.isFinite(opts.inferredSelection))
+      ? opts.inferredSelection
+      : null;
+    const label = inferredSelection ? (NON_MARKETING_MENU_OPTIONS[inferredSelection] || '') : '';
+    const q = truncateForNonMarketingPrompt(opts.questionText, 220);
+
+    const header = q ? `Pertanyaan: ${q}\n\n` : '';
+    if (!label) {
+      return (
+        header +
+        'Kalau kamu mau, saya bisa arahkan ke kontak admin yang sesuai.\n' +
+        'Balas: YA untuk minta kontak, atau TIDAK jika tidak.'
+      );
+    }
+
+    return (
+      header +
+      `Ini termasuk ranah: ${label}.\n` +
+      `Kalau kamu mau, saya bisa arahkan ke kontak admin ${label}.\n` +
+      'Balas: YA untuk minta kontak, atau TIDAK jika tidak.'
+    );
+  }
+
+  function parseNonMarketingOfferYesNo(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return null;
+
+    // Keep short replies only.
+    const accept = /^(ya|y|iya|ok|oke|yes|boleh|siap|1)$/i.test(t);
+    const reject = /^(tidak|nggak|gak|ga|no|n|2)$/i.test(t);
+    if (accept) return 'accept';
+    if (reject) return 'reject';
+    return null;
+  }
+
   function isNonMarketingDepartmentQuestion(rawText) {
-    const t = String(rawText || '').toLowerCase();
-    if (!t.trim()) return false;
-
-    // Akademik & Kemahasiswaan
-    if (/(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
-      return true;
-    }
-
-    // Keuangan (non-admission finance ops)
-    if (/(keuangan|tagihan|invoice|kwitansi|bukti\s*(bayar|pembayaran)|denda|refund|pengembalian|uang\s+kembali)/i.test(t)) {
-      return true;
-    }
-
-    // Program Internasional
-    if (/(program\s+internasional|international\s+(program|office)|pertukaran\s+pelajar|student\s+exchange|\bexchange\b|study\s+abroad)/i.test(t)) {
-      return true;
-    }
-
-    // Kerjasama & Inkubator Bisnis
-    if (/(kerja\s*sama|kerjasama|mou\b|memorandum\s+of\s+understanding|mitra|partnership|inkubator|incubator|startup|kewirausahaan|wirausaha|inkubasi)/i.test(t)) {
-      return true;
-    }
-
-    // Bantuan / Kontak Admin
-    if (/(bantuan|help\b|kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t)) {
-      return true;
-    }
-
-    return false;
+    return !!inferNonMarketingDepartmentSelection(rawText);
   }
 
   function looksLikeNonMarketingAdminContactRequest(rawText) {
     const t = String(rawText || '').trim();
     if (!t) return false;
-    return /(kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t);
+    return /(kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service|(kontak|nomor)\s*(akademik|keuangan|internasional|kerja\s*sama|kerjasama))/i.test(t);
   }
 
   function resolveWelcomeMenuLabel(sessionData, welcomeSettingValue, selection) {
@@ -4521,6 +4614,84 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Pending wave-clarification handler failed');
     }
 
+    // Non-marketing department contact offer confirmation (YA/TIDAK):
+    // If we previously offered to route the user to a specific department contact,
+    // interpret short yes/no replies before processing as a new question.
+    try {
+      const pending = sessionData && sessionData.pendingNonMarketingDeptContact
+        ? sessionData.pendingNonMarketingDeptContact
+        : null;
+
+      const ttlHoursRaw = parseInt(process.env.NON_MARKETING_MENU_TTL_HOURS || '24', 10);
+      const ttlHours = (Number.isFinite(ttlHoursRaw) && ttlHoursRaw > 0) ? ttlHoursRaw : 24;
+
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime())
+        ? ((now - pendingTs) / (1000 * 60 * 60)) <= ttlHours
+        : false;
+
+      const yn = parseNonMarketingOfferYesNo(text);
+      if (pending && pendingFresh && yn) {
+        const selection = pending && typeof pending.selection === 'number'
+          ? pending.selection
+          : inferNonMarketingDepartmentSelection(pending && pending.questionText ? pending.questionText : '');
+
+        const currentState = session ? session.state : 'root';
+
+        if (yn === 'accept') {
+          // Clear pending/menu flags so future short replies aren't hijacked.
+          try {
+            const clearedData = { ...(sessionData || {}) };
+            delete clearedData.pendingNonMarketingDeptContact;
+            delete clearedData.nonMarketingMenuActive;
+            delete clearedData.nonMarketingMenuShownAt;
+            clearedData.lastNonMarketingMenuSelection = selection || null;
+
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: clearedData },
+              update: { state: currentState, data: clearedData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pendingNonMarketingDeptContact');
+          }
+
+          if (selection && selection >= 1 && selection <= 4) {
+            await sendBotMessage(chatId, buildNonMarketingDepartmentContactMessage(selection));
+            return res.send({ ok: true, source: 'non_marketing_dept_contact', selection });
+          }
+
+          await sendBotMessage(chatId, buildNonMarketingAdminContactsMessage());
+          return res.send({ ok: true, source: 'non_marketing_admin_contact' });
+        }
+
+        if (yn === 'reject') {
+          // Show the department menu as a fallback.
+          try {
+            const newData = { ...(sessionData || {}) };
+            delete newData.pendingNonMarketingDeptContact;
+            newData.nonMarketingMenuActive = true;
+            newData.nonMarketingMenuShownAt = now.toISOString();
+
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist nonMarketingMenuActive (reject)');
+          }
+
+          const questionText = pending && pending.questionText ? pending.questionText : '';
+          const inferredSelection = (typeof selection === 'number' && Number.isFinite(selection)) ? selection : null;
+          await sendBotMessage(chatId, buildNonMarketingMenuMessage({ questionText, inferredSelection }));
+          return res.send({ ok: true, source: 'non_marketing_dept_offer_declined', selection: inferredSelection });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Non-marketing offer yes/no handler failed');
+    }
+
     // Non-marketing department menu selection (1-5):
     // If we previously showed the non-marketing menu and the user replies with 1-5,
     // handle it deterministically (esp. option 5 -> dummy admin contacts).
@@ -5133,8 +5304,15 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       const selection = getNumericMenuSelection(text);
       // Only prompt on non-numeric messages (avoid interfering with menu selections).
       if (!selection) {
-        // If user directly asks for admin contact (not PMB-specific), answer with dummy numbers.
+        const inferredSelection = inferNonMarketingDepartmentSelection(text);
+
+        // If user directly asks for admin contact (not PMB-specific), return the most relevant contact.
         if (looksLikeNonMarketingAdminContactRequest(text) && !/\bpmb\b/i.test(String(text || ''))) {
+          if (inferredSelection && inferredSelection >= 1 && inferredSelection <= 4) {
+            await sendBotMessage(chatId, buildNonMarketingDepartmentContactMessage(inferredSelection));
+            return res.send({ ok: true, source: 'non_marketing_dept_contact', selection: inferredSelection });
+          }
+
           await sendBotMessage(chatId, buildNonMarketingAdminContactsMessage());
           return res.send({ ok: true, source: 'non_marketing_admin_contact' });
         }
@@ -5155,25 +5333,37 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             return res.send({ ok: true, source: 'non_marketing_menu_reprompt' });
           }
 
-          // Persist menu active flag so numeric replies 1-5 are interpreted correctly.
+          // Prefer a direct, contextual offer: classify the question and ask if the user wants the contact.
+          // Persist a short-lived pending flag so the next reply (YA/TIDAK) can be interpreted.
           try {
             const currentState = session ? session.state : 'root';
-            const newData = {
-              ...(sessionData || {}),
-              nonMarketingMenuActive: true,
-              nonMarketingMenuShownAt: now.toISOString()
+            const newData = { ...(sessionData || {}) };
+
+            // Clear unrelated menu flags so short replies won't be hijacked.
+            delete newData.nonMarketingMenuActive;
+            delete newData.nonMarketingMenuShownAt;
+
+            // Reset handover offer if it was previously set.
+            newData.handoverOffered = false;
+            newData.unansweredCount = 0;
+
+            newData.pendingNonMarketingDeptContact = {
+              ts: now.toISOString(),
+              selection: (typeof inferredSelection === 'number' && Number.isFinite(inferredSelection)) ? inferredSelection : null,
+              questionText: truncateForNonMarketingPrompt(text, 220)
             };
+
             await prisma.session.upsert({
               where: { chatId },
               create: { chatId, state: currentState, data: newData },
               update: { state: currentState, data: newData }
             });
           } catch (e) {
-            logger.warn({ err: e.message }, '[Provider] Failed to persist nonMarketingMenuActive');
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingNonMarketingDeptContact');
           }
 
-          await sendBotMessage(chatId, buildNonMarketingMenuMessage());
-          return res.send({ ok: true, source: 'non_marketing_menu_prompt' });
+          await sendBotMessage(chatId, buildNonMarketingDepartmentOfferMessage({ questionText: text, inferredSelection }));
+          return res.send({ ok: true, source: 'non_marketing_dept_offer', selection: inferredSelection || null });
         }
       }
     } catch (e) {
