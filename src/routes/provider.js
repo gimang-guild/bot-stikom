@@ -3270,6 +3270,74 @@ module.exports = function (provider) {
     }
   }
 
+  async function sendBotImageRaw(chatId, imageUrl, caption = '') {
+    const outboundUrl = String(imageUrl || '').trim();
+    const outboundCaption = sanitizeWhatsappText(caption || '');
+    if (!outboundUrl) return;
+
+    if (OUTBOUND_TEXT_WINDOW_MS > 0) {
+      const nowMs = Date.now();
+      const prev = lastOutboundByChat.get(chatId);
+      const norm = normalizeTextForDedup(`[image] ${outboundCaption} ${outboundUrl}`);
+      if (prev && prev.norm === norm && (nowMs - prev.ts) <= OUTBOUND_TEXT_WINDOW_MS) {
+        console.log('[ProviderRoute] Duplicate outbound image suppressed', { chatId, windowMs: OUTBOUND_TEXT_WINDOW_MS });
+        return;
+      }
+      lastOutboundByChat.set(chatId, { norm, ts: nowMs });
+      if (lastOutboundByChat.size > 10000) lastOutboundByChat.clear();
+    }
+
+    const logText = outboundCaption
+      ? `[image] ${outboundCaption}\n${outboundUrl}`
+      : `[image] ${outboundUrl}`;
+
+    try {
+      if (provider && typeof provider.sendImage === 'function') {
+        await provider.sendImage(chatId, outboundUrl, outboundCaption);
+      } else {
+        // Provider doesn't support images; fallback to sending URL as text
+        const fallbackText = [outboundCaption, outboundUrl].filter(Boolean).join('\n');
+        await provider.sendMessage(chatId, fallbackText);
+      }
+
+      await appendChatMessage(chatId, 'bot', logText);
+    } catch (err) {
+      logger.error({ err }, '[ProviderRoute] sendBotImage failed');
+      // Record attempt in chat log so operator can see the bot tried to reply
+      try {
+        let reason = '';
+        try {
+          const msg = err && err.message ? String(err.message) : '';
+          // If upstream throws JSON stringified errors, extract the most useful bits.
+          let parsed = null;
+          try { parsed = msg ? JSON.parse(msg) : null; } catch { parsed = null; }
+
+          if (parsed && typeof parsed === 'object') {
+            const status = parsed.status ? String(parsed.status) : '';
+            const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : null;
+            const bodyErr = body && (body.error || body.message) ? String(body.error || body.message) : '';
+            reason = [status && `HTTP ${status}`, bodyErr].filter(Boolean).join(' - ');
+          }
+
+          if (!reason && msg) reason = msg;
+        } catch {
+          reason = '';
+        }
+
+        // Keep it compact to avoid bloating Session.data.messages
+        if (reason && reason.length > 220) reason = reason.slice(0, 220) + '…';
+
+        await appendChatMessage(
+          chatId,
+          'bot',
+          `(failed to send image${reason ? `: ${reason}` : ''}): ${logText}`
+        );
+      } catch (e) {
+        logger.warn({ err: e.message }, '[ProviderRoute] Failed to append failed-send image log');
+      }
+    }
+  }
+
   // Optional hardening: require token on provider webhook.
   // Enable by setting `PROVIDER_WEBHOOK_TOKEN` (and pass it in `x-webhook-token`, `Authorization: Bearer`, or `?token=`).
   const providerWebhookToken = (process.env.PROVIDER_WEBHOOK_TOKEN || '').toString().trim();

@@ -129,6 +129,142 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
     }
 
   /**
+   * Kirim pesan gambar (image) via URL publik.
+   *
+   * - Meta Cloud API: mengirim message type "image" (attachment asli).
+   * - WATI: default fallback kirim URL sebagai text (preview biasanya muncul di WhatsApp).
+   *   Jika ingin mencoba endpoint media WATI, set `WATI_ENABLE_MEDIA_SEND=true`.
+   */
+  async sendImage(chatId, imageUrl, caption = '', options = {}) {
+    try {
+      const isWati =
+        String(process.env.WHATSAPP_PROVIDER || '').toLowerCase().trim() === 'wati' ||
+        (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati');
+
+      if (!this.apiKey || (!isWati && !this.phoneNumberId)) {
+        console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
+        throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
+      }
+
+      const link = String(imageUrl || '').trim();
+      if (!link) throw new Error('imageUrl is required');
+
+      // Normalize chatId to digits-only and ensure it has country code
+      let to = String(chatId || '').trim();
+      let toDigits = to.replace(/\D/g, '');
+      if (toDigits) {
+        if (toDigits.startsWith('0')) toDigits = '62' + toDigits.slice(1);
+        else if (toDigits.startsWith('8')) toDigits = '62' + toDigits;
+      }
+      const normalizedChatId = toDigits || to;
+
+      const safeCaption = caption ? String(caption).trim() : '';
+
+      if (isWati) {
+        const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
+
+        if (/<TENANT_ID>|TENANT_ID|\{TENANT\}|\{tenant\}/i.test(watiHost) || /<[^>]+>/.test(watiHost)) {
+          throw new Error(
+            'WATI config invalid: WHATSAPP_API_ENDPOINT masih berisi placeholder tenant id. ' +
+            'Ganti menjadi format seperti: https://live-mt-server.wati.io/<TENANT_ID> (tanpa tanda <...>), ' +
+            'misalnya https://live-mt-server.wati.io/1095849.'
+          );
+        }
+
+        const enableMediaSend = String(process.env.WATI_ENABLE_MEDIA_SEND || '').toLowerCase().trim() === 'true';
+        if (!enableMediaSend) {
+          // Safe default: send as text (WhatsApp will often show a preview image).
+          const textFallback = [safeCaption, link].filter(Boolean).join('\n');
+          const resp = await this.sendMessage(normalizedChatId, textFallback, { previewUrl: options.previewUrl });
+          this.emit('sentImage', {
+            chatId: normalizedChatId,
+            imageUrl: link,
+            caption: safeCaption,
+            ts: Date.now(),
+            status: 'sent',
+            mode: 'wati-text-fallback'
+          });
+          return { ...resp, mode: 'wati-text-fallback' };
+        }
+
+        // Best-effort media sending for WATI (endpoint shape varies by tenant/version).
+        // Configure if needed:
+        // - WATI_SEND_IMAGE_PATH (default: /api/v1/sendSessionFile)
+        // - WATI_MEDIA_URL_PARAM (default: fileUrl)
+        // - WATI_MEDIA_CAPTION_PARAM (default: caption)
+        const pathRaw = String(process.env.WATI_SEND_IMAGE_PATH || '/api/v1/sendSessionFile').trim();
+        const path = pathRaw.startsWith('/') ? pathRaw : `/${pathRaw}`;
+        const urlParam = String(process.env.WATI_MEDIA_URL_PARAM || 'fileUrl').trim() || 'fileUrl';
+        const captionParam = String(process.env.WATI_MEDIA_CAPTION_PARAM || 'caption').trim() || 'caption';
+
+        const queryParts = [`${encodeURIComponent(urlParam)}=${encodeURIComponent(link)}`];
+        if (safeCaption) queryParts.push(`${encodeURIComponent(captionParam)}=${encodeURIComponent(safeCaption)}`);
+        const url = `${watiHost}${path}/${normalizedChatId}?${queryParts.join('&')}`;
+
+        try {
+          const resp = await this.makeRequest('POST', url, null, 0, { Authorization: `Bearer ${this.apiKey}` });
+          const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
+          this.emit('sentImage', {
+            chatId: normalizedChatId,
+            imageUrl: link,
+            caption: safeCaption,
+            ts: Date.now(),
+            messageId,
+            status: 'sent',
+            mode: 'wati-media'
+          });
+          return { success: true, messageId, mode: 'wati-media' };
+        } catch (e) {
+          // If WATI media fails, fallback to text so the user still receives something.
+          const textFallback = [safeCaption, link].filter(Boolean).join('\n');
+          const resp = await this.sendMessage(normalizedChatId, textFallback, { previewUrl: options.previewUrl });
+          this.emit('sentImage', {
+            chatId: normalizedChatId,
+            imageUrl: link,
+            caption: safeCaption,
+            ts: Date.now(),
+            status: 'sent',
+            mode: 'wati-text-fallback-after-error'
+          });
+          return { ...resp, mode: 'wati-text-fallback-after-error' };
+        }
+      }
+
+      // Meta Graph API (Cloud API)
+      const url = `${this.baseUrl}/${this.apiVersion}/${this.phoneNumberId}/messages`;
+      const payload = {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: normalizedChatId,
+        type: 'image',
+        image: {
+          link,
+          ...(safeCaption ? { caption: safeCaption } : {})
+        }
+      };
+
+      const response = await this.makeRequest('POST', url, payload);
+      const messageId = response.messages?.[0]?.id;
+
+      this.emit('sentImage', {
+        chatId: normalizedChatId,
+        imageUrl: link,
+        caption: safeCaption,
+        ts: Date.now(),
+        messageId,
+        status: 'sent',
+        mode: 'meta'
+      });
+
+      return { success: true, messageId, mode: 'meta' };
+    } catch (err) {
+      console.error('[WhatsAppBusiness] ✗ Error mengirim image:', err.message || err);
+      this.emit('error', { chatId: String(chatId || ''), error: err.message || err });
+      throw err;
+    }
+  }
+
+  /**
    * Kirim generic template message
   async sendTemplate(chatId, templateName, variables = {}) {
     try {
