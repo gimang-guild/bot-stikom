@@ -213,7 +213,7 @@ describe('Provider webhook', () => {
     expect(sess && sess.data && sess.data.pendingNonMarketingDeptContact).toBeUndefined();
   });
 
-  test('study-mode question (online/offline/hybrid) is classified as academic and triggers the non-marketing dept offer', async () => {
+  test('study-mode question (online/offline/hybrid) is answered directly', async () => {
     const chatId = 'user-non-marketing-study-mode';
 
     const res = await request(app)
@@ -222,11 +222,12 @@ describe('Provider webhook', () => {
       .expect(200);
 
     expect(res.body.ok).toBe(true);
-    expect(res.body.source).toBe('non_marketing_dept_offer');
+    expect(res.body.source).toBe('study_mode');
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sentText).toMatch(/ranah\s*:\s*Akademik/i);
-    expect(sentText).toMatch(/Balas\s*:\s*YA/i);
+    expect(sentText).toMatch(/offline/i);
+    expect(sentText).toMatch(/online/i);
+    expect(sentText).toMatch(/hybrid/i);
   });
 
   test('permission-to-ask question is answered with "Boleh" and a prompt to ask', async () => {
@@ -1428,7 +1429,7 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
-  test('short pendaftaran answer appends offer for detailed breakdown', async () => {
+  test('short pendaftaran answer does not append extra offer', async () => {
     process.env.ENABLE_RAG = 'true';
 
     const chatId = 'user-fee-offer';
@@ -1452,7 +1453,7 @@ describe('Provider webhook', () => {
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText.toLowerCase()).toContain('biaya pendaftaran');
-    expect(sentText.toLowerCase()).toContain('apakah ingin detail rincian biayanya');
+    expect(sentText.toLowerCase()).not.toContain('apakah ingin detail rincian biayanya');
   });
 
   test('total pembayaran request computes from last bot breakdown (butir 1–4 + extras)', async () => {
@@ -2587,7 +2588,7 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
-  test('menu 3 follow-up: program reply triggers anchored RAG answer and clears pendingMenuCost', async () => {
+  test('menu 3 follow-up: program reply returns semester fee and clears pendingMenuCost', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
 
@@ -2604,7 +2605,7 @@ describe('Provider webhook', () => {
     });
 
     const rag = require('../src/engine/ragEngine');
-    rag.query.mockResolvedValueOnce({ success: true, answer: 'BIAYA_OK', source: 'rag', contexts: [{ chunk: 'BIAYA' }] });
+    rag.query.mockClear();
 
     const res = await request(app)
       .post('/provider/webhook')
@@ -2612,12 +2613,12 @@ describe('Provider webhook', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
-    expect(rag.query).toHaveBeenCalled();
-    const q = String(rag.query.mock.calls[0][0] || '');
-    expect(q).toMatch(/Program Studi: Teknologi Informasi/);
-    expect(q).toMatch(/Gelombang:\s*II\s*B/i);
+    expect(rag.query).not.toHaveBeenCalled();
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
-    expect(String(provider.sendMessage.mock.calls[0][1])).toContain('BIAYA_OK');
+    const msg = String(provider.sendMessage.mock.calls[0][1] || '');
+    expect(msg).toMatch(/Teknologi Informasi/i);
+    expect(msg).toMatch(/biaya\s+pendidikan\s+per\s+semester/i);
+    expect(msg).toMatch(/\bRp\b/i);
 
     const upserts = prisma.session.upsert.mock.calls
       .map((c) => (c && c[0] && c[0].update && c[0].update.data ? c[0].update.data : null))
@@ -2659,11 +2660,16 @@ describe('Provider webhook', () => {
     rag.query.mockResolvedValueOnce({
       success: true,
       answer:
-        'Ada beberapa jenis beasiswa yang tersedia. Silakan pilih salah satu:\n' +
-        '- Ranking kelas\n' +
-        '- Prestasi nasional\n' +
+        'Ada beberapa jenis beasiswa/potongan yang biasanya tersedia atau ditanyakan di PMB:\n' +
+        '\n' +
+        '- Beasiswa ranking kelas\n' +
+        '- Beasiswa prestasi lokal\n' +
+        '- Beasiswa prestasi nasional\n' +
+        '- Beasiswa prestasi internasional\n' +
+        '- Beasiswa KIP\n' +
+        '- Beasiswa 1K1S\n' +
         '- Potongan biaya pendaftaran\n\n' +
-        'Balas saja: ranking / prestasi nasional / potongan pendaftaran',
+        'Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi lokal" / "prestasi nasional" / "prestasi internasional" / "KIP" / "1K1S" / "potongan pendaftaran".',
       source: 'rag-scholarship-overview',
       contexts: [{ chunk: 'BEASISWA' }]
     });

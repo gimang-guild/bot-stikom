@@ -352,11 +352,33 @@ module.exports = function (provider) {
     if (/\b(biaya|uang)\s+(pendaftaran|daftar|registrasi)\b/i.test(t)) return 'pendaftaran';
     if (/^pendaftaran[\s\?\!\.]*$/.test(t)) return 'pendaftaran';
     if (/\bdpp\b/.test(t)) return 'dpp';
-    if (/(per\s*semester|biaya\s+semester|biaya\s+kuliah|uang\s+kuliah|ukt\b)/.test(t)) return 'semester';
+    if (/(per\s*semester|biaya\s+semester|biaya\s+kuliah|uang\s+kuliah|biaya\s+pendidikan|ukt\b)/.test(t)) return 'semester';
     if (/(cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/.test(t)) return 'cicilan';
 
     if (/(ketentuan\s+biaya|aturan\s+biaya|syarat\s+biaya|berlaku\s+selama\s+masa\s+studi|masa\s+studi\s+normal)/.test(t)) return 'general_terms';
     return null;
+  }
+
+  function isOtherCostsBesidesSemesterQuestion(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+    if (!/\bbiaya\b/i.test(t)) return false;
+    if (/(potongan|diskon|beasiswa)/i.test(t)) return false;
+
+    const mentionsSemester = /(per\s*semester|biaya\s+semester|biaya\s+per\s*semester|ukt\b|biaya\s+kuliah|biaya\s+pendidikan)/i.test(t);
+    if (!mentionsSemester) return false;
+
+    const asksOther = /(selain|biaya\s+lain|yang\s+lain|ada\s+biaya\s+lain)/i.test(t);
+    return asksOther;
+  }
+
+  function buildOtherCostsBesidesSemesterAnswer() {
+    return (
+      'Selain biaya per semester, ada biaya lain seperti:\n' +
+      '- DPP\n' +
+      '- Jas almamater\n' +
+      '- GMTI'
+    );
   }
 
   function isProgramListQuestion(rawText) {
@@ -364,8 +386,12 @@ module.exports = function (provider) {
     if (!t) return false;
     const asksList = /(apa\s+aja|apa\s+saja|yang\s+ada|tersedia|ada\s+apa)/.test(t);
     if (!asksList) return false;
+    // Avoid hijacking scholarship/discount questions.
+    if (/(beasiswa|potongan|diskon)/.test(t)) return false;
     if (/\b(prodi|jurusan)\b/.test(t)) return true;
     if (/\bprogram\s+studi\b/.test(t)) return true;
+    // User shorthand: "program apa saja" means "program studi apa saja" in this bot.
+    if (/\bprogram\b/.test(t)) return true;
     return false;
   }
 
@@ -486,8 +512,8 @@ module.exports = function (provider) {
     const t = s.toLowerCase();
 
     // Targeted canonicalization to prevent double-printing the same prodi.
-    if (/manajemen\s*informatika/.test(t)) return 'Manajemen Informatika (Diploma)';
-    if (/pascasarjana|magister|\bs\s*2\b|\bs2\b/.test(t)) return 'Pascasarjana (S2)';
+    if (/manajemen\s*informatika/.test(t)) return 'D3 Manajemen Informatika';
+    if (/pascasarjana|magister|\bs\s*2\b|\bs2\b/.test(t)) return 'S2 Sistem Informasi (SI)';
 
     // Keep common S1 program labels stable.
     if (/sistem\s*informasi/.test(t)) return 'Sistem Informasi';
@@ -518,14 +544,19 @@ module.exports = function (provider) {
     if (!programs.length) return '';
 
     const s1Order = ['Sistem Informasi', 'Teknologi Informasi', 'Bisnis Digital', 'Sistem Komputer'];
+    const s2 = [];
     const s1 = [];
-    const nonS1 = [];
+    const d3 = [];
+    const other = [];
 
     for (const p of programs) {
       const name = String(p || '').trim();
       if (!name) continue;
-      if (s1Order.some(k => name.toLowerCase().includes(k.toLowerCase()))) s1.push(name);
-      else nonS1.push(name);
+      const nl = name.toLowerCase();
+      if (/\b(s2|pascasarjana|magister|master)\b/i.test(nl)) s2.push(name);
+      else if (/\b(d3|diploma)\b/i.test(nl) || /manajemen\s*informatika/i.test(nl)) d3.push(name);
+      else if (s1Order.some(k => nl.includes(k.toLowerCase()))) s1.push(name);
+      else other.push(name);
     }
 
     const s1Sorted = [];
@@ -534,18 +565,26 @@ module.exports = function (provider) {
       if (hit) s1Sorted.push(hit);
     }
 
+    const s2Lines = s2.length ? dedupeProgramLabels(s2).map(p => `- ${p}`) : [];
     const s1Lines = s1Sorted.length ? s1Sorted.map(p => `- ${p}`) : ['- (tidak terdeteksi)'];
-    const nonS1Lines = nonS1.map(p => `- ${p}`);
+    const d3Lines = d3.length ? dedupeProgramLabels(d3).map(p => `- ${p}`) : [];
+    const otherLines = other.length ? dedupeProgramLabels(other).map(p => `- ${p}`) : [];
 
-    const lines = [
-      'Program studi yang tersedia di ITB STIKOM Bali:',
-      '',
-      'S1 (Sarjana):',
-      ...s1Lines
-    ];
+    const lines = ['Program studi yang tersedia di ITB STIKOM Bali:'];
 
-    if (nonS1Lines.length) {
-      lines.push('', 'D3/Diploma & S2 (Pascasarjana):', ...nonS1Lines);
+    // Order per requirement: S2 -> S1 -> D3 -> International.
+    if (s2Lines.length) {
+      lines.push('', 'S2 (Pascasarjana):', ...s2Lines);
+    }
+
+    lines.push('', 'S1 (Sarjana):', ...s1Lines);
+
+    if (d3Lines.length) {
+      lines.push('', 'D3 (Diploma):', ...d3Lines);
+    }
+
+    if (otherLines.length) {
+      lines.push('', 'Program lainnya:', ...otherLines);
     }
 
     if (Array.isArray(dualDegreeLines) && dualDegreeLines.length) {
@@ -637,23 +676,23 @@ module.exports = function (provider) {
         { label: 'Teknologi Informasi', re: /Teknologi\s*Informasi/i, joinedNeedle: 'TEKNOLOGIINFORMASI' },
         { label: 'Bisnis Digital', re: /Bisnis\s*Digital/i, joinedNeedle: 'BISNISDIGITAL' },
         { label: 'Sistem Komputer', re: /Sistem\s*Komputer/i, joinedNeedle: 'SISTEMKOMPUTER' },
-        { label: 'Manajemen Informatika (Diploma)', re: /Manajemen\s*Informatika/i, joinedNeedle: 'MANAJEMENINFORMATIKA' },
-        { label: 'Pascasarjana (S2)', re: /Pascasarjana|Magister|\bS\s*2\b/i, joinedNeedle: 'PASCASARJANA' }
+        { label: 'D3 Manajemen Informatika', re: /Manajemen\s*Informatika/i, joinedNeedle: 'MANAJEMENINFORMATIKA' },
+        { label: 'S2 Sistem Informasi (SI)', re: /Pascasarjana|Magister|\bS\s*2\b/i, joinedNeedle: 'PASCASARJANA' }
       ];
       for (const k of known) {
         if ((k.re && k.re.test(raw)) || (k.joinedNeedle && rawUpperJoined.includes(k.joinedNeedle))) {
           found.add(k.label);
         }
       }
-      if (rawUpperJoined.includes('MAGISTER')) found.add('Pascasarjana (S2)');
+      if (rawUpperJoined.includes('MAGISTER')) found.add('S2 Sistem Informasi (SI)');
 
       const preferredOrder = [
+        'S2 Sistem Informasi (SI)',
         'Sistem Informasi',
         'Teknologi Informasi',
         'Bisnis Digital',
         'Sistem Komputer',
-        'Manajemen Informatika (Diploma)',
-        'Pascasarjana (S2)'
+        'D3 Manajemen Informatika'
       ];
 
       const all = Array.from(found)
@@ -666,7 +705,7 @@ module.exports = function (provider) {
       for (const pName of preferredOrder) {
         const hit = all.some(a => a.toLowerCase() === pName.toLowerCase()) ||
           (pName.includes('Manajemen Informatika') && all.some(a => /manajemen\s+informatika/i.test(a))) ||
-          (pName.includes('Pascasarjana') && all.some(a => /pascasarjana|magister|\bs\s*2\b/i.test(a)));
+          ((pName.includes('S2') || pName.includes('Pascasarjana')) && all.some(a => /pascasarjana|magister|\bs\s*2\b|\bs2\b/i.test(a)));
         if (hit && !final.includes(pName)) final.push(pName);
       }
 
@@ -764,20 +803,26 @@ module.exports = function (provider) {
       const raw = fs.readFileSync(p, 'utf-8');
       if (!raw || raw.length < 1000) return null;
 
-      const takeAround = (markerRe, window = 2600) => {
-        const m = markerRe.exec(raw);
+      // Normalize JSON-escaped newlines so markers and row regexes match reliably.
+      const norm = raw.replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+
+      const takeAround = (markerRe, window = 120000) => {
+        const m = markerRe.exec(norm);
         if (!m) return null;
         const start = Math.max(0, m.index);
-        return raw.slice(start, Math.min(raw.length, start + window));
+        return norm.slice(start, Math.min(norm.length, start + window));
       };
 
       // S1 regular combined table (Sistem Informasi, Teknologi Informasi, Bisnis Digital)
-      const s1Marker = /PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI[\s\S]{0,120}(?:TEKNOLOGI\s*INFORMASI|TEKNOLOGIINFORMASI)[\s\S]{0,120}(?:BISNIS\s*DIGITAL|BISNISDIGITAL)/i;
+      // Anchor on the fee-table header to avoid matching unrelated program listings.
+      const s1Marker =
+        /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI)/i;
       const s1Section = takeAround(s1Marker);
       const s1 = s1Section ? extractFeeBasicsFromSection(s1Section) : null;
 
       // S1 Sistem Komputer table
-      const skMarker = /PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAM\s*(?:\\n|\n)\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAM\s*(?:\\n|\n)\s*STUDISISTEMKOMPUTER|PROGRAMSTUDISISTEMKOMPUTER/i;
+      const skMarker =
+        /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAMSTUDISISTEMKOMPUTER)/i;
       const skSection = takeAround(skMarker);
       const sk = skSection ? extractFeeBasicsFromSection(skSection) : null;
 
@@ -1442,13 +1487,13 @@ module.exports = function (provider) {
     const probes = [
       {
         key: 'D3_MI',
-        label: 'Manajemen Informatika (Diploma)',
+        label: 'D3 Manajemen Informatika',
         probe: 'PROGRAM STUDI MANAJEMEN INFORMATIKA',
         re: /(PROGRAM\s*STUDI\s*)?MANAJEMEN\s*INFORMATIKA|MANAJEMENINFORMATIKA|INFORMATIC\s*DIPLOMA/i
       },
       {
         key: 'S2',
-        label: 'Pascasarjana (S2)',
+        label: 'S2 Sistem Informasi (SI)',
         probe: 'PASCASARJANA',
         re: /pascasarjana|\bs2\b|magister|master/i
       }
@@ -1589,14 +1634,7 @@ module.exports = function (provider) {
     }
 
     // Akademik & Kemahasiswaan
-    const looksLikeStudyModeQuestion =
-      /\b(online|offline|hybrid|daring|luring)\b/i.test(t) &&
-      /\b(kuliah|perkuliahan|kelas)\b/i.test(t);
-
-    if (
-      looksLikeStudyModeQuestion ||
-      /(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)
-    ) {
+    if (/(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
       return 1;
     }
 
@@ -2160,6 +2198,23 @@ module.exports = function (provider) {
     return asksAvailability || mentionsProdi;
   }
 
+  function isStudyModeQuestion(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    const t = raw.toLowerCase();
+
+    const mentionsMode = /\b(online|offline|hybrid|daring|luring)\b/i.test(t);
+    const mentionsStudy = /\b(kuliah|perkuliahan|kelas|pembelajaran|sistem\s+kuliah|metode\s+kuliah)\b/i.test(t);
+    return mentionsMode && mentionsStudy;
+  }
+
+  function buildStudyModeAnswerMessage() {
+    return (
+      'Perkuliahan tersedia opsi offline, online, dan hybrid.\n' +
+      'Mahasiswa bisa memilih sesuai kebutuhan dan ketersediaan kelas.'
+    );
+  }
+
   function isShortContinueRequest(text) {
     const t = String(text || '').trim().toLowerCase();
     if (!t) return false;
@@ -2215,33 +2270,9 @@ module.exports = function (provider) {
   }
 
   function maybeAppendCostDetailOffer(userText, answerText) {
-    const u = String(userText || '').trim();
-    const a = String(answerText || '').trim();
-    if (!u || !a) return a;
-
-    const ul = u.toLowerCase();
-    const al = a.toLowerCase();
-
-    // User asks a basic registration fee, and the bot answers a single-number short reply.
-    const userAsksPendaftaran = /(biaya\s+pendaftaran|uang\s+pendaftaran|biaya\s+daftar|registrasi\b|daftar\b)/i.test(u);
-    if (!userAsksPendaftaran) return a;
-
-    const answerMentionsPendaftaran = /(biaya\s+pendaftaran|pendaftaran)/i.test(a);
-    if (!answerMentionsPendaftaran) return a;
-    if (!/\brp\s*[0-9]/i.test(a)) return a;
-
-    // Don't append if it's already a breakdown or already asks a follow-up.
-    if (/\n\s*[-•]\s+/.test(a)) return a;
-    if (/\?\s*$/.test(a)) return a;
-    if (/(rincian|detail|lengkap|komponen|dpp|semester|cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/i.test(a)) return a;
-
-    // Keep conservative: only when there is exactly 1 Rupiah mention.
-    if (countRupiahMentions(a) !== 1) return a;
-
-    return (
-      a +
-      '\n\nApakah ingin detail rincian biayanya? (DPP, biaya per semester, atribut, dan skema cicilan/pembayaran)'
-    );
+    // Requirement update: for "biaya pendaftaran" questions, only show the registration fee
+    // (do not append any extra prompts that mention other fee components).
+    return String(answerText || '').trim();
   }
 
   function extractBulletsFromText(text) {
@@ -3818,7 +3849,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     }
 
     // Pending scholarship kind selection:
-    // After the bot shows a scholarship overview and asks the user to reply "ranking" / "prestasi nasional" / "potongan pendaftaran",
+    // After the bot shows a scholarship overview and asks the user to reply (e.g.)
+    // "ranking" / "prestasi lokal" / "prestasi nasional" / "prestasi internasional" / "KIP" / "1K1S" / "potongan pendaftaran",
     // interpret short one-word replies as a follow-up selection instead of a new unrelated question.
     try {
       const pending = sessionData && sessionData.pendingScholarshipChoice ? sessionData.pendingScholarshipChoice : null;
@@ -3828,12 +3860,21 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
       if (pending && pendingFresh) {
         const raw = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const rawNoSpace = raw.replace(/\s+/g, '');
 
         let expanded = null;
         if (/^(beasiswa\s+)?(ranking|rangking|peringkat)(\s+kelas)?$/.test(raw)) {
           expanded = 'beasiswa ranking kelas';
+        } else if (/^(beasiswa\s+)?prestasi\s+lokal$/.test(raw) || raw === 'lokal' || raw === 'prestasi lokal') {
+          expanded = 'beasiswa prestasi lokal';
         } else if (/^(beasiswa\s+)?prestasi(\s+nasional)?$/.test(raw) || raw === 'nasional' || raw === 'prestasi nasional') {
           expanded = 'beasiswa prestasi nasional';
+        } else if (/^(beasiswa\s+)?prestasi\s+internasional$/.test(raw) || raw === 'internasional' || raw === 'prestasi internasional') {
+          expanded = 'beasiswa prestasi internasional';
+        } else if (/^(beasiswa\s+)?kip$/.test(raw) || raw === 'kip') {
+          expanded = 'beasiswa kip';
+        } else if (rawNoSpace === '1k1s' || rawNoSpace === 'beasiswa1k1s') {
+          expanded = 'beasiswa 1k1s';
         } else if (/^(potongan|diskon)(\s+pendaftaran)?$/.test(raw) || raw === 'potongan pendaftaran' || raw === 'pendaftaran') {
           expanded = 'potongan biaya pendaftaran';
         }
@@ -4257,7 +4298,6 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           } else {
             const program = parseS1ProgramChoice(trimmed);
             if (program) {
-              const waveKey = parseScheduleWaveKey(trimmed);
               const currentState = session ? session.state : 'root';
 
               // Clear pending and remember the program hint for future cost follow-ups.
@@ -4274,75 +4314,43 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 logger.warn({ err: e.message }, '[Provider] Failed to clear pendingMenuCost');
               }
 
-              const basePrefix =
-                `Program Studi: ${program}\n` +
-                `${waveKey ? `Gelombang: ${waveKey}\n` : ''}`;
+              // Requirement update: "biaya pendidikan" = biaya per semester (UKT) per prodi.
+              // Prefer deterministic fast-path from bundled index (to avoid slow RAG and avoid showing other components).
+              try {
+                if (HAS_BUNDLED_RAG_INDEX) {
+                  const feeBasics = extractFeeBasicsFromBundledIndex();
+                  const fast = buildFastFeeAnswer(program, 'semester', feeBasics);
+                  if (fast) {
+                    await sendBotMessage(chatId, fast);
+                    return res.send({ ok: true, source: 'pending_menu_cost_answer', program, fast: true, choice: 'semester' });
+                  }
+                }
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] pendingMenuCost fast fee path failed');
+              }
 
-              // Query 1: rincian biaya & skema pembayaran/cicilan.
-              const biayaQ =
-                'Jelaskan rincian biaya pendidikan untuk program studi ini (komponen seperti pendaftaran, DPP, biaya per semester, atribut, dll jika ada). ' +
-                'Jelaskan skema pembayaran/cicilan bila tertulis (mis. per komponen / tahapan pembayaran). ' +
-                'Jangan fokus ke potongan/diskon gelombang kecuali disebut sebagai bagian skema pembayaran. ' +
-                'Jika rincian biaya atau skema cicilan tidak tercantum, tulis dengan jelas: "tidak tercantum".';
-
-              // Query 2: potongan/diskon per gelombang (jika ada).
-              const discountQ =
-                'Jelaskan potongan/diskon biaya (terutama biaya pendaftaran, dan bila ada: DPP/komponen lain) per gelombang. ' +
-                'Sebutkan angka/nominal dan gelombangnya bila tertulis. ' +
-                'Jika potongan/diskon tidak tercantum, tulis: "tidak tercantum".';
-
-              let biayaAnswer = null;
-              let discountAnswer = null;
-
+              // Fallback: narrow RAG question (semester only).
               if (isRagEnabled()) {
                 const trainingCount = await prisma.trainingData.count().catch(() => 0);
                 if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
                   const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
-
-                  try {
-                    const q1 = basePrefix + biayaQ;
-                    const r1 = await ragQueryWithEval(chatId, q1, topK, { answerQuestion: biayaQ, minScore: 0 });
-                    if (r1 && r1.success && r1.answer) biayaAnswer = String(r1.answer || '').trim();
-                  } catch (e) {
-                    logger.warn({ err: e.message }, '[Provider] pendingMenuCost biaya RAG query failed');
-                  }
-
-                  try {
-                    const q2 = basePrefix + discountQ;
-                    const r2 = await ragQueryWithEval(chatId, q2, topK, { answerQuestion: discountQ, minScore: 0 });
-                    if (r2 && r2.success && r2.answer) discountAnswer = String(r2.answer || '').trim();
-                  } catch (e) {
-                    logger.warn({ err: e.message }, '[Provider] pendingMenuCost discount RAG query failed');
+                  const answerQ =
+                    'Berapa biaya pendidikan per semester (UKT) untuk program studi ini? ' +
+                    'Jawab hanya biaya per semester. Jika tidak tercantum, tulis: "tidak tercantum".';
+                  const q = `Program Studi: ${program}\n${answerQ}`;
+                  const r = await ragQueryWithEval(chatId, q, topK, { answerQuestion: answerQ, minScore: 0 });
+                  if (r && r.success && r.answer) {
+                    await sendBotMessage(chatId, String(r.answer || '').trim());
+                    return res.send({ ok: true, source: 'pending_menu_cost_answer', program, ragUsed: true, choice: 'semester' });
                   }
                 }
-              }
-
-              const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-              if (biayaAnswer && discountAnswer && norm(biayaAnswer) === norm(discountAnswer)) discountAnswer = null;
-
-              if (biayaAnswer || discountAnswer) {
-                let finalAnswer = '';
-                if (biayaAnswer && discountAnswer) {
-                  finalAnswer = `${biayaAnswer}\n\nPotongan/Diskon (jika ada)\n${discountAnswer}`;
-                } else if (biayaAnswer) {
-                  finalAnswer = biayaAnswer;
-                } else {
-                  finalAnswer =
-                    'Saya menemukan info potongan/diskon, namun rincian biaya pendidikan & skema pembayaran/cicilan yang lengkap belum terlihat jelas di informasi yang tersedia saat ini.\n\n' +
-                    discountAnswer;
-                }
-
-                await sendBotMessage(chatId, finalAnswer);
-                return res.send({ ok: true, source: 'pending_menu_cost_answer', program, ragUsed: true });
               }
 
               await sendBotMessage(
                 chatId,
-                `Saya belum menemukan rincian biaya & skema pembayaran untuk ${program} di informasi yang tersedia saat ini. ` +
-                  'Kalau kakak mau, tulis bagian yang ingin dicek (mis. biaya pendaftaran/DPP/biaya semester/cicilan), ' +
-                  'atau kirimkan rincian biayanya (teks/screenshot) supaya bisa saya hitungkan/uraikan.'
+                `Saya belum menemukan info biaya pendidikan per semester untuk ${program} di informasi yang tersedia saat ini.`
               );
-              return res.send({ ok: true, source: 'pending_menu_cost_no_data', program, ragUsed: false });
+              return res.send({ ok: true, source: 'pending_menu_cost_no_data', program, ragUsed: false, choice: 'semester' });
             }
 
             // If user asks a brand new question with a topic, don't keep hijacking.
@@ -4364,9 +4372,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             } else {
               await sendBotMessage(
                 chatId,
-                'Untuk info biaya & skema pembayaran, kakak mau untuk prodi apa?\n' +
-                  'Balas: SI / TI / BD / SK.\n' +
-                  'Kalau sudah tahu gelombang, tulis juga (contoh: "TI gelombang 2B").'
+                'Untuk info biaya pendidikan per semester (UKT), kakak mau untuk prodi apa?\n' +
+                  'Balas: SI / TI / BD / SK.'
               );
               return res.send({ ok: true, source: 'pending_menu_cost_need_program' });
             }
@@ -5124,9 +5131,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             await sendBotMessage(
               chatId,
               `Baik, Anda memilih: ${menu.label}.\n` +
-                'Untuk biaya & skema pembayaran, kakak mau untuk prodi apa?\n' +
-                'Balas: SI / TI / BD / SK.\n' +
-                'Kalau sudah tahu gelombang, tulis juga (contoh: "TI gelombang 2B").'
+                'Untuk biaya pendidikan per semester (UKT), kakak mau untuk prodi apa?\n' +
+                'Balas: SI / TI / BD / SK.'
             );
             return res.send({ ok: true, source: 'numeric_menu', selection });
           }
@@ -5229,29 +5235,16 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
               // If the model is omitting SK or claiming it's not listed, prefer deterministic lists.
               if ((!mentionsSk || saysSkNotListed) && detectedS1 && detectedS1.found && detectedS1.found.length > 0) {
-                const s1Lines = detectedS1.found.map((p) => `- ${p.label}`);
-                const nonS1Lines = (detectedNonS1 && detectedNonS1.found && detectedNonS1.found.length > 0)
-                  ? detectedNonS1.found.map((p) => `- ${p.label}`)
-                  : [];
+                const footer =
+                  'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+                const programsRaw = [
+                  ...(detectedNonS1 && detectedNonS1.found ? detectedNonS1.found.map((p) => p.label) : []),
+                  ...(detectedS1 && detectedS1.found ? detectedS1.found.map((p) => p.label) : [])
+                ];
 
-                let msg =
-                  'Program studi yang tersedia:\n\n' +
-                  'S1 (Sarjana)\n' +
-                  s1Lines.join('\n');
-
-                if (nonS1Lines.length > 0) {
-                  msg += '\n\nD3/Diploma atau S2/Pascasarjana\n' + nonS1Lines.join('\n');
-                }
-
-                msg +=
-                  '\n\nKalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
-
-                // Also mention Dual Degree if it exists in the bundled training index.
                 const dd = HAS_BUNDLED_RAG_INDEX ? extractDualDegreeListFromBundledIndex() : null;
-                if (dd && dd.length) {
-                  msg += '\n\nProgram Dual Degree:\n' + dd.map(d => `- ${d}`).join('\n');
-                }
-                answer = msg;
+                const built = buildProgramListMessage(programsRaw, footer, dd);
+                if (built) answer = built;
               } else if (answer) {
                 // Keep existing answer, but ensure the operational list is visible and avoid misleading omissions.
                 answer = augmentProgramStudyAnswer(answer);
@@ -6120,6 +6113,12 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       return res.send({ ok: true, source: 'dkv_available' });
     }
 
+    // Study mode (offline/online/hybrid) info: answer directly.
+    if (isStudyModeQuestion(text)) {
+      await sendBotMessage(chatId, buildStudyModeAnswerMessage());
+      return res.send({ ok: true, source: 'study_mode' });
+    }
+
     // FSM first (menu / structured flows)
     const fsmReply = await handleFSM(chatId, text);
     if (fsmReply) {
@@ -6234,12 +6233,22 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       return res.send({ ok: true, source: 'program_list' });
     }
 
+    // Specific FAQ: other costs besides the per-semester fee.
+    if (isOtherCostsBesidesSemesterQuestion(text)) {
+      await sendBotMessage(chatId, buildOtherCostsBesidesSemesterAnswer());
+      return res.send({ ok: true, source: 'fee_other_besides_semester' });
+    }
+
     // Tuition fee question without specifying prodi/program: ask a follow-up first.
     // This avoids generic fallbacks and enables RAG to retrieve the right fee table.
     try {
       const trimmedFee = String(text || '').trim();
       const feeChoice = parseFeeDetailChoice(trimmedFee);
-      const wantsTuition = feeChoice === 'semester' || /\b(biaya|uang)\s+kuliah\b/i.test(trimmedFee) || /\bukt\b/i.test(trimmedFee);
+      const wantsTuition =
+        feeChoice === 'semester' ||
+        /\b(biaya|uang)\s+kuliah\b/i.test(trimmedFee) ||
+        /\bbiaya\s+pendidikan\b/i.test(trimmedFee) ||
+        /\bukt\b/i.test(trimmedFee);
 
       const hasProgramInText = !!(extractProgramHint(trimmedFee) || parseS1ProgramChoice(trimmedFee) || extractDualDegreeHint(trimmedFee));
       const hasProgramInSession = !!(sessionData && sessionData.lastProgramHint);

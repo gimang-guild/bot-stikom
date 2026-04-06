@@ -1521,20 +1521,20 @@ function tryStructuredScholarshipAnswer(question, contextText) {
     !asksSchoolList;
 
   if (asksGeneralScholarshipList) {
-    const textLower = String(contextText || '').toLowerCase();
-    const mentionsAlumniProgram = /(alumni\s+itb\s+stikom|alumni\s+smk\s*ti)/i.test(textLower);
-
     const lines = [];
     lines.push('Ada beberapa jenis beasiswa/potongan yang biasanya tersedia atau ditanyakan di PMB:');
     lines.push('');
-    lines.push('- Beasiswa ranking kelas (potongan DPP)');
-    lines.push('- Beasiswa prestasi nasional (potongan/bebas DPP)');
-    lines.push('- Potongan biaya pendaftaran (biasanya tergantung gelombang PMB)');
-    if (mentionsAlumniProgram) {
-      lines.push('- Program potongan khusus alumni tertentu (jika memenuhi ketentuan)');
-    }
+    lines.push('- Beasiswa ranking kelas');
+    lines.push('- Beasiswa prestasi lokal');
+    lines.push('- Beasiswa prestasi nasional');
+    lines.push('- Beasiswa prestasi internasional');
+    lines.push('- Beasiswa KIP');
+    lines.push('- Beasiswa 1K1S');
+    lines.push('- Potongan biaya pendaftaran');
     lines.push('');
-    lines.push('Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi nasional" / "potongan pendaftaran".');
+    lines.push(
+      'Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi lokal" / "prestasi nasional" / "prestasi internasional" / "KIP" / "1K1S" / "potongan pendaftaran".'
+    );
 
     return {
       answer: lines.join('\n'),
