@@ -62,6 +62,19 @@ module.exports = function (provider) {
     return envFlag('ENABLE_RAG', envFlag('ENABLE_AI', false));
   }
 
+  async function getSettingValue(key) {
+    try {
+      const k = String(key || '').trim();
+      if (!k) return null;
+      if (!prisma || !prisma.setting || typeof prisma.setting.findUnique !== 'function') return null;
+      const row = await prisma.setting.findUnique({ where: { key: k }, select: { value: true } }).catch(() => null);
+      const v = row && row.value ? String(row.value).trim() : '';
+      return v || null;
+    } catch {
+      return null;
+    }
+  }
+
   function inferDivisionKeyFromQuestion(questionText) {
     try {
       const div = AnalyticsEngine.categorizeDivision(String(questionText || ''));
@@ -3216,7 +3229,88 @@ module.exports = function (provider) {
   }
 
   async function sendBotMessageRaw(chatId, text) {
-    const outboundText = sanitizeWhatsappText(text);
+    const rawText = String(text || '');
+
+    const OUTBOUND_IMAGES_ENABLED = envFlag('WHATSAPP_ENABLE_OUTBOUND_IMAGES', true);
+    const MAX_OUTBOUND_IMAGES = (() => {
+      const n = parseInt(process.env.WHATSAPP_MAX_OUTBOUND_IMAGES || '1', 10);
+      return Number.isFinite(n) && n > 0 ? Math.min(5, n) : 1;
+    })();
+    const IMAGE_URL_ALLOWLIST = (() => {
+      const raw = String(process.env.WHATSAPP_IMAGE_URL_ALLOWLIST || '').trim();
+      if (!raw) return null;
+      const parts = raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+      return parts.length ? parts : null;
+    })();
+
+    const isAllowedImageUrl = (url) => {
+      const u = String(url || '').trim();
+      if (!u) return false;
+      // Keep conservative: WhatsApp Cloud API generally needs a publicly accessible https URL.
+      if (!/^https:\/\//i.test(u)) return false;
+      if (!IMAGE_URL_ALLOWLIST) return true;
+      try {
+        const parsed = new URL(u);
+        const host = String(parsed.hostname || '').toLowerCase();
+        if (!host) return false;
+        return IMAGE_URL_ALLOWLIST.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+      } catch {
+        return false;
+      }
+    };
+
+    const extractOutboundImagesFromText = (input) => {
+      const images = []; // [{ url, caption }]
+      let cleaned = String(input || '');
+
+      const pushImage = (url, caption) => {
+        const u = String(url || '').trim();
+        if (!u) return false;
+        if (!isAllowedImageUrl(u)) return false;
+
+        // Dedup by URL to avoid accidental repeats.
+        if (images.some((x) => x.url === u)) return true;
+        images.push({ url: u, caption: caption ? String(caption).trim() : '' });
+        return true;
+      };
+
+      // Pattern 1: Markdown image syntax: ![alt](https://...)
+      // If enabled & allowed -> send as image and remove from text.
+      // Else -> convert to plain text "alt: url".
+      cleaned = cleaned.replace(/!\[([^\]\n]{0,160})\]\((https?:\/\/[^)\s]+)\)/g, (m, alt, url) => {
+        const ok = OUTBOUND_IMAGES_ENABLED && images.length < MAX_OUTBOUND_IMAGES && pushImage(url, alt);
+        if (ok) return '';
+        const label = String(alt || '').trim();
+        return label ? `${label}: ${url}` : String(url);
+      });
+
+      // Pattern 2: Explicit tag syntax: [[image:https://...|caption]]
+      // caption is optional.
+      cleaned = cleaned.replace(/\[\[\s*(?:image|img|gambar)\s*:\s*(https?:\/\/[^\]\s|]+)\s*(?:\|\s*([^\]\n]{0,200}))?\s*\]\]/gi, (m, url, caption) => {
+        const ok = OUTBOUND_IMAGES_ENABLED && images.length < MAX_OUTBOUND_IMAGES && pushImage(url, caption);
+        if (ok) return '';
+        const label = String(caption || '').trim();
+        return label ? `${label}: ${url}` : String(url);
+      });
+
+      // Normalize whitespace after removals
+      cleaned = cleaned
+        .replace(/\r\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+      return { cleanedText: cleaned, images };
+    };
+
+    const extracted = extractOutboundImagesFromText(rawText);
+    if (extracted && Array.isArray(extracted.images) && extracted.images.length) {
+      for (const img of extracted.images.slice(0, MAX_OUTBOUND_IMAGES)) {
+        await sendBotImageRaw(chatId, img.url, img.caption || '');
+      }
+    }
+
+    const outboundText = sanitizeWhatsappText(extracted ? extracted.cleanedText : rawText);
+    if (!String(outboundText || '').trim()) return;
     if (OUTBOUND_TEXT_WINDOW_MS > 0) {
       const nowMs = Date.now();
       const prev = lastOutboundByChat.get(chatId);
@@ -5967,8 +6061,16 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         if (degree === 'S1') {
+          let imgPrefix = '';
+          try {
+            const formImageUrl = await getSettingValue('admission_form_image_url');
+            if (formImageUrl) imgPrefix = `[[image:${formImageUrl}|Formulir pendaftaran]]\n\n`;
+          } catch {
+            imgPrefix = '';
+          }
           await sendBotMessage(
             chatId,
+            imgPrefix +
             'Oke, untuk S1 Reguler.\n\n' +
             'Form pendaftaran (ringkas) — data yang biasanya diisi:\n' +
             '- Data diri (nama, NIK, tempat/tanggal lahir, alamat)\n' +
@@ -5985,8 +6087,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           return res.send({ ok: true, source: 'registration_flow', stage: 'choose_program', degree });
         }
 
+        let imgPrefix = '';
+        try {
+          const formImageUrl = await getSettingValue('admission_form_image_url');
+          if (formImageUrl) imgPrefix = `[[image:${formImageUrl}|Formulir pendaftaran]]\n\n`;
+        } catch {
+          imgPrefix = '';
+        }
+
         await sendBotMessage(
           chatId,
+          imgPrefix +
           'Oke, untuk S2 / Pascasarjana.\n\n' +
           'Form pendaftaran (ringkas) — data yang biasanya diisi:\n' +
           '- Data diri & kontak\n' +
@@ -6013,8 +6124,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           logger.warn({ err: e.message }, '[Provider] Failed to persist registrationFlow.choose_program (S1)');
         }
 
+        let imgPrefix = '';
+        try {
+          const formImageUrl = await getSettingValue('admission_form_image_url');
+          if (formImageUrl) imgPrefix = `[[image:${formImageUrl}|Formulir pendaftaran]]\n\n`;
+        } catch {
+          imgPrefix = '';
+        }
+
         await sendBotMessage(
           chatId,
+          imgPrefix +
           'Siap, kak. Untuk S1 Reguler.\n\n' +
           'Form pendaftaran (ringkas) — data yang biasanya diisi:\n' +
           '- Data diri (nama, NIK, tempat/tanggal lahir, alamat)\n' +

@@ -10,6 +10,63 @@ Sistem ini mendukung integrasi dengan WhatsApp Business API (Meta Cloud API) unt
 
 ---
 
+## Mengirim Gambar (Outbound Media)
+
+Sistem sudah mendukung **kirim gambar + teks jawaban** (image message) selama gambar tersedia via **URL publik (HTTPS)**.
+
+### Cara trigger (di jawaban bot)
+
+Gunakan salah satu marker berikut di teks jawaban bot:
+
+- Marker custom:
+  - `[[image:https://domain.com/path/gambar.jpg|Caption singkat]]`
+- Markdown image:
+  - `![Caption singkat](https://domain.com/path/gambar.jpg)`
+
+Jika marker valid, bot akan mengirim **gambar terlebih dahulu**, lalu mengirim **teks jawabannya** (marker akan dihapus dari teks).
+
+### Konfigurasi (opsional tapi direkomendasikan)
+
+Env vars:
+
+```env
+WHATSAPP_ENABLE_OUTBOUND_IMAGES=true
+WHATSAPP_MAX_OUTBOUND_IMAGES=1
+WHATSAPP_IMAGE_URL_ALLOWLIST=cdn.domainkamu.com,storage.googleapis.com
+WHATSAPP_IMAGE_CAPTION_MAX=900
+```
+
+Catatan:
+- `WHATSAPP_IMAGE_URL_ALLOWLIST` jika diisi, bot hanya akan mengirim gambar dari domain tersebut (lebih aman).
+
+### Setting untuk “Form pendaftaran” (agar otomatis kirim gambar)
+
+Kalau Anda set URL gambar form pendaftaran, maka saat user masuk flow “mau daftar” (S1/S2) bot akan otomatis kirim gambar form + teks ringkas.
+
+- Key setting: `admission_form_image_url`
+- Isi value: URL publik HTTPS ke gambar form (mis. JPG/PNG).
+
+Contoh set via API:
+
+```bash
+curl -X POST http://localhost:4000/admin/settings \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"key":"admission_form_image_url","value":"https://cdn.domainkamu.com/form-pendaftaran.jpg"}'
+```
+
+### Test manual kirim gambar
+
+```bash
+node scripts/testWatiSendImage.js 62812xxxxxxx https://cdn.domainkamu.com/form.jpg "Caption test"
+```
+
+Mode provider:
+- **Business (Meta Cloud API)**: akan mengirim image message asli.
+- **WATI**: default fallback kirim URL sebagai text (biasanya muncul preview). Jika ingin coba endpoint media WATI, set `WATI_ENABLE_MEDIA_SEND=true` dan sesuaikan `WATI_SEND_IMAGE_PATH`/param bila perlu.
+
+---
+
 ## Quick Start (Development)
 
 ### 1. Konfigurasi saat ini

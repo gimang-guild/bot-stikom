@@ -22,6 +22,8 @@ function sanitizeWhatsappText(input) {
 
   // Convert Markdown links: [text](url) -> text: url
   // Keep URLs visible/clickable for WhatsApp.
+  // Also handle Markdown images: ![alt](url) -> alt: url
+  text = text.replace(/!\[([^\]\n]{1,120})\]\((https?:\/\/[^)\s]+)\)/g, '$1: $2');
   text = text.replace(/\[([^\]\n]{1,120})\]\((https?:\/\/[^)\s]+)\)/g, '$1: $2');
 
   // Remove fenced code blocks while keeping the content.

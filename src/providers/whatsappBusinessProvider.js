@@ -158,7 +158,12 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       }
       const normalizedChatId = toDigits || to;
 
-      const safeCaption = caption ? String(caption).trim() : '';
+      const captionMaxRaw = parseInt(process.env.WHATSAPP_IMAGE_CAPTION_MAX || '900', 10);
+      const captionMax = (Number.isFinite(captionMaxRaw) && captionMaxRaw > 0) ? Math.min(1500, captionMaxRaw) : 900;
+      let safeCaption = caption ? String(caption).trim() : '';
+      if (safeCaption && safeCaption.length > captionMax) {
+        safeCaption = safeCaption.slice(0, Math.max(0, captionMax - 1)) + '…';
+      }
 
       if (isWati) {
         const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');

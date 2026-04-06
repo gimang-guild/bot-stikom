@@ -293,6 +293,35 @@ describe('Provider webhook', () => {
     expect(sentText).toMatch(/admin/);
   });
 
+  test('outbound image marker ([[image:...]]) triggers sendImage + sends remaining text', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    provider.sendImage = jest.fn().mockResolvedValue(undefined);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: '[[image:https://example.com/form.jpg|Ini gambar]]\n\nIni penjelasan setelah gambar.',
+      source: 'rag',
+      contexts: []
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'tolong kirim brosur stikom bali' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    expect(provider.sendImage).toHaveBeenCalledTimes(1);
+    expect(provider.sendImage).toHaveBeenCalledWith('user1', 'https://example.com/form.jpg', 'Ini gambar');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Ini penjelasan setelah gambar/i);
+    expect(sentText).not.toMatch(/\[\[\s*image\s*:/i);
+  });
+
   test('tuition fee question without prodi -> asks program/dual degree, then answers after program pick', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
