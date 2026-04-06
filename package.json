@@ -20,6 +20,7 @@
     "migrate:deploy:prod": "node scripts/prismaMigrateDeploy.js --prod",
     "prisma:generate": "prisma generate",
     "db:check:prod": "node scripts/checkDb.js --prod",
+    "telegram:webhook": "node scripts/telegramWebhook.js",
     "postinstall": "npx prisma generate",
     "generate:secrets": "node src/scripts/generateSecrets.js",
     "create:dummy-rbac-users": "node scripts/createDummyRbacUsers.js",
