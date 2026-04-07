@@ -56,11 +56,10 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       if (isWati) {
         const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
-        const watiMediaHost = (process.env.WATI_MEDIA_API_ENDPOINT || watiHost).replace(/\/$/, '');
 
         // Common production mistake: leaving the placeholder tenant id in config.
         // This will cause WATI to return 401/404 and the bot won't be able to reply.
-        if (/<TENANT_ID>|TENANT_ID|\{TENANT\}|\{tenant\}/i.test(watiMediaHost) || /<[^>]+>/.test(watiMediaHost)) {
+        if (/<TENANT_ID>|TENANT_ID|\{TENANT\}|\{tenant\}/i.test(watiHost) || /<[^>]+>/.test(watiHost)) {
           throw new Error(
             'WATI config invalid: WHATSAPP_API_ENDPOINT masih berisi placeholder tenant id. ' +
             'Ganti menjadi format seperti: https://live-mt-server.wati.io/<TENANT_ID> (tanpa tanda <...>), ' +
@@ -168,8 +167,9 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       if (isWati) {
         const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
+        const watiMediaHost = (process.env.WATI_MEDIA_API_ENDPOINT || watiHost).replace(/\/$/, '');
 
-        if (/<TENANT_ID>|TENANT_ID|\{TENANT\}|\{tenant\}/i.test(watiHost) || /<[^>]+>/.test(watiHost)) {
+        if (/<TENANT_ID>|TENANT_ID|\{TENANT\}|\{tenant\}/i.test(watiMediaHost) || /<[^>]+>/.test(watiMediaHost)) {
           throw new Error(
             'WATI config invalid: WHATSAPP_API_ENDPOINT masih berisi placeholder tenant id. ' +
             'Ganti menjadi format seperti: https://live-mt-server.wati.io/<TENANT_ID> (tanpa tanda <...>), ' +
@@ -210,6 +210,59 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         const formFileField = String(process.env.WATI_MEDIA_FORM_FILE_FIELD || 'file').trim() || 'file';
 
         const extractMessageId = (resp) => resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
+        const looksLikeTextEchoInsteadOfMedia = (resp) => {
+          try {
+            if (!resp || typeof resp !== 'object') return false;
+            const msg = resp.message;
+            if (!msg || typeof msg !== 'object') return false;
+            const t = String(msg.type || '').toLowerCase();
+            const media = msg.media;
+            const filePath = msg.filePath;
+            const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+            const linkTrim = link.trim();
+            return t === 'text' && (media == null) && (filePath == null) && Boolean(text) && text === linkTrim;
+          } catch {
+            return false;
+          }
+        };
+        const watiRespIndicatesFailure = (resp) => {
+          try {
+            if (!resp || typeof resp !== 'object') return false;
+            return resp.result === false || resp.success === false || resp.ok === false;
+          } catch {
+            return false;
+          }
+        };
+        const watiRespFailureReason = (resp) => {
+          try {
+            if (!resp || typeof resp !== 'object') return '';
+            return String(resp.info || resp.message || resp.error || resp.detail || '').trim();
+          } catch {
+            return '';
+          }
+        };
+        const debugRespSummary = (resp) => {
+          try {
+            if (!resp || typeof resp !== 'object') return { raw: String(resp) };
+            const msg = resp.message;
+            if (msg && typeof msg === 'object') {
+              return {
+                ok: resp.ok,
+                result: resp.result,
+                info: resp.info,
+                message: {
+                  type: msg.type,
+                  hasMedia: msg.media != null,
+                  filePath: msg.filePath || null,
+                  textPreview: typeof msg.text === 'string' ? msg.text.slice(0, 80) : null,
+                }
+              };
+            }
+            return { ok: resp.ok, result: resp.result, info: resp.info, keys: Object.keys(resp).slice(0, 20) };
+          } catch {
+            return { raw: '[unserializable]' };
+          }
+        };
 
         const buildQuery = (parts) => {
           const sp = new URLSearchParams();
@@ -244,12 +297,29 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         })();
 
         let lastErr = null;
+        let forceUploadNow = false;
 
         // Attempt 1: pass a public URL to WATI.
         for (const candidateUrl of urlSendCandidates) {
           try {
             if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage attempt url', { candidateUrl });
             const resp = await this.makeRequest('POST', candidateUrl, null, 0, { Authorization: `Bearer ${this.apiKey}` });
+            if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage url response', debugRespSummary(resp));
+
+            if (watiRespIndicatesFailure(resp)) {
+              const reason = watiRespFailureReason(resp);
+              if (/file\s+can\s+not\s+be\s+null/i.test(reason || '')) {
+                forceUploadNow = true;
+              }
+              throw new Error(`WATI sendSessionFile rejected${reason ? `: ${reason}` : ''}`);
+            }
+
+            // Some tenants return 200 but actually send a text message containing the URL (media=null).
+            // Treat that as failure so we can try multipart upload.
+            if (looksLikeTextEchoInsteadOfMedia(resp)) {
+              throw new Error('WATI sendSessionFile returned text echo (media missing)');
+            }
+
             const messageId = extractMessageId(resp);
             this.emit('sentImage', {
               chatId: normalizedChatId,
@@ -267,31 +337,49 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
               err: e && e.message ? e.message : String(e || '')
             });
             lastErr = e;
+            if (forceUploadNow) break;
           }
         }
 
         // Attempt 1b: some tenants expect JSON body, not query params.
-        for (const candidate of jsonSendCandidates) {
-          try {
-            if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage attempt json', { candidateUrl: candidate.url });
-            const resp = await this.makeRequest('POST', candidate.url, candidate.body, 0, { Authorization: `Bearer ${this.apiKey}` });
-            const messageId = extractMessageId(resp);
-            this.emit('sentImage', {
-              chatId: normalizedChatId,
-              imageUrl: link,
-              caption: safeCaption,
-              ts: Date.now(),
-              messageId,
-              status: 'sent',
-              mode: 'wati-media-json'
-            });
-            return { success: true, messageId, mode: 'wati-media-json' };
-          } catch (e) {
-            if (debugMediaSend) console.error('[WhatsAppBusiness] WATI sendImage attempt json failed', {
-              candidateUrl: candidate.url,
-              err: e && e.message ? e.message : String(e || '')
-            });
-            lastErr = e;
+        if (!forceUploadNow) {
+          for (const candidate of jsonSendCandidates) {
+            try {
+              if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage attempt json', { candidateUrl: candidate.url });
+              const resp = await this.makeRequest('POST', candidate.url, candidate.body, 0, { Authorization: `Bearer ${this.apiKey}` });
+              if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage json response', debugRespSummary(resp));
+
+              if (watiRespIndicatesFailure(resp)) {
+                const reason = watiRespFailureReason(resp);
+                if (/file\s+can\s+not\s+be\s+null/i.test(reason || '')) {
+                  forceUploadNow = true;
+                }
+                throw new Error(`WATI sendSessionFile rejected${reason ? `: ${reason}` : ''}`);
+              }
+
+              if (looksLikeTextEchoInsteadOfMedia(resp)) {
+                throw new Error('WATI sendSessionFile returned text echo (media missing)');
+              }
+
+              const messageId = extractMessageId(resp);
+              this.emit('sentImage', {
+                chatId: normalizedChatId,
+                imageUrl: link,
+                caption: safeCaption,
+                ts: Date.now(),
+                messageId,
+                status: 'sent',
+                mode: 'wati-media-json'
+              });
+              return { success: true, messageId, mode: 'wati-media-json' };
+            } catch (e) {
+              if (debugMediaSend) console.error('[WhatsAppBusiness] WATI sendImage attempt json failed', {
+                candidateUrl: candidate.url,
+                err: e && e.message ? e.message : String(e || '')
+              });
+              lastErr = e;
+              if (forceUploadNow) break;
+            }
           }
         }
 
@@ -383,6 +471,13 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
                 }
 
                 const okBody = await parseOkBody(res);
+                if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage upload response', debugRespSummary(okBody));
+
+                if (watiRespIndicatesFailure(okBody)) {
+                  const reason = watiRespFailureReason(okBody);
+                  throw new Error(`WATI upload rejected${reason ? `: ${reason}` : ''}`);
+                }
+
                 const messageId = extractMessageId(okBody);
                 this.emit('sentImage', {
                   chatId: normalizedChatId,
