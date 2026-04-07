@@ -1811,6 +1811,55 @@ describe('Provider webhook', () => {
     expect(sess.data.pendingFeeBreakdownOffer.program).toBe('Sistem Komputer');
   });
 
+  test('breakdown offer: pendaftaran without prodi -> YA -> pick TI -> returns full breakdown (fast)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'user-fee-breakdown-need-program';
+
+    // 1) Ask component fee without specifying a program.
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya pendaftaran di stikom?' });
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('fast_fee');
+
+    let sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Biaya\s+pendaftaran\s*:/i);
+    expect(sent).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
+
+    // 2) Accept the offer; bot must ask which prodi.
+    provider.sendMessage.mockClear();
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'YA' });
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('fee_breakdown_offer_need_program');
+
+    sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/prodi\s+apa/i);
+    expect(sent).toMatch(/SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
+
+    // 3) Pick the program code; must answer breakdown deterministically.
+    provider.sendMessage.mockClear();
+    const res3 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'TI' });
+    expect(res3.status).toBe(200);
+    expect(res3.body.ok).toBe(true);
+    expect(res3.body.source).toBe('fee_breakdown_offer_answer_fast');
+
+    sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Rincian\s+biaya\s+untuk\s+Prodi\s+Teknologi\s+Informasi/i);
+    expect(sent).toMatch(/Pendaftaran\s*:/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
   test('registrationFlow pendingFeeDetail: pendaftaran answer does not mention prodi unless user types it; still offers breakdown', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValueOnce(1);

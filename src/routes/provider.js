@@ -4973,6 +4973,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (!(selection && sessionData && sessionData.numericMenuActive)) {
           const programHint =
             extractProgramHint(trimmed) ||
+            parseS1ProgramChoice(trimmed) ||
             (pending && pending.program ? String(pending.program) : null) ||
             (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
 
@@ -5002,13 +5003,38 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             !!parseS1ProgramChoice(trimmed);
 
           if (accepts) {
-            // Clear pending early.
+            if (!programHint) {
+              // Keep the pending offer alive and ask which prodi.
+              try {
+                const currentState = session ? session.state : 'root';
+                const refreshedData = { ...(sessionData || {}) };
+                refreshedData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: null };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: refreshedData },
+                  update: { state: currentState, data: refreshedData }
+                });
+                // Keep in-memory copy aligned for the remainder of this request.
+                sessionData.pendingFeeBreakdownOffer = refreshedData.pendingFeeBreakdownOffer;
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to refresh pendingFeeBreakdownOffer (need program)');
+              }
+
+              await sendBotMessage(
+                chatId,
+                'Siap, kak. Kakak mau rincian biaya lengkap untuk prodi apa?\n' +
+                  'Balas: SI / TI / BD / SK.'
+              );
+              return res.send({ ok: true, source: 'fee_breakdown_offer_need_program' });
+            }
+
+            // We have a program now -> clear pending and answer.
             try {
               const currentState = session ? session.state : 'root';
               const clearedData = { ...(sessionData || {}) };
               delete clearedData.pendingFeeBreakdownOffer;
               delete sessionData.pendingFeeBreakdownOffer;
-              if (programHint) clearedData.lastProgramHint = String(programHint);
+              clearedData.lastProgramHint = String(programHint);
               await prisma.session.upsert({
                 where: { chatId },
                 create: { chatId, state: currentState, data: clearedData },
@@ -5016,15 +5042,6 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               });
             } catch (e) {
               logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFeeBreakdownOffer (accepted)');
-            }
-
-            if (!programHint) {
-              await sendBotMessage(
-                chatId,
-                'Siap, kak. Kakak mau rincian biaya lengkap untuk prodi apa?\n' +
-                  'Balas: SI / TI / BD / SK.'
-              );
-              return res.send({ ok: true, source: 'fee_breakdown_offer_need_program' });
             }
 
             // Prefer deterministic breakdown from bundled index.
