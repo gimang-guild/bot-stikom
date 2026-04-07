@@ -315,7 +315,12 @@ describe('Provider webhook', () => {
     expect(res.body.ok).toBe(true);
 
     expect(provider.sendImage).toHaveBeenCalledTimes(1);
-    expect(provider.sendImage).toHaveBeenCalledWith('user1', 'https://example.com/form.jpg', 'Ini gambar');
+    expect(provider.sendImage).toHaveBeenCalledWith(
+      'user1',
+      'https://example.com/form.jpg',
+      'Ini gambar',
+      expect.objectContaining({ forceMediaSend: true })
+    );
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Ini penjelasan setelah gambar/i);
@@ -351,7 +356,12 @@ describe('Provider webhook', () => {
     expect(res.body.ok).toBe(true);
 
     expect(provider.sendImage).toHaveBeenCalledTimes(1);
-    expect(provider.sendImage).toHaveBeenCalledWith('user1', 'https://example.com/pic.jpg', 'Brosur');
+    expect(provider.sendImage).toHaveBeenCalledWith(
+      'user1',
+      'https://example.com/pic.jpg',
+      'Brosur',
+      expect.objectContaining({ forceMediaSend: true })
+    );
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Ini jawaban RAG tanpa marker/i);
@@ -380,7 +390,12 @@ describe('Provider webhook', () => {
     expect(res.body.ok).toBe(true);
 
     expect(provider.sendImage).toHaveBeenCalledTimes(1);
-    expect(provider.sendImage).toHaveBeenCalledWith('user1', 'https://example.com/pic.webp', '');
+    expect(provider.sendImage).toHaveBeenCalledWith(
+      'user1',
+      'https://example.com/pic.webp',
+      '',
+      expect.objectContaining({ forceMediaSend: true })
+    );
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Ini penjelasan setelah gambar/i);

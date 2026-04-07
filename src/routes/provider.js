@@ -3476,7 +3476,7 @@ module.exports = function (provider) {
 
     try {
       if (provider && typeof provider.sendImage === 'function') {
-        await provider.sendImage(chatId, outboundUrl, outboundCaption);
+        await provider.sendImage(chatId, outboundUrl, outboundCaption, { forceMediaSend: true });
       } else {
         // Provider doesn't support images; fallback to sending URL as text
         const fallbackText = [outboundCaption, outboundUrl].filter(Boolean).join('\n');

@@ -113,8 +113,15 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       // deliver it as a WhatsApp image message instead (WATI only).
       // Guarded to avoid recursion when sendImage() falls back to sendMessage().
       const skipImageAutoDetect = Boolean(options && options.skipImageAutoDetect);
+      const outboundImagesEnabled = envTruthy('WHATSAPP_ENABLE_OUTBOUND_IMAGES', true);
       const candidate = String(message || '').trim();
-      if (isWati && !skipImageAutoDetect && looksLikeHttpsImageUrl(candidate) && isAllowedOutboundImageUrl(candidate)) {
+      if (
+        isWati &&
+        outboundImagesEnabled &&
+        !skipImageAutoDetect &&
+        looksLikeHttpsImageUrl(candidate) &&
+        isAllowedOutboundImageUrl(candidate)
+      ) {
         if (envTruthy('WATI_DEBUG_MEDIA_SEND', false)) {
           console.log('[WhatsAppBusiness] Auto-detected bare image URL in sendMessage; delegating to sendImage');
         }
@@ -122,6 +129,8 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           ...options,
           // Ensure any fallback text send does NOT re-trigger auto-detection.
           skipImageAutoDetect: true,
+          // Treat as explicit intent: prefer media send for image URLs.
+          forceMediaSend: true,
         });
       }
 
@@ -250,8 +259,9 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           );
         }
 
-        const enableMediaSend = envTruthy('WATI_ENABLE_MEDIA_SEND', false);
         const debugMediaSend = envTruthy('WATI_DEBUG_MEDIA_SEND', false);
+        const forceMediaSend = Boolean(options && options.forceMediaSend);
+        const enableMediaSend = forceMediaSend || envTruthy('WATI_ENABLE_MEDIA_SEND', false);
         if (!enableMediaSend) {
           // Safe default: send as text (WhatsApp will often show a preview image).
           if (debugMediaSend) {
