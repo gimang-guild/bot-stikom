@@ -6068,6 +6068,61 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               return res.send({ ok: true, source: 'registration_followup_fee_detail', choice: 'general_terms', degree: 'S1', program });
             }
 
+            // Prefer deterministic fee table for core components to keep UX consistent:
+            // - Don't mention a prodi unless user explicitly typed it in THIS message
+            // - Offer full breakdown after answering a single component
+            try {
+              const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(trimmed);
+              const programFromText = extractProgramHint(trimmed);
+              const programFast = programFromText || program;
+              const showProgramLabel = !!programFromText;
+
+              if (!mentionsDiscountOrWave && HAS_BUNDLED_RAG_INDEX && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester')) {
+                const feeBasics = extractFeeBasicsFromBundledIndex();
+                const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
+                if (fast) {
+                  const shouldOfferFeeBreakdown =
+                    (feeChoice === 'semester' || feeChoice === 'pendaftaran' || feeChoice === 'dpp') &&
+                    !/\b(rincian|detail|lengkap|komponen)\b/i.test(trimmed);
+
+                  if (shouldOfferFeeBreakdown) {
+                    try {
+                      const currentState = session ? session.state : 'root';
+                      const prevData = sessionData || {};
+                      const newData = { ...prevData };
+                      // pendingFeeDetail was already cleared for this chat; do not reintroduce it.
+                      delete newData.pendingFeeDetail;
+                      if (programFast) newData.lastProgramHint = programFast;
+                      newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFast || null };
+                      await prisma.session.upsert({
+                        where: { chatId },
+                        create: { chatId, state: currentState, data: newData },
+                        update: { state: currentState, data: newData }
+                      });
+                    } catch (e) {
+                      logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (registration_fee_detail_fast)');
+                    }
+                  }
+
+                  const offerProgramLabel = showProgramLabel ? programFast : null;
+                  const out =
+                    String(fast || '').trim() +
+                    (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(offerProgramLabel) : '');
+                  await sendBotMessage(chatId, out.trim());
+                  return res.send({
+                    ok: true,
+                    source: 'registration_followup_fee_detail_fast',
+                    choice: feeChoice,
+                    degree: 'S1',
+                    program: programFast || null,
+                    offerBreakdown: shouldOfferFeeBreakdown
+                  });
+                }
+              }
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Registration fee-detail fast path failed');
+            }
+
             // For pendaftaran/DPP/semester/cicilan, answer via anchored RAG.
             if (isRagEnabled()) {
               const trainingCount = await prisma.trainingData.count().catch(() => 0);
@@ -6733,6 +6788,117 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
       );
       return res.send({ ok: true, handoverOffer: true, via: 'keyword_offer' });
+    }
+
+    // Fee handling must run BEFORE keyword rules.
+    // Production may have DB keywordReply rules like "biaya pendaftaran" which would otherwise
+    // override the deterministic fee UX (no auto-prodi mention + offer breakdown).
+    try {
+      const trimmedFee = String(text || '').trim();
+      const feeChoice = parseFeeDetailChoice(trimmedFee);
+
+      const wantsTuition =
+        feeChoice === 'semester' ||
+        feeChoice === 'breakdown' ||
+        /\b(biaya|uang)\s+kuliah\b/i.test(trimmedFee) ||
+        /\bbiaya\s+pendidikan\b/i.test(trimmedFee) ||
+        /\bukt\b/i.test(trimmedFee);
+
+      const hasProgramInText = !!(
+        extractProgramHint(trimmedFee) ||
+        parseS1ProgramChoice(trimmedFee) ||
+        extractDualDegreeHint(trimmedFee)
+      );
+
+      // Tuition fee question without specifying prodi/program: ask a follow-up first.
+      // Keep this before keyword rules so static rules can't hijack tuition-fee UX.
+      if (isRagEnabled() && wantsTuition && !hasProgramInText) {
+        await sendBotMessage(
+          chatId,
+          'Untuk info biaya kuliah, kakak ingin mendaftar prodi atau program Dual Degree yang mana?\n' +
+            '- Sistem Informasi (SI)\n' +
+            '- Teknologi Informasi (TI)\n' +
+            '- Bisnis Digital (BD)\n' +
+            '- Sistem Komputer (SK)\n\n' +
+            'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
+        );
+
+        // Persist the original question so a short reply like "SI" can be expanded into a full RAG query.
+        try {
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = {
+            ...prevData,
+            pendingProgramSelection: {
+              ts: new Date().toISOString(),
+              intent: 'tuition_fee',
+              question: trimmedFee,
+              feeChoice: feeChoice || null
+            }
+          };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection (tuition_fee)');
+        }
+
+        return res.send({ ok: true, source: 'tuition_fee_need_program' });
+      }
+
+      // Fast-path: answer common fee basics deterministically from bundled index.
+      // Allow answering pendaftaran/DPP even without an explicit prodi in the message.
+      try {
+        const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(trimmedFee);
+        const programFromText = extractProgramHint(trimmedFee);
+        const programFromSession = (sessionData && sessionData.lastProgramHint) ? String(sessionData.lastProgramHint) : null;
+        const programFast = programFromText || programFromSession;
+        const showProgramLabel = !!programFromText;
+
+        // For semester/breakdown, require an explicit program mention (avoid auto-anchoring from session).
+        const needsProgramInText = feeChoice === 'semester' || feeChoice === 'breakdown';
+        const allowFast = !needsProgramInText || hasProgramInText;
+
+        if (allowFast && !mentionsDiscountOrWave && feeChoice && HAS_BUNDLED_RAG_INDEX) {
+          const feeBasics = extractFeeBasicsFromBundledIndex();
+          const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
+          if (fast) {
+            const shouldOfferFeeBreakdown =
+              (feeChoice === 'semester' || feeChoice === 'pendaftaran' || feeChoice === 'dpp') &&
+              !/\b(rincian|detail|lengkap|komponen)\b/i.test(trimmedFee);
+
+            if (shouldOfferFeeBreakdown) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData };
+                if (programFast) newData.lastProgramHint = programFast;
+                newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFast || null };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (fast_fee_pre_keyword)');
+              }
+            }
+
+            const offerProgramLabel = showProgramLabel ? programFast : null;
+            const out =
+              String(maybeAppendCostDetailOffer(trimmedFee, fast) || '').trim() +
+              (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(offerProgramLabel) : '');
+            await sendBotMessage(chatId, out.trim());
+            return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice, offerBreakdown: shouldOfferFeeBreakdown });
+          }
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[Provider] Fast fee pre-keyword path failed');
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Fee pre-handler failed');
     }
 
     // Keyword replies (exact / starts_with / contains / regex)

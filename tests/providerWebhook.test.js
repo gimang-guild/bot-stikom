@@ -1811,6 +1811,44 @@ describe('Provider webhook', () => {
     expect(sess.data.pendingFeeBreakdownOffer.program).toBe('Sistem Komputer');
   });
 
+  test('registrationFlow pendingFeeDetail: pendaftaran answer does not mention prodi unless user types it; still offers breakdown', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'user-regflow-fee-detail-fast';
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: {
+        registrationFlow: { stage: 'done', degree: 'S1', program: 'Sistem Komputer' },
+        pendingFeeDetail: { ts: new Date().toISOString(), program: 'Sistem Komputer' },
+        lastProgramHint: 'Sistem Komputer'
+      }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'biaya pendaftaran di stikom?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('registration_followup_fee_detail_fast');
+
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Biaya\s+pendaftaran\s*:/i);
+    expect(sentText).not.toMatch(/Untuk\s+Prodi\s+Sistem\s+Komputer/i);
+    expect(sentText).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
+
+    const sess = sessionStore.get(chatId);
+    expect(sess && sess.data && sess.data.pendingFeeDetail).toBeFalsy();
+    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeTruthy();
+  });
+
   test('total pembayaran request computes from last bot breakdown (butir 1–4 + extras)', async () => {
     process.env.ENABLE_RAG = 'false';
 
