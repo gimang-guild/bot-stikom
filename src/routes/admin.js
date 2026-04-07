@@ -158,6 +158,7 @@ module.exports = function (provider) {
         (method === 'POST' && (path === '/training/upload')) ||
         (method === 'POST' && (path === '/training/upload-bulk')) ||
         (method === 'POST' && (path === '/training/validation/upload')) ||
+        (method === 'POST' && (path === '/media/upload')) ||
         (method === 'POST' && (path === '/training/manual')) ||
         (method === 'POST' && (path === '/training/url')) ||
         (method === 'POST' && (path === '/rag/query'));
@@ -2046,6 +2047,91 @@ router.post('/upload', upload.single('file'), async (req, res, next) => {
     next(err);
   }
 });
+
+// === PUBLIC MEDIA (OUTBOUND IMAGE ASSETS) ===
+// Upload an image and make it accessible via a public URL at /media/<storedAs>.
+// This is meant for WhatsApp outbound images, so we restrict to image extensions.
+router.post(
+  '/media/upload',
+  validateUploadRequest,
+  upload.single('file'),
+  handleMulterError,
+  handleUploadResponse,
+  async (req, res) => {
+    let uploadedPath = null;
+    try {
+      if (!req.uploadInfo) {
+        return res.status(400).send({ error: 'File wajib diunggah' });
+      }
+
+      uploadedPath = req.uploadInfo.path;
+
+      const ext = path.extname(req.uploadInfo.originalname || req.uploadInfo.filename || '').toLowerCase();
+      const allowed = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
+      if (!allowed.has(ext)) {
+        if (uploadedPath) await cleanupUploadedFile(uploadedPath);
+        return res.status(400).send({
+          error: `File harus gambar (${Array.from(allowed).join(', ')})`
+        });
+      }
+
+      const projectRoot = path.join(__dirname, '..', '..');
+      const publicDir = path.join(projectRoot, 'uploads', 'public-media');
+      await fs.mkdir(publicDir, { recursive: true });
+
+      const storedAs = req.uploadInfo.filename;
+      const destPath = path.join(publicDir, storedAs);
+
+      // Move the uploaded file into the public-media directory.
+      try {
+        await fs.rename(uploadedPath, destPath);
+        uploadedPath = destPath;
+      } catch (e) {
+        // If rename fails (rare), keep original and return error.
+        if (uploadedPath) await cleanupUploadedFile(uploadedPath);
+        return res.status(500).send({ error: 'Failed to store media file' });
+      }
+
+      const captionRaw = (req.body && (req.body.caption || req.body.title || req.body.name))
+        ? String(req.body.caption || req.body.title || req.body.name)
+        : '';
+      const caption = captionRaw.trim().slice(0, 200);
+
+      const baseEnv = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
+      const forwardedProto = (req.headers && req.headers['x-forwarded-proto'])
+        ? String(req.headers['x-forwarded-proto']).split(',')[0].trim()
+        : '';
+      const proto = forwardedProto || req.protocol;
+      const host = req.get('host');
+      const baseUrl = baseEnv || (host ? `${proto}://${host}` : '');
+
+      const url = baseUrl
+        ? `${baseUrl}/media/${encodeURIComponent(storedAs)}`
+        : `/media/${encodeURIComponent(storedAs)}`;
+
+      const marker = caption
+        ? `[[image:${url}|${caption}]]`
+        : `[[image:${url}]]`;
+
+      res.status(201).send({
+        ok: true,
+        url,
+        marker,
+        storedAs,
+        originalname: req.uploadInfo.originalname,
+        size: req.uploadInfo.size,
+        mimetype: req.uploadInfo.mimetype
+      });
+    } catch (err) {
+      if (uploadedPath) {
+        try { await cleanupUploadedFile(uploadedPath); } catch (e) { /* ignore */ }
+      }
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error('[POST /admin/media/upload] Error:', msg);
+      res.status(500).send({ error: 'Failed to upload media' });
+    }
+  }
+);
 
   // ============ LIVE CHAT (HUMAN HANDOVER) ============
 

@@ -141,6 +141,40 @@ module.exports = function (provider) {
   }
 
   async function ragQueryWithEval(chatId, question, topK, options) {
+    const answerHasOutboundImageMarker = (text) => {
+      const t = String(text || '');
+      if (!t.trim()) return false;
+      if (/\[\[\s*(?:image|img|gambar)\s*:\s*https?:\/\//i.test(t)) return true;
+      if (/!\[[^\]\n]*\]\(https?:\/\//i.test(t)) return true;
+      return false;
+    };
+
+    const extractFirstOutboundImageMarkerFromContexts = (contexts) => {
+      const list = Array.isArray(contexts) ? contexts : [];
+      for (const c of list) {
+        const chunk = c && typeof c.chunk === 'string' ? c.chunk : '';
+        if (!chunk || !chunk.trim()) continue;
+
+        const tagM = /\[\[\s*(?:image|img|gambar)\s*:\s*(https?:\/\/[^\]\s|]+)\s*(?:\|\s*([^\]\n]{0,200}))?\s*\]\]/i.exec(chunk);
+        if (tagM && tagM[1]) {
+          const url = String(tagM[1] || '').trim();
+          // WhatsApp Cloud API requires https URLs to fetch media.
+          if (!/^https:\/\//i.test(url)) continue;
+          const caption = tagM[2] ? String(tagM[2]).trim() : '';
+          return caption ? `[[image:${url}|${caption}]]` : `[[image:${url}]]`;
+        }
+
+        const mdM = /!\[([^\]\n]{0,160})\]\((https?:\/\/[^)\s]+)\)/.exec(chunk);
+        if (mdM && mdM[2]) {
+          const url = String(mdM[2] || '').trim();
+          if (!/^https:\/\//i.test(url)) continue;
+          const alt = mdM[1] ? String(mdM[1]).trim() : '';
+          return alt ? `![${alt}](${url})` : `![](${url})`;
+        }
+      }
+      return null;
+    };
+
     const opts = (options && typeof options === 'object') ? options : {};
     const questionForDivision = (typeof opts.answerQuestion === 'string' && opts.answerQuestion.trim())
       ? opts.answerQuestion
@@ -157,6 +191,24 @@ module.exports = function (provider) {
     };
 
     const ragResult = await ragQuery(question, topK, merged);
+
+    // If the retrieved contexts contain an outbound image marker, attach it to the answer.
+    // This makes "upload image as training" work reliably (image + explanation in one response)
+    // without requiring the LLM to repeat the marker.
+    try {
+      if (ragResult && ragResult.success !== false && ragResult.answer) {
+        const ans = String(ragResult.answer || '').trim();
+        if (ans && !answerHasOutboundImageMarker(ans)) {
+          const marker = extractFirstOutboundImageMarkerFromContexts(ragResult.contexts);
+          if (marker) {
+            ragResult.answer = `${marker}\n\n${ans}`.trim();
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Failed to attach context image marker');
+    }
+
     await queueRagEvalItem(chatId, questionForDivision, divisionKey, ragResult);
     return ragResult;
   }

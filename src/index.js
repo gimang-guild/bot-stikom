@@ -234,6 +234,26 @@ app.get('/admin-panel-legacy.css', (req, res) => {
   res.sendFile(legacyAdminPanelCssPath);
 });
 
+// 3.6. Serve public media assets for outbound WhatsApp images.
+// NOTE: We do NOT expose the whole uploads/ folder, only uploads/public-media/.
+const publicMediaDir = path.join(projectRoot, 'uploads', 'public-media');
+try {
+  if (!fs.existsSync(publicMediaDir)) {
+    fs.mkdirSync(publicMediaDir, { recursive: true });
+  }
+} catch (e) {
+  // ignore (directory may be created by the upload route)
+}
+
+app.use('/media', express.static(publicMediaDir, {
+  index: false,
+  maxAge: isProduction ? '30d' : 0,
+  setHeaders: (res) => {
+    // Hardening: prevent content-type sniffing.
+    try { res.setHeader('X-Content-Type-Options', 'nosniff'); } catch (e) { /* ignore */ }
+  }
+}));
+
 // 3. Global rate limit (apply ke semua request)
 // Config dari env atau default
 const rateLimitWindow = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000', 10);

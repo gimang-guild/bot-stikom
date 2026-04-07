@@ -37,6 +37,16 @@ type KeywordReply = {
   createdAt?: string
 }
 
+type MediaUploadResponse = {
+  ok?: boolean
+  url?: string
+  marker?: string
+  storedAs?: string
+  originalname?: string
+  size?: number
+  mimetype?: string
+}
+
 export default function KeywordPage() {
   const [query, setQuery] = useState('')
   const [items, setItems] = useState<KeywordReply[] | null>(null)
@@ -48,6 +58,11 @@ export default function KeywordPage() {
   const [formMatchType, setFormMatchType] = useState('contains')
   const [formResponse, setFormResponse] = useState('')
   const [formPriority, setFormPriority] = useState('0')
+
+  const [imageCaption, setImageCaption] = useState('')
+  const [imageUploading, setImageUploading] = useState(false)
+  const [imageError, setImageError] = useState<string | null>(null)
+  const [uploadedImage, setUploadedImage] = useState<MediaUploadResponse | null>(null)
 
   async function fetchItems(q: string) {
     const trimmed = q.trim()
@@ -107,6 +122,9 @@ export default function KeywordPage() {
       setFormMatchType('contains')
       setFormResponse('')
       setFormPriority('0')
+      setImageCaption('')
+      setUploadedImage(null)
+      setImageError(null)
 
       await fetchItems(query)
     } catch (e: any) {
@@ -117,6 +135,40 @@ export default function KeywordPage() {
       setError(msg)
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function uploadImage(file: File) {
+    setImageUploading(true)
+    setImageError(null)
+    try {
+      const fd = new FormData()
+      fd.append('file', file)
+      const caption = imageCaption.trim()
+      if (caption) fd.append('caption', caption)
+
+      const res = await adminFetchJson<MediaUploadResponse>('/admin/media/upload', {
+        method: 'POST',
+        body: fd,
+      })
+
+      setUploadedImage(res)
+
+      const marker = res && res.marker ? String(res.marker) : ''
+      if (marker) {
+        setFormResponse((prev) => {
+          const p = String(prev || '')
+          if (p.includes(marker)) return p
+          if (!p.trim()) return marker
+          return `${marker}\n\n${p}`.trim()
+        })
+      }
+    } catch (e: any) {
+      const body = e && e.bodyText ? String(e.bodyText) : ''
+      setImageError(body || e?.message || 'Gagal upload gambar')
+      setUploadedImage(null)
+    } finally {
+      setImageUploading(false)
     }
   }
 
@@ -201,6 +253,52 @@ export default function KeywordPage() {
                   placeholder="Tulis balasan bot (boleh multi-baris)…"
                   rows={5}
                 />
+                <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2">
+                  <div className="text-sm font-medium">Gambar (opsional)</div>
+                  <div className="grid gap-2">
+                    <div className="grid gap-1">
+                      <Label htmlFor="kw-image-caption">Caption (opsional)</Label>
+                      <Input
+                        id="kw-image-caption"
+                        value={imageCaption}
+                        onChange={(e) => setImageCaption(e.target.value)}
+                        placeholder="mis: Formulir pendaftaran"
+                      />
+                    </div>
+
+                    <div className="grid gap-1">
+                      <Label htmlFor="kw-image-file">Upload gambar</Label>
+                      <Input
+                        id="kw-image-file"
+                        type="file"
+                        accept="image/*"
+                        disabled={imageUploading}
+                        onChange={(e) => {
+                          const f = e.target.files && e.target.files[0] ? e.target.files[0] : null
+                          if (!f) return
+                          void uploadImage(f)
+                          // allow re-select same file
+                          try { e.currentTarget.value = '' } catch { /* ignore */ }
+                        }}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        Setelah upload sukses, marker akan otomatis ditambahkan ke Response.
+                      </p>
+                    </div>
+
+                    {uploadedImage && uploadedImage.url ? (
+                      <div className="text-xs text-muted-foreground break-all">
+                        URL: {uploadedImage.url}
+                      </div>
+                    ) : null}
+
+                    {imageError ? (
+                      <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+                        {imageError}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
               </div>
 
               <div className="space-y-2">

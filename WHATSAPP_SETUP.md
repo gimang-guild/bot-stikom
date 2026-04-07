@@ -25,6 +25,45 @@ Gunakan salah satu marker berikut di teks jawaban bot:
 
 Jika marker valid, bot akan mengirim **gambar terlebih dahulu**, lalu mengirim **teks jawabannya** (marker akan dihapus dari teks).
 
+### Upload gambar dari Admin Panel (tanpa hosting sendiri)
+
+Sekarang admin bisa **upload gambar langsung** (tanpa perlu upload ke CDN/hosting terpisah). Sistem akan:
+- menyimpan file ke folder publik `uploads/public-media/`
+- menyediakan URL publik via endpoint static `GET /media/<filename>`
+- mengembalikan `url` + `marker` siap pakai
+
+Endpoint:
+- `POST /admin/media/upload` (multipart form)
+  - field file: `file`
+  - optional: `caption`
+
+Contoh (curl):
+
+```bash
+curl -X POST https://domainkamu.com/admin/media/upload \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN" \
+  -F "caption=Brosur" \
+  -F "file=@./brosur.jpg"
+```
+
+Response akan berisi (contoh):
+
+```json
+{
+  "ok": true,
+  "url": "https://domainkamu.com/media/1700000000000_brosur.jpg",
+  "marker": "[[image:https://domainkamu.com/media/1700000000000_brosur.jpg|Brosur]]"
+}
+```
+
+Marker tersebut bisa langsung ditempel ke:
+- **Keyword Response** (agar keyword mengirim gambar)
+- **Training Data (RAG)** (agar konteks RAG bisa memicu pengiriman gambar)
+
+Catatan keamanan:
+- Folder publik hanya `uploads/public-media/` (bukan seluruh `uploads/`).
+- Simpan hanya gambar yang memang aman untuk diakses publik.
+
 ### Konfigurasi (opsional tapi direkomendasikan)
 
 Env vars:
@@ -38,6 +77,16 @@ WHATSAPP_IMAGE_CAPTION_MAX=900
 
 Catatan:
 - `WHATSAPP_IMAGE_URL_ALLOWLIST` jika diisi, bot hanya akan mengirim gambar dari domain tersebut (lebih aman).
+
+### Konfigurasi URL publik (penting untuk production)
+
+WhatsApp umumnya membutuhkan URL gambar yang bisa diakses publik dan **HTTPS**. Untuk memastikan URL yang dikembalikan dari upload selalu benar (terutama jika server di belakang reverse proxy), set:
+
+```env
+PUBLIC_BASE_URL=https://domainkamu.com
+```
+
+Jika `PUBLIC_BASE_URL` tidak diset, sistem akan mencoba membentuk base URL dari request (`host` + `x-forwarded-proto`).
 
 ### Setting untuk “Form pendaftaran” (agar otomatis kirim gambar)
 
