@@ -53,6 +53,16 @@ Disarankan menyimpan secret di file yang tidak di-commit:
 
 PM2 sudah otomatis memilih `.env.production.local` jika file itu ada.
 
+Jika Anda pernah mengisi `.env.production` langsung di server, `git pull` bisa gagal karena file ini ter-track oleh git.
+Solusi aman (tanpa kehilangan secret):
+
+```bash
+cd ~/bot-stikom
+test -f .env.production.local || cp .env.production .env.production.local
+git restore .env.production
+git pull
+```
+
 ### 2.2 Minimal env yang harus benar
 
 Wajib:
