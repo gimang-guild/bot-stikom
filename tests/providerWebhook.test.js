@@ -460,6 +460,96 @@ describe('Provider webhook', () => {
     expect(s2.data.lastProgramHint).toBe('Sistem Informasi');
   });
 
+  test('fee breakdown question ("rincian biaya kuliah") without prodi -> asks program, then after pick returns full breakdown (fast)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'fee-breakdown-chat';
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa rincian biaya kuliah di STIKOM Bali?' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('tuition_fee_need_program');
+
+    const s1 = sessionStore.get(chatId);
+    expect(s1 && s1.data && s1.data.pendingProgramSelection).toBeTruthy();
+    expect(s1.data.pendingProgramSelection.intent).toBe('tuition_fee');
+    expect(s1.data.pendingProgramSelection.feeChoice).toBe('breakdown');
+
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'TI' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('tuition_fee_program_pick_fast');
+    expect(res2.body.choice).toBe('breakdown');
+
+    // Deterministic fee-table breakdown should answer without RAG.
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const out = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(out).toMatch(/Rincian\s+biaya/i);
+    expect(out).toMatch(/Pendaftaran\s*:/i);
+    expect(out).toMatch(/DPP\s*:/i);
+    expect(out).toMatch(/UKT|per\s*semester/i);
+  });
+
+  test('UKT answer offers full breakdown; replying YA returns the breakdown deterministically', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'fee-breakdown-offer';
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya ukt TI?' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('fast_fee');
+
+    const first = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(first).toMatch(/biaya\s+pendidikan\s+per\s+semester|biaya\s+kuliah|ukt/i);
+    expect(first).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
+
+    const s1 = sessionStore.get(chatId);
+    expect(s1 && s1.data && s1.data.pendingFeeBreakdownOffer).toBeTruthy();
+
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'YA' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('fee_breakdown_offer_answer_fast');
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const second = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(second).toMatch(/Rincian\s+biaya/i);
+    expect(second).toMatch(/Pendaftaran\s*:/i);
+    expect(second).toMatch(/DPP\s*:/i);
+    expect(second).toMatch(/UKT|per\s*semester/i);
+
+    const s2 = sessionStore.get(chatId);
+    expect(s2 && s2.data && s2.data.pendingFeeBreakdownOffer).toBeUndefined();
+  });
+
   test('tuition fee program pick is not hijacked by active registrationFlow (session carryover)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);

@@ -414,6 +414,15 @@ module.exports = function (provider) {
     if (/(\bpengembalian\b|refund|dana\s+kembali|uang\s+kembali|pembatalan|batal\s+daftar)/.test(t)) return 'refund';
     if (/(sertifikasi|yudisium|wisuda)/.test(t)) return 'graduation_fees';
 
+    // Full breakdown requests: "rincian/detail/lengkap" should not collapse into UKT-only.
+    // Example: "berapa rincian biaya kuliah" -> want pendaftaran + DPP + atribut + per semester.
+    // Keep conservative: only trigger when clearly asking for a full breakdown.
+    const wantsBreakdown =
+      /\b(rincian|detail|lengkap|komponen)\b/i.test(t) &&
+      /\bbiaya\b/i.test(t) &&
+      (/(kuliah|pendidikan|awal\s*masuk|komponen)/i.test(t) || /\b(lengkap(nya)?|keseluruhan|total|semua)\b/i.test(t));
+    if (wantsBreakdown) return 'breakdown';
+
     if (/\b(biaya|uang)\s+(pendaftaran|daftar|registrasi)\b/i.test(t)) return 'pendaftaran';
     if (/^pendaftaran[\s\?\!\.]*$/.test(t)) return 'pendaftaran';
     if (/\bdpp\b/.test(t)) return 'dpp';
@@ -921,6 +930,17 @@ module.exports = function (provider) {
     } else if (choice === 'semester') {
       if (!table.semester) return null;
       lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(table.semester)}.`);
+    } else if (choice === 'breakdown') {
+      const any = table.pendaftaran || table.dpp || table.atribut1 || table.atribut2 || table.semester;
+      if (!any) return null;
+      lines.push(`Rincian biaya untuk Prodi ${p}:`);
+      if (table.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(table.pendaftaran)}`);
+      if (table.dpp) lines.push(`- DPP: ${formatRupiah(table.dpp)}`);
+      if (table.atribut1) lines.push(`- Jas almamater: ${formatRupiah(table.atribut1)}`);
+      if (table.atribut2) lines.push(`- Kaos: ${formatRupiah(table.atribut2)}`);
+      if (table.totalAwalMasuk) lines.push(`Total biaya awal masuk (butir 1–4): ${formatRupiah(table.totalAwalMasuk)}`);
+      if (table.semester) lines.push(`- Biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}`);
+      lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
     } else if (choice === 'cicilan') {
       // Keep this on RAG because cicilan rules can be longer/varied.
       return null;
@@ -2340,6 +2360,15 @@ module.exports = function (provider) {
     return String(answerText || '').trim();
   }
 
+  function buildFeeBreakdownOfferPrompt(program) {
+    const p = program ? ` untuk Prodi ${program}` : '';
+    return (
+      `\n\nApakah kakak ingin rincian biaya lengkapnya${p}? ` +
+      '(pendaftaran, DPP, atribut awal masuk, dan biaya per semester).\n' +
+      'Balas: YA atau TIDAK.'
+    );
+  }
+
   function extractBulletsFromText(text) {
     const t = String(text || '');
     if (!t.trim()) return [];
@@ -3094,7 +3123,7 @@ module.exports = function (provider) {
 
     // If the bot offered to explain cost breakdown details (common after answering "biaya pendaftaran"),
     // turn it into an explicit cost-breakdown question so RAG retrieval stays on the fee table.
-    const offeredExplain = /(mau\s+sekalian\s+saya\s+jelaskan|mau\s+saya\s+jelaskan|apakah\s+anda\s+ingin\s+saya\s+jelaskan|boleh\s+saya\s+jelaskan)/i.test(t);
+    const offeredExplain = /(mau\s+sekalian\s+saya\s+jelaskan|mau\s+saya\s+jelaskan|apakah\s+anda\s+ingin\s+saya\s+jelaskan|boleh\s+saya\s+jelaskan|apakah\s+(?:kakak|anda)?\s*ingin)/i.test(t);
     const mentionsCostComponents = /(rincian\s+biaya|biaya\s+lainnya|komponen\s+biaya|biaya\s+pendidikan|DPP|per\s+semester|registrasi)/i.test(t);
     if (offeredExplain && mentionsCostComponents && endsWithQuestion) {
       return (
@@ -4899,6 +4928,143 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Pending wave-clarification handler failed');
     }
 
+    // Fee breakdown offer confirmation (YA/TIDAK):
+    // After answering a single component (e.g., UKT per semester), the bot can ask
+    // "Apakah kakak ingin rincian biaya lengkapnya?". If the user replies YA, send
+    // the full breakdown for the last known prodi.
+    try {
+      const pending = sessionData && sessionData.pendingFeeBreakdownOffer
+        ? sessionData.pendingFeeBreakdownOffer
+        : null;
+      const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+      const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime())
+        ? ((now - pendingTs) / (1000 * 60)) <= 30
+        : false; // 30 minutes
+
+      if (pending && pendingFresh) {
+        const trimmed = String(text || '').trim();
+
+        // Avoid hijacking numeric welcome menu choices.
+        const selection = getNumericMenuSelection(trimmed);
+        if (!(selection && sessionData && sessionData.numericMenuActive)) {
+          const programHint =
+            extractProgramHint(trimmed) ||
+            (pending && pending.program ? String(pending.program) : null) ||
+            (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+
+          if (isShortNegation(trimmed)) {
+            try {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingFeeBreakdownOffer;
+              delete sessionData.pendingFeeBreakdownOffer;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFeeBreakdownOffer (declined)');
+            }
+
+            await sendBotMessage(chatId, 'Baik, kak.');
+            return res.send({ ok: true, source: 'fee_breakdown_offer_declined', program: programHint || null });
+          }
+
+          const accepts =
+            isShortAffirmation(trimmed) ||
+            isShortContinueRequest(trimmed) ||
+            !!extractProgramHint(trimmed) ||
+            !!parseS1ProgramChoice(trimmed);
+
+          if (accepts) {
+            // Clear pending early.
+            try {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingFeeBreakdownOffer;
+              delete sessionData.pendingFeeBreakdownOffer;
+              if (programHint) clearedData.lastProgramHint = String(programHint);
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFeeBreakdownOffer (accepted)');
+            }
+
+            if (!programHint) {
+              await sendBotMessage(
+                chatId,
+                'Siap, kak. Kakak mau rincian biaya lengkap untuk prodi apa?\n' +
+                  'Balas: SI / TI / BD / SK.'
+              );
+              return res.send({ ok: true, source: 'fee_breakdown_offer_need_program' });
+            }
+
+            // Prefer deterministic breakdown from bundled index.
+            try {
+              if (HAS_BUNDLED_RAG_INDEX) {
+                const feeBasics = extractFeeBasicsFromBundledIndex();
+                const fast = buildFastFeeAnswer(programHint, 'breakdown', feeBasics);
+                if (fast) {
+                  await sendBotMessage(chatId, fast);
+                  return res.send({ ok: true, source: 'fee_breakdown_offer_answer_fast', program: programHint });
+                }
+              }
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Fee breakdown fast path failed');
+            }
+
+            // Fallback to RAG if enabled.
+            try {
+              if (isRagEnabled()) {
+                const trainingCount = await prisma.trainingData.count().catch(() => 0);
+                if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                  const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+                  const answerQ =
+                    'Jelaskan rincian biaya pendidikan (minimal: pendaftaran, DPP, atribut/registrasi awal, biaya per semester, dan komponen awal masuk) untuk program studi ini.';
+                  const q = `Program Studi: ${programHint}\n${answerQ}`;
+                  const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: answerQ, minScore: 0 });
+                  if (ragResult && ragResult.success && ragResult.answer) {
+                    await sendBotMessage(chatId, String(ragResult.answer || '').trim());
+                    return res.send({ ok: true, source: 'fee_breakdown_offer_answer_rag', program: programHint, ragUsed: true });
+                  }
+                }
+              }
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Fee breakdown RAG path failed');
+            }
+
+            await sendBotMessage(chatId, `Saya belum menemukan rincian biaya lengkap untuk Prodi ${programHint} di data yang tersedia saat ini.`);
+            return res.send({ ok: true, source: 'fee_breakdown_offer_no_data', program: programHint });
+          }
+
+          // If user changes topic, clear pending so it won't interfere later.
+          if (looksLikeNewTopicQuestion(trimmed) && !isAcknowledgementOnly(trimmed)) {
+            try {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingFeeBreakdownOffer;
+              delete sessionData.pendingFeeBreakdownOffer;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFeeBreakdownOffer (new topic)');
+            }
+          } else {
+            await sendBotMessage(chatId, 'Kalau kakak mau rincian biaya lengkap, balas: YA. Kalau tidak, balas: TIDAK.');
+            return res.send({ ok: true, source: 'fee_breakdown_offer_reprompt' });
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Fee breakdown offer yes/no handler failed');
+    }
     // Non-marketing department contact offer confirmation (YA/TIDAK):
     // If we previously offered to route the user to a specific department contact,
     // interpret short yes/no replies before processing as a new question.
@@ -6630,6 +6796,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       const feeChoice = parseFeeDetailChoice(trimmedFee);
       const wantsTuition =
         feeChoice === 'semester' ||
+        feeChoice === 'breakdown' ||
         /\b(biaya|uang)\s+kuliah\b/i.test(trimmedFee) ||
         /\bbiaya\s+pendidikan\b/i.test(trimmedFee) ||
         /\bukt\b/i.test(trimmedFee);
@@ -6921,12 +7088,27 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               const pendingQuestion = pendingSel && pendingSel.question ? String(pendingSel.question || '').trim() : '';
               const pendingFeeChoice = pendingSel && pendingSel.feeChoice ? String(pendingSel.feeChoice) : null;
 
+              const inferredFeeChoice = (pendingIntent === 'tuition_fee' && pendingQuestion)
+                ? (pendingFeeChoice || parseFeeDetailChoice(pendingQuestion))
+                : null;
+
+              // After answering UKT-only, offer the user to request the full breakdown.
+              // Do NOT offer when the original question already asks for rincian/detail/lengkap.
+              const shouldOfferFeeBreakdown =
+                inferredFeeChoice === 'semester' &&
+                !/\b(rincian|detail|lengkap|komponen)\b/i.test(pendingQuestion || '');
+
               // Persist lastProgramHint and clear pending flag.
               try {
                 const currentState = session ? session.state : 'root';
                 const prevData = sessionData || {};
                 const newData = { ...prevData, lastProgramHint: programPick };
                 delete newData.pendingProgramSelection;
+                if (shouldOfferFeeBreakdown) {
+                  newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programPick };
+                } else {
+                  delete newData.pendingFeeBreakdownOffer;
+                }
                 await prisma.session.upsert({
                   where: { chatId },
                   create: { chatId, state: currentState, data: newData },
@@ -6941,16 +7123,35 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               if (pendingIntent === 'tuition_fee' && pendingQuestion) {
                 const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
 
+                const inferred = inferredFeeChoice || parseFeeDetailChoice(pendingQuestion);
+                const offerSuffix = shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(programPick) : '';
+
+                // If user explicitly asked for rincian lengkap, prefer deterministic fee table first.
+                try {
+                  if (inferred === 'breakdown' && HAS_BUNDLED_RAG_INDEX) {
+                    const feeBasics = extractFeeBasicsFromBundledIndex();
+                    const fast = buildFastFeeAnswer(programPick, 'breakdown', feeBasics);
+                    if (fast) {
+                      await sendBotMessage(chatId, fast);
+                      return res.send({ ok: true, source: 'tuition_fee_program_pick_fast', program: programPick, choice: 'breakdown' });
+                    }
+                  }
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Tuition-fee breakdown fast path failed');
+                }
+
                 // Rewrite to the doc's canonical phrasing so retrieval is more reliable.
-                const inferred = pendingFeeChoice || parseFeeDetailChoice(pendingQuestion);
                 const answerQ = inferred === 'semester'
                   ? 'Berapa biaya pendidikan per semester (biaya kuliah) yang tertulis untuk program studi ini? Sebutkan nominalnya.'
-                  : pendingQuestion;
+                  : (inferred === 'breakdown'
+                    ? 'Jelaskan rincian biaya pendidikan untuk program studi ini (minimal: biaya pendaftaran, DPP, atribut/registrasi awal, biaya per semester, dan komponen awal masuk) yang tertulis di dokumen.'
+                    : pendingQuestion);
 
                 const q = `Program Studi: ${programPick}\n${answerQ}`;
                 const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: answerQ, minScore: 0 });
                 if (ragResult && ragResult.success && ragResult.answer) {
-                  await sendBotMessage(chatId, ragResult.answer);
+                  const out = String(ragResult.answer || '').trim() + offerSuffix;
+                  await sendBotMessage(chatId, out.trim());
                   return res.send({ ok: true, source: 'tuition_fee_program_pick_rag', program: programPick, ragUsed: true });
                 }
 
@@ -6961,7 +7162,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                     const feeBasics = extractFeeBasicsFromBundledIndex();
                     const fast = buildFastFeeAnswer(programPick, choice, feeBasics);
                     if (fast) {
-                      await sendBotMessage(chatId, fast);
+                      const out = String(fast || '').trim() + offerSuffix;
+                      await sendBotMessage(chatId, out.trim());
                       return res.send({ ok: true, source: 'tuition_fee_program_pick_fast', program: programPick, choice });
                     }
                   }
@@ -7306,8 +7508,36 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const feeBasics = extractFeeBasicsFromBundledIndex();
             const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics);
             if (fast) {
-              await sendBotMessage(chatId, maybeAppendCostDetailOffer(text, fast));
-              return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice });
+              const shouldOfferFeeBreakdown =
+                feeChoice === 'semester' &&
+                !/\b(rincian|detail|lengkap|komponen)\b/i.test(text);
+
+              // Persist a short-lived pending flag so the next reply (YA/TIDAK)
+              // can be interpreted as accepting the breakdown offer.
+              if (shouldOfferFeeBreakdown) {
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const prevData = sessionData || {};
+                  const newData = {
+                    ...prevData,
+                    lastProgramHint: programFast,
+                    pendingFeeBreakdownOffer: { ts: new Date().toISOString(), program: programFast }
+                  };
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: newData },
+                    update: { state: currentState, data: newData }
+                  });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (fast_fee)');
+                }
+              }
+
+              const out =
+                String(maybeAppendCostDetailOffer(text, fast) || '').trim() +
+                (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(programFast) : '');
+              await sendBotMessage(chatId, out.trim());
+              return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice, offerBreakdown: shouldOfferFeeBreakdown });
             }
           }
         } catch (e) {
