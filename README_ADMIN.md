@@ -2,6 +2,8 @@
 
 Panduan singkat untuk admin agar dapat menggunakan fitur-fitur sistem.
 
+Untuk setup production end-to-end (domain HTTPS, webhook provider, RAG, upload gambar admin → `/media/*`), lihat: `PRODUCTION_SETUP.md`.
+
 1) Autentikasi (Login)
 - Endpoint: `POST /auth/login`
 - Body: `{ "username": "admin", "password": "..." }`

@@ -35,6 +35,14 @@ npm run dev
 curl -X POST http://localhost:4000/_simulate -H "Content-Type: application/json" -d '{"chatId":"user1","text":"hello"}'
 ```
 
+Production (domain-ready)
+
+- See `PRODUCTION_SETUP.md` for an end-to-end checklist:
+	- HTTPS reverse proxy
+	- WATI/Meta webhook
+	- RAG/training (optional)
+	- Admin upload images -> public `/media/*` URLs
+
 Files of interest:
 - `src/providers/whatsappProvider.js` - provider interface and mock adapter
 - `src/engine/replyEngine.js` - rule-based reply engine

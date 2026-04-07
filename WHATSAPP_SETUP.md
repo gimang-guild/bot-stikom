@@ -272,6 +272,39 @@ Console output should show:
 
 ---
 
+## Production Setup (WATI)
+
+Jika Anda menggunakan **WATI** (bukan Meta Cloud API langsung), server akan menerima inbound webhook di:
+- `POST /wati/webhook`
+- dan juga alias `POST /webhook` (compat, banyak setup WATI pakai path ini)
+
+### Konfigurasi environment (WATI)
+
+Di `.env` / `.env.production.local`:
+
+```env
+WHATSAPP_PROVIDER="wati"
+WHATSAPP_API_ENDPOINT="https://live-mt-server.wati.io/<TENANT_ID>"
+WHATSAPP_API_KEY="<WATI_API_KEY>"
+
+# Token untuk mengamankan webhook inbound (recommended)
+WHATSAPP_WEBHOOK_VERIFY_TOKEN="<random panjang>"
+WATI_WEBHOOK_REQUIRE_TOKEN=true
+
+# Opsional (untuk display di admin UI / dokumentasi)
+WHATSAPP_WEBHOOK_URL="https://yourdomain.com/webhook"
+```
+
+### Set URL webhook di dashboard WATI
+
+Rekomendasi (aman): set callback URL WATI menjadi:
+
+```
+https://yourdomain.com/webhook?token=<WHATSAPP_WEBHOOK_VERIFY_TOKEN>
+```
+
+Jika Anda tidak ingin token (tidak direkomendasikan), set `WATI_WEBHOOK_REQUIRE_TOKEN=false`.
+
 ## API Endpoints untuk WhatsApp Config
 
 ### 1. GET /admin/whatsapp/config

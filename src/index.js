@@ -3,9 +3,20 @@
 // - Production: .env.production
 // - Override: DOTENV_CONFIG_PATH
 const dotenv = require('dotenv');
+const fs = require('fs');
+const path = require('path');
 const isProductionEnv = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+const defaultProdEnvPath = (() => {
+  try {
+    const prodLocal = path.join(__dirname, '..', '.env.production.local');
+    if (fs.existsSync(prodLocal)) return '.env.production.local';
+  } catch (e) {
+    // ignore
+  }
+  return '.env.production';
+})();
 const dotenvPath = process.env.DOTENV_CONFIG_PATH ||
-  (isProductionEnv ? '.env.production' : '.env');
+  (isProductionEnv ? defaultProdEnvPath : '.env');
 dotenv.config({
   path: dotenvPath,
   // PM2 or shell exports can keep stale values around between restarts.
@@ -15,8 +26,6 @@ dotenv.config({
 
 // Modul inti
 const express = require('express');
-const path = require('path');
-const fs = require('fs');
 const helmet = require('helmet');
 const cors = require('cors');
 const crypto = require('crypto');
