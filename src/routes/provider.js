@@ -35,6 +35,70 @@ const HAS_BUNDLED_RAG_INDEX = (() => {
 module.exports = function (provider) {
   // provider is injected (adapter)
 
+  function isHardSessionResetCommand(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return false;
+    // Keep strict to avoid hijacking real questions.
+    // NOTE: do NOT include plain "help" here because it collides with dual-degree partner pick (HELP University).
+    return t === 'menu' || t === 'menu utama' || t === 'mulai' || t === 'start';
+  }
+
+  function clearEphemeralSessionFlagsInPlace(sessionData, opts) {
+    const sd = (sessionData && typeof sessionData === 'object') ? sessionData : null;
+    if (!sd) return sd;
+    const o = (opts && typeof opts === 'object') ? opts : {};
+
+    const keys = [
+      // Follow-up / pending states
+      'pendingFeeBreakdownOffer',
+      'pendingProgramSelection',
+      'pendingFeeDetail',
+      'pendingRegistrationCostOffer',
+      'pendingMenuCost',
+      'pendingPmbMenu',
+      'pendingFollowupChoice',
+      'pendingScholarshipChoice',
+      'pendingAdmissionApplicantType',
+      'pendingProgramInfoMenu',
+      'pendingTotalCost',
+      'pendingScheduleWave',
+      'pendingWaveClarification',
+      'pendingNonMarketingDeptContact',
+      // Menu-ish sticky states
+      'nonMarketingMenuActive',
+      'nonMarketingMenuShownAt'
+    ];
+
+    for (const k of keys) {
+      if (Object.prototype.hasOwnProperty.call(sd, k)) delete sd[k];
+    }
+
+    if (o.resetRegistrationFlow) {
+      if (Object.prototype.hasOwnProperty.call(sd, 'registrationFlow')) delete sd.registrationFlow;
+    }
+
+    if (o.resetProgramHints) {
+      if (Object.prototype.hasOwnProperty.call(sd, 'lastProgramHint')) delete sd.lastProgramHint;
+    }
+
+    if (o.resetHandover) {
+      sd.handoverOffered = false;
+      if (Object.prototype.hasOwnProperty.call(sd, 'handoverOfferedAt')) delete sd.handoverOfferedAt;
+      sd.unansweredCount = 0;
+      // Don't keep unanswered text across resets.
+      if (Object.prototype.hasOwnProperty.call(sd, 'lastUnansweredText')) delete sd.lastUnansweredText;
+    }
+
+    if (o.resetNumericMenuContext) {
+      if (Object.prototype.hasOwnProperty.call(sd, 'numericMenuActive')) delete sd.numericMenuActive;
+      if (Object.prototype.hasOwnProperty.call(sd, 'numericMenuShownAt')) delete sd.numericMenuShownAt;
+      if (Object.prototype.hasOwnProperty.call(sd, 'lastNumericMenuSelection')) delete sd.lastNumericMenuSelection;
+      if (Object.prototype.hasOwnProperty.call(sd, 'lastNumericMenuLabel')) delete sd.lastNumericMenuLabel;
+    }
+
+    return sd;
+  }
+
   function looksLikeWrongAnswerFeedback(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return false;
@@ -3756,12 +3820,13 @@ module.exports = function (provider) {
     // If anything below throws, send a brief apology + recovery instruction.
     try {
 
-    // Ambil session lebih awal untuk keperluan FSM & handover
-    const session = await prisma.session.findUnique({ where: { chatId } });
-    const sessionData = (session && session.data) ? session.data : {};
-
     // Log incoming user message into session history
     await appendChatMessage(chatId, 'user', text);
+
+    // Reload session AFTER appending chat log so Session.data is up-to-date.
+    // (appendChatMessage mutates Session.data.messages + question rollups)
+    const session = await prisma.session.findUnique({ where: { chatId } });
+    const sessionData = (session && session.data) ? session.data : {};
 
     // Ambil data chat SEBELUM di-update untuk menentukan welcome & human-mode
     const existingChat = await prisma.chat.findUnique({ where: { chatId } });
@@ -3819,6 +3884,70 @@ module.exports = function (provider) {
     // BOT mode confirmed: enforce reply deadline from this point.
     startReplyDeadline();
 
+    // Global escape hatch: if the user explicitly asks to restart/show menu,
+    // clear lingering pending flags so short replies won't be hijacked.
+    try {
+      const trimmedReset = String(text || '').trim();
+      if (isHardSessionResetCommand(trimmedReset)) {
+        const currentState = 'root';
+        const newData = { ...(sessionData || {}) };
+
+        clearEphemeralSessionFlagsInPlace(newData, {
+          resetRegistrationFlow: true,
+          resetProgramHints: true,
+          resetHandover: true,
+          resetNumericMenuContext: true
+        });
+
+        await prisma.session.upsert({
+          where: { chatId },
+          create: { chatId, state: currentState, data: newData },
+          update: { state: currentState, data: newData }
+        });
+
+        // Still record/update last seen for this chat
+        await prisma.chat.upsert({
+          where: { chatId },
+          create: { chatId, lastSeenAt: now },
+          update: { lastSeenAt: now }
+        });
+
+        // Prefer FSM menu (DB-driven).
+        const fsmReply = await handleFSM(chatId, trimmedReset);
+        if (fsmReply) {
+          await sendBotMessage(chatId, fsmReply);
+          return res.send({ ok: true, source: 'menu_reset_fsm' });
+        }
+
+        // Fallback: show welcome_message if available.
+        const welcomeSetting = await prisma.setting.findUnique({ where: { key: 'welcome_message' } }).catch(() => null);
+        const welcomeValue = welcomeSetting && welcomeSetting.value ? String(welcomeSetting.value || '').trim() : '';
+        if (welcomeValue) {
+          try {
+            const isNumericMenu = looksLikeNumericWelcomeMenu(welcomeValue);
+            const dataWithMenu = { ...(newData || {}) };
+            dataWithMenu.numericMenuActive = isNumericMenu;
+            dataWithMenu.numericMenuShownAt = isNumericMenu ? now.toISOString() : null;
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: dataWithMenu },
+              update: { state: currentState, data: dataWithMenu }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist numericMenuActive on menu reset fallback');
+          }
+
+          await sendBotMessage(chatId, welcomeValue);
+          return res.send({ ok: true, source: 'menu_reset_welcome' });
+        }
+
+        await sendBotMessage(chatId, 'Siap, kak. Silakan tulis pertanyaan kamu seputar ITB STIKOM Bali ya.');
+        return res.send({ ok: true, source: 'menu_reset_prompt' });
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Menu reset handler failed');
+    }
+
     // User feedback: reported wrong/incorrect answer.
     // We can't safely auto-edit code from production signals; the fastest "repair" is:
     // - notify admin via Telegram
@@ -3857,17 +3986,18 @@ module.exports = function (provider) {
 
     // Out-of-scope/technical question guard
     if (isOutOfScopeTechnicalQuestion(text)) {
-      // Reset any pending handover offer so the user won't get redirected unexpectedly
+      // Clear pending flags so the user won't get redirected unexpectedly
       try {
         const currentState = session ? session.state : 'root';
-        const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0 };
+        const newData = { ...(sessionData || {}) };
+        clearEphemeralSessionFlagsInPlace(newData, { resetHandover: true, resetNumericMenuContext: true });
         await prisma.session.upsert({
           where: { chatId },
           create: { chatId, state: currentState, data: newData },
           update: { state: currentState, data: newData }
         });
       } catch (e) {
-        logger.warn({ err: e.message }, '[Provider] Failed to reset handover flags for out-of-scope message');
+        logger.warn({ err: e.message }, '[Provider] Failed to clear pending flags for out-of-scope message');
       }
 
       // Still record/update last seen for this chat
@@ -4016,6 +4146,54 @@ module.exports = function (provider) {
     // Jika sebelumnya bot sudah menawarkan handover, interpretasikan
     // jawaban user (YA/TIDAK) sebelum memproses sebagai pertanyaan baru.
     if (sessionData && sessionData.handoverOffered) {
+      // Prevent stale handover offers from hijacking unrelated "YA" replies.
+      // Only treat the current message as a response if the last bot prompt actually
+      // looks like the handover offer, and the offer is still within TTL.
+      let handoverOfferIsValid = false;
+      try {
+        const ttlHours = parseInt(process.env.HANDOVER_OFFER_TTL_HOURS || '24', 10);
+        const offeredAt = sessionData && sessionData.handoverOfferedAt ? new Date(sessionData.handoverOfferedAt) : null;
+        const offeredAtValid = offeredAt && !Number.isNaN(offeredAt.getTime());
+        const ageOk = offeredAtValid ? ((now - offeredAt) / (1000 * 60 * 60)) <= ttlHours : true;
+
+        const lastBot = await getLastBotMessage(sessionData, chatId);
+        const promptOk = lastBot
+          ? /(hubungkan|dihubungkan)\s+ke\s+admin|human\s+agent|balas\s+dengan\s+ya\s*\/\s*admin/i.test(String(lastBot))
+          : false;
+
+        if (offeredAtValid && !ageOk) {
+          handoverOfferIsValid = false;
+        } else if (lastBot) {
+          // If we can read the last bot message, require it to match the handover prompt.
+          handoverOfferIsValid = promptOk;
+        } else {
+          // Fallback: if we can't read last bot message, require a fresh timestamp.
+          handoverOfferIsValid = offeredAtValid && ageOk;
+        }
+      } catch (e) {
+        handoverOfferIsValid = false;
+      }
+
+      if (!handoverOfferIsValid) {
+        try {
+          const currentState = session ? session.state : 'root';
+          const newData = { ...(sessionData || {}) };
+          clearEphemeralSessionFlagsInPlace(newData, { resetHandover: true });
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { state: currentState, data: newData }
+          });
+
+          // Keep local view in sync for this request.
+          sessionData.handoverOffered = false;
+          if (Object.prototype.hasOwnProperty.call(sessionData, 'handoverOfferedAt')) delete sessionData.handoverOfferedAt;
+          sessionData.unansweredCount = 0;
+          if (Object.prototype.hasOwnProperty.call(sessionData, 'lastUnansweredText')) delete sessionData.lastUnansweredText;
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to clear stale handover offer');
+        }
+      } else {
       const normalized = String(text || '').trim().toLowerCase();
       const accept = /^(ya|y|iya|ok|oke|admin|cs|1)$/i.test(normalized);
       const reject = /^(tidak|nggak|gak|ga|no|n|2)$/i.test(normalized);
@@ -4024,6 +4202,7 @@ module.exports = function (provider) {
         await prisma.chat.update({ where: { chatId }, data: { status: 'HUMAN' } });
 
         const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0 };
+        if (Object.prototype.hasOwnProperty.call(newData, 'handoverOfferedAt')) delete newData.handoverOfferedAt;
         if (session) {
           await prisma.session.update({
             where: { chatId },
@@ -4052,6 +4231,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
       if (reject) {
         const newData = { ...sessionData, handoverOffered: false, unansweredCount: 0 };
+        if (Object.prototype.hasOwnProperty.call(newData, 'handoverOfferedAt')) delete newData.handoverOfferedAt;
         if (session) {
           await prisma.session.update({
             where: { chatId },
@@ -4065,6 +4245,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         return res.send({ ok: true, handover: false, userDeclined: true });
       }
       // Jika user tidak menjawab jelas YA/TIDAK, lanjut proses biasa di bawah.
+      }
     }
 
     // Pending disambiguation: user needs to choose between total awal masuk vs potongan per gelombang.
@@ -4968,6 +5149,34 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (pending && pendingFresh) {
         const trimmed = String(text || '').trim();
 
+        // Only treat this as a reply if the last bot message matches the breakdown offer.
+        // This prevents stale pending flags from hijacking unrelated "YA" replies.
+        let breakdownPromptOk = true;
+        try {
+          const lastBot = await getLastBotMessage(sessionData, chatId);
+          if (lastBot) {
+            breakdownPromptOk = /(rincian\s+(biaya\s+)?lengkap|biaya\s+lengkap|balas\s*:\s*si\s*\/\s*ti\s*\/\s*bd\s*\/\s*sk)/i.test(String(lastBot));
+          }
+        } catch (e) {
+          breakdownPromptOk = true;
+        }
+
+        if (!breakdownPromptOk) {
+          try {
+            const currentState = session ? session.state : 'root';
+            const clearedData = { ...(sessionData || {}) };
+            delete clearedData.pendingFeeBreakdownOffer;
+            delete sessionData.pendingFeeBreakdownOffer;
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: clearedData },
+              update: { state: currentState, data: clearedData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFeeBreakdownOffer (stale prompt)');
+          }
+        } else {
+
         // Avoid hijacking numeric welcome menu choices.
         const selection = getNumericMenuSelection(trimmed);
         if (!(selection && sessionData && sessionData.numericMenuActive)) {
@@ -5102,6 +5311,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             return res.send({ ok: true, source: 'fee_breakdown_offer_reprompt' });
           }
         }
+        }
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Fee breakdown offer yes/no handler failed');
@@ -5129,6 +5339,33 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           : inferNonMarketingDepartmentSelection(pending && pending.questionText ? pending.questionText : '');
 
         const currentState = session ? session.state : 'root';
+
+        // Only treat YA/TIDAK as a response if the last bot message looks like the
+        // non-marketing department routing offer.
+        let offerPromptOk = true;
+        try {
+          const lastBot = await getLastBotMessage(sessionData, chatId);
+          if (lastBot) {
+            offerPromptOk = /(arahkan\s+ke\s+kontak\s+admin|minta\s+kontak|balas\s*:\s*ya\s+untuk\s+minta\s+kontak|ini\s+termasuk\s+ranah)/i.test(String(lastBot));
+          }
+        } catch (e) {
+          offerPromptOk = true;
+        }
+
+        if (!offerPromptOk) {
+          try {
+            const clearedData = { ...(sessionData || {}) };
+            delete clearedData.pendingNonMarketingDeptContact;
+            delete sessionData.pendingNonMarketingDeptContact;
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: clearedData },
+              update: { state: currentState, data: clearedData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pendingNonMarketingDeptContact (stale prompt)');
+          }
+        } else {
 
         if (yn === 'accept') {
           // Clear pending/menu flags so future short replies aren't hijacked.
@@ -5178,6 +5415,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const inferredSelection = (typeof selection === 'number' && Number.isFinite(selection)) ? selection : null;
           await sendBotMessage(chatId, buildNonMarketingMenuMessage({ questionText, inferredSelection }));
           return res.send({ ok: true, source: 'non_marketing_dept_offer_declined', selection: inferredSelection });
+        }
         }
       }
     } catch (e) {
@@ -5407,7 +5645,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           // Offer handover (do not switch immediately), consistent with existing behavior.
           const currentState = session ? session.state : 'root';
           const prevData = sessionData || {};
-          const newData = { ...prevData, handoverOffered: true };
+          const newData = { ...prevData, handoverOffered: true, handoverOfferedAt: now.toISOString() };
           await prisma.session.upsert({
             where: { chatId },
             create: { chatId, state: currentState, data: newData },
@@ -5481,7 +5719,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           // Offer handover (do not switch immediately), consistent with existing behavior.
           const currentState = session ? session.state : 'root';
           const prevData = sessionData || {};
-          const newData = { ...prevData, handoverOffered: true };
+          const newData = { ...prevData, handoverOffered: true, handoverOfferedAt: now.toISOString() };
           await prisma.session.upsert({
             where: { chatId },
             create: { chatId, state: currentState, data: newData },
@@ -6789,7 +7027,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       try {
         const currentState = session ? session.state : 'root';
         const prevData = sessionData || {};
-        const newData = { ...prevData, handoverOffered: true };
+        const newData = { ...prevData, handoverOffered: true, handoverOfferedAt: now.toISOString() };
         await prisma.session.upsert({
           where: { chatId },
           create: { chatId, state: currentState, data: newData },
@@ -7941,7 +8179,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         let newData = { ...prevData, unansweredCount: newCount, lastUnansweredText: text };
 
         if (newCount >= HANDOVER_THRESHOLD) {
-          newData = { ...newData, handoverOffered: true };
+          newData = { ...newData, handoverOffered: true, handoverOfferedAt: now.toISOString() };
         }
 
         await prisma.session.upsert({
