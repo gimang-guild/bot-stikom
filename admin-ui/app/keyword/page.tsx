@@ -52,7 +52,9 @@ export default function KeywordPage() {
   const [items, setItems] = useState<KeywordReply[] | null>(null)
   const [itemsError, setItemsError] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [formKeyword, setFormKeyword] = useState('')
   const [formMatchType, setFormMatchType] = useState('contains')
@@ -63,6 +65,39 @@ export default function KeywordPage() {
   const [imageUploading, setImageUploading] = useState(false)
   const [imageError, setImageError] = useState<string | null>(null)
   const [uploadedImage, setUploadedImage] = useState<MediaUploadResponse | null>(null)
+
+  const isEditMode = useMemo(() => !!editingId, [editingId])
+
+  function resetForm() {
+    setFormKeyword('')
+    setFormMatchType('contains')
+    setFormResponse('')
+    setFormPriority('0')
+    setImageCaption('')
+    setUploadedImage(null)
+    setImageError(null)
+    setError(null)
+  }
+
+  function openAddDialog() {
+    setEditingId(null)
+    resetForm()
+    setAddOpen(true)
+  }
+
+  function openEditDialog(kw: KeywordReply) {
+    if (!kw || !kw.id) return
+    setEditingId(String(kw.id))
+    setFormKeyword(String(kw.keyword || ''))
+    setFormMatchType(String(kw.matchType || 'contains'))
+    setFormResponse(String(kw.response || ''))
+    setFormPriority(String(typeof kw.priority === 'number' ? kw.priority : 0))
+    setImageCaption('')
+    setUploadedImage(null)
+    setImageError(null)
+    setError(null)
+    setAddOpen(true)
+  }
 
   async function fetchItems(q: string) {
     const trimmed = q.trim()
@@ -96,7 +131,7 @@ export default function KeywordPage() {
     }
   }, [query])
 
-  async function handleAdd() {
+  async function handleSave() {
     const keyword = formKeyword.trim()
     const matchType = formMatchType.trim()
     const response = formResponse.trim()
@@ -112,29 +147,58 @@ export default function KeywordPage() {
     setSaving(true)
     setError(null)
     try {
-      await adminFetchJson('/admin/keywords', {
-        method: 'POST',
-        body: JSON.stringify({ keyword, matchType, response, priority }),
-      })
+      if (editingId) {
+        await adminFetchJson(`/admin/keywords/${encodeURIComponent(editingId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ keyword, matchType, response, priority }),
+        })
+      } else {
+        await adminFetchJson('/admin/keywords', {
+          method: 'POST',
+          body: JSON.stringify({ keyword, matchType, response, priority }),
+        })
+      }
 
       setAddOpen(false)
-      setFormKeyword('')
-      setFormMatchType('contains')
-      setFormResponse('')
-      setFormPriority('0')
-      setImageCaption('')
-      setUploadedImage(null)
-      setImageError(null)
+      setEditingId(null)
+      resetForm()
 
       await fetchItems(query)
     } catch (e: any) {
       const body = e && e.bodyText ? String(e.bodyText) : ''
       const msg = e && e.status === 403
-        ? 'Forbidden: role kamu tidak punya akses untuk menambah keyword'
-        : (body || e?.message || 'Gagal menambah keyword')
+        ? (editingId
+          ? 'Forbidden: role kamu tidak punya akses untuk mengubah keyword'
+          : 'Forbidden: role kamu tidak punya akses untuk menambah keyword')
+        : (body || e?.message || (editingId ? 'Gagal update keyword' : 'Gagal menambah keyword'))
       setError(msg)
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function handleDelete(idRaw: string) {
+    const id = String(idRaw || '').trim()
+    if (!id) return
+
+    const item = (items || []).find((x) => String(x && x.id) === id) || null
+    const label = item && item.keyword ? String(item.keyword) : id
+
+    const ok = typeof window !== 'undefined'
+      ? window.confirm(`Hapus keyword "${label}"?\n\nAksi ini tidak bisa dibatalkan.`)
+      : false
+    if (!ok) return
+
+    setDeletingId(id)
+    try {
+      await adminFetchJson(`/admin/keywords/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await fetchItems(query)
+    } catch (e: any) {
+      const body = e && e.bodyText ? String(e.bodyText) : ''
+      const msg = body || e?.message || 'Gagal menghapus keyword'
+      setItemsError(msg)
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -195,18 +259,26 @@ export default function KeywordPage() {
         </div>
         <Dialog open={addOpen} onOpenChange={(v) => {
           setAddOpen(v)
-          if (v) setError(null)
+          if (v) {
+            setError(null)
+            setImageError(null)
+          } else {
+            setEditingId(null)
+            resetForm()
+          }
         }}>
           <DialogTrigger asChild>
-            <Button className="gap-2">
+            <Button className="gap-2" onClick={openAddDialog}>
               <Plus className="h-4 w-4" />
               Add Keyword
             </Button>
           </DialogTrigger>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Add Keyword</DialogTitle>
-              <DialogDescription>Tambahkan keyword baru untuk auto-reply.</DialogDescription>
+              <DialogTitle>{isEditMode ? 'Edit Keyword' : 'Add Keyword'}</DialogTitle>
+              <DialogDescription>
+                {isEditMode ? 'Ubah keyword yang sudah ada.' : 'Tambahkan keyword baru untuk auto-reply.'}
+              </DialogDescription>
             </DialogHeader>
 
             <div className="space-y-4">
@@ -324,8 +396,8 @@ export default function KeywordPage() {
               <Button variant="outline" onClick={() => setAddOpen(false)} disabled={saving}>
                 Cancel
               </Button>
-              <Button onClick={handleAdd} disabled={saving}>
-                {saving ? 'Saving...' : 'Save'}
+              <Button onClick={handleSave} disabled={saving}>
+                {saving ? (isEditMode ? 'Updating...' : 'Saving...') : (isEditMode ? 'Update' : 'Save')}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -408,10 +480,22 @@ export default function KeywordPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-2">
-                        <Button variant="ghost" size="sm">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => openEditDialog(kw)}
+                          disabled={saving || deletingId === kw.id}
+                          aria-label={`Edit keyword ${kw.keyword}`}
+                        >
                           <Edit2 className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void handleDelete(kw.id)}
+                          disabled={saving || deletingId === kw.id}
+                          aria-label={`Delete keyword ${kw.keyword}`}
+                        >
                           <Trash2 className="h-4 w-4 text-red-500" />
                         </Button>
                       </div>
