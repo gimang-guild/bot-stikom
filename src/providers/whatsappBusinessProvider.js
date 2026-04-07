@@ -1,6 +1,63 @@
 const { WhatsAppProvider } = require('./whatsappProvider');
 const crypto = require('crypto');
 
+function envTruthy(name, defaultValue = false) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null) return defaultValue;
+  const v = String(raw).trim().toLowerCase();
+  if (!v) return defaultValue;
+  return v === 'true' || v === '1' || v === 'yes' || v === 'y' || v === 'on';
+}
+
+function looksLikeHttpsImageUrl(url) {
+  const u = String(url || '').trim();
+  if (!/^https:\/\//i.test(u)) return false;
+  return /\.(?:jpe?g|png|gif|webp)(?:\?|#|$)/i.test(u);
+}
+
+function normalizeAllowedHost(value) {
+  let v = String(value || '').trim().toLowerCase();
+  if (!v) return null;
+  v = v.replace(/^\*\./, '');
+
+  if (/^https?:\/\//i.test(v)) {
+    try {
+      const u = new URL(v);
+      return String(u.hostname || '').toLowerCase() || null;
+    } catch {
+      v = v.replace(/^https?:\/\//i, '');
+    }
+  }
+
+  v = v.split('/')[0];
+  v = v.split(':')[0];
+  return v || null;
+}
+
+function isAllowedOutboundImageUrl(url) {
+  const u = String(url || '').trim();
+  if (!u) return false;
+  if (!/^https:\/\//i.test(u)) return false;
+
+  const rawAllowlist = String(process.env.WHATSAPP_IMAGE_URL_ALLOWLIST || '').trim();
+  if (!rawAllowlist) return true;
+
+  const allowedHosts = rawAllowlist
+    .split(',')
+    .map(normalizeAllowedHost)
+    .filter(Boolean);
+
+  if (!allowedHosts.length) return true;
+
+  try {
+    const host = String(new URL(u).hostname || '').toLowerCase();
+    if (!host) return false;
+    return allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * WhatsApp Business API Provider (Meta Cloud API)
  * Implementasi lengkap untuk menghubungkan bot ke WhatsApp Business Account
@@ -51,6 +108,22 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         else if (toDigits.startsWith('8')) toDigits = '62' + toDigits;
       }
       const normalizedChatId = toDigits || to;
+
+      // Auto-detect: if callers accidentally send a bare image URL as text,
+      // deliver it as a WhatsApp image message instead (WATI only).
+      // Guarded to avoid recursion when sendImage() falls back to sendMessage().
+      const skipImageAutoDetect = Boolean(options && options.skipImageAutoDetect);
+      const candidate = String(message || '').trim();
+      if (isWati && !skipImageAutoDetect && looksLikeHttpsImageUrl(candidate) && isAllowedOutboundImageUrl(candidate)) {
+        if (envTruthy('WATI_DEBUG_MEDIA_SEND', false)) {
+          console.log('[WhatsAppBusiness] Auto-detected bare image URL in sendMessage; delegating to sendImage');
+        }
+        return await this.sendImage(normalizedChatId, candidate, '', {
+          ...options,
+          // Ensure any fallback text send does NOT re-trigger auto-detection.
+          skipImageAutoDetect: true,
+        });
+      }
 
       console.log(`[WhatsAppBusiness] Mengirim ke ${normalizedChatId}: ${String(message || '').substring(0, 120)}...`);
 
@@ -177,12 +250,18 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           );
         }
 
-        const enableMediaSend = String(process.env.WATI_ENABLE_MEDIA_SEND || '').toLowerCase().trim() === 'true';
-        const debugMediaSend = String(process.env.WATI_DEBUG_MEDIA_SEND || '').toLowerCase().trim() === 'true';
+        const enableMediaSend = envTruthy('WATI_ENABLE_MEDIA_SEND', false);
+        const debugMediaSend = envTruthy('WATI_DEBUG_MEDIA_SEND', false);
         if (!enableMediaSend) {
           // Safe default: send as text (WhatsApp will often show a preview image).
+          if (debugMediaSend) {
+            console.log('[WhatsAppBusiness] WATI media send disabled; sending image URL as text');
+          }
           const textFallback = [safeCaption, link].filter(Boolean).join('\n');
-          const resp = await this.sendMessage(normalizedChatId, textFallback, { previewUrl: options.previewUrl });
+          const resp = await this.sendMessage(normalizedChatId, textFallback, {
+            previewUrl: options.previewUrl,
+            skipImageAutoDetect: true,
+          });
           this.emit('sentImage', {
             chatId: normalizedChatId,
             imageUrl: link,
@@ -384,8 +463,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         }
 
         // Attempt 2 (fallback): download the image then upload as multipart.
-        const enableDownloadUploadFallback = String(process.env.WATI_MEDIA_DOWNLOAD_AND_UPLOAD || '').toLowerCase().trim();
-        const allowDownloadUpload = enableDownloadUploadFallback ? (enableDownloadUploadFallback === 'true') : true;
+        const allowDownloadUpload = envTruthy('WATI_MEDIA_DOWNLOAD_AND_UPLOAD', true);
 
         if (allowDownloadUpload) {
           try {
@@ -510,7 +588,10 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           err: lastErr && lastErr.message ? lastErr.message : String(lastErr || '')
         });
         const textFallback = [safeCaption, link].filter(Boolean).join('\n');
-        const resp = await this.sendMessage(normalizedChatId, textFallback, { previewUrl: options.previewUrl });
+        const resp = await this.sendMessage(normalizedChatId, textFallback, {
+          previewUrl: options.previewUrl,
+          skipImageAutoDetect: true,
+        });
         this.emit('sentImage', {
           chatId: normalizedChatId,
           imageUrl: link,

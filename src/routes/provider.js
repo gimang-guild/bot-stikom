@@ -3291,7 +3291,32 @@ module.exports = function (provider) {
     const IMAGE_URL_ALLOWLIST = (() => {
       const raw = String(process.env.WHATSAPP_IMAGE_URL_ALLOWLIST || '').trim();
       if (!raw) return null;
-      const parts = raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+      const normalizeAllowedHost = (value) => {
+        let v = String(value || '').trim().toLowerCase();
+        if (!v) return null;
+        v = v.replace(/^\*\./, '');
+
+        // If admin pastes a full URL (https://domain/path), keep only hostname.
+        if (/^https?:\/\//i.test(v)) {
+          try {
+            const u = new URL(v);
+            return String(u.hostname || '').toLowerCase() || null;
+          } catch {
+            v = v.replace(/^https?:\/\//i, '');
+          }
+        }
+
+        // Strip path/query/fragment
+        v = v.split('/')[0];
+        // Strip port
+        v = v.split(':')[0];
+        return v || null;
+      };
+
+      const parts = raw
+        .split(',')
+        .map(s => normalizeAllowedHost(s))
+        .filter(Boolean);
       return parts.length ? parts : null;
     })();
 
