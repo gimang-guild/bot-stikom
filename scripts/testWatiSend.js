@@ -1,12 +1,19 @@
 // Test sending a message via WhatsAppBusinessProvider (WATI mode when WHATSAPP_API_ENDPOINT contains 'wati')
 // Usage: node scripts/testWatiSend.js <toChatId> [message]
 
+const fs = require('fs');
 const dotenv = require('dotenv');
-dotenv.config({
-  path:
-    process.env.DOTENV_CONFIG_PATH ||
-    ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env')
-});
+
+function pickEnvPath() {
+  if (process.env.DOTENV_CONFIG_PATH) return process.env.DOTENV_CONFIG_PATH;
+  const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  if (!isProd) return '.env';
+  if (fs.existsSync('.env.production.local')) return '.env.production.local';
+  return '.env.production';
+}
+
+const envPath = pickEnvPath();
+dotenv.config({ path: envPath });
 
 const { WhatsAppBusinessProvider } = require('../src/providers/whatsappBusinessProvider');
 
@@ -29,6 +36,7 @@ async function main() {
   const provider = new WhatsAppBusinessProvider(apiKey, phoneNumberId, businessAccountId);
 
   console.log('ENV', {
+    DOTENV_PATH: envPath,
     WHATSAPP_PROVIDER: providerMode,
     WHATSAPP_API_ENDPOINT: endpoint || '(empty)',
     HAS_WHATSAPP_API_KEY: Boolean(String(apiKey || '').trim())

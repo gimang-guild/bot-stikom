@@ -1,12 +1,19 @@
 // Test sending an image via WhatsAppBusinessProvider.
 // Usage: node scripts/testWatiSendImage.js <toChatId> <imageUrl> [caption]
 
+const fs = require('fs');
 const dotenv = require('dotenv');
-dotenv.config({
-  path:
-    process.env.DOTENV_CONFIG_PATH ||
-    ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env')
-});
+
+function pickEnvPath() {
+  if (process.env.DOTENV_CONFIG_PATH) return process.env.DOTENV_CONFIG_PATH;
+  const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  if (!isProd) return '.env';
+  if (fs.existsSync('.env.production.local')) return '.env.production.local';
+  return '.env.production';
+}
+
+const envPath = pickEnvPath();
+dotenv.config({ path: envPath });
 
 const { WhatsAppBusinessProvider } = require('../src/providers/whatsappBusinessProvider');
 
@@ -30,13 +37,18 @@ async function main() {
   const provider = new WhatsAppBusinessProvider(apiKey, phoneNumberId, businessAccountId);
 
   console.log('ENV', {
+    DOTENV_PATH: envPath,
     WHATSAPP_PROVIDER: providerMode,
     WHATSAPP_API_ENDPOINT: endpoint || '(empty)',
     HAS_WHATSAPP_API_KEY: Boolean(String(apiKey || '').trim()),
     WATI_ENABLE_MEDIA_SEND: String(process.env.WATI_ENABLE_MEDIA_SEND || '').toLowerCase() || '(empty)',
+    WATI_MEDIA_DOWNLOAD_AND_UPLOAD: String(process.env.WATI_MEDIA_DOWNLOAD_AND_UPLOAD || '').toLowerCase() || '(default:true)',
+    WATI_MEDIA_MAX_DOWNLOAD_BYTES: process.env.WATI_MEDIA_MAX_DOWNLOAD_BYTES || '(default)',
     WATI_SEND_IMAGE_PATH: process.env.WATI_SEND_IMAGE_PATH || '(default)',
     WATI_MEDIA_URL_PARAM: process.env.WATI_MEDIA_URL_PARAM || '(default)',
-    WATI_MEDIA_CAPTION_PARAM: process.env.WATI_MEDIA_CAPTION_PARAM || '(default)'
+    WATI_MEDIA_CAPTION_PARAM: process.env.WATI_MEDIA_CAPTION_PARAM || '(default)',
+    WATI_MEDIA_TO_PARAM: process.env.WATI_MEDIA_TO_PARAM || '(default)',
+    WATI_MEDIA_FORM_FILE_FIELD: process.env.WATI_MEDIA_FORM_FILE_FIELD || '(default)'
   });
 
   try {

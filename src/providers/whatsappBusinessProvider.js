@@ -193,46 +193,185 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         }
 
         // Best-effort media sending for WATI (endpoint shape varies by tenant/version).
+        // We try multiple shapes, then (optional) download+multipart upload fallback.
         // Configure if needed:
         // - WATI_SEND_IMAGE_PATH (default: /api/v1/sendSessionFile)
         // - WATI_MEDIA_URL_PARAM (default: fileUrl)
         // - WATI_MEDIA_CAPTION_PARAM (default: caption)
+        // - WATI_MEDIA_TO_PARAM (default: whatsappNumber)
+        // - WATI_MEDIA_FORM_FILE_FIELD (default: file)
         const pathRaw = String(process.env.WATI_SEND_IMAGE_PATH || '/api/v1/sendSessionFile').trim();
         const path = pathRaw.startsWith('/') ? pathRaw : `/${pathRaw}`;
         const urlParam = String(process.env.WATI_MEDIA_URL_PARAM || 'fileUrl').trim() || 'fileUrl';
         const captionParam = String(process.env.WATI_MEDIA_CAPTION_PARAM || 'caption').trim() || 'caption';
+        const toParam = String(process.env.WATI_MEDIA_TO_PARAM || 'whatsappNumber').trim() || 'whatsappNumber';
+        const formFileField = String(process.env.WATI_MEDIA_FORM_FILE_FIELD || 'file').trim() || 'file';
 
-        const queryParts = [`${encodeURIComponent(urlParam)}=${encodeURIComponent(link)}`];
-        if (safeCaption) queryParts.push(`${encodeURIComponent(captionParam)}=${encodeURIComponent(safeCaption)}`);
-        const url = `${watiHost}${path}/${normalizedChatId}?${queryParts.join('&')}`;
+        const extractMessageId = (resp) => resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
 
-        try {
-          const resp = await this.makeRequest('POST', url, null, 0, { Authorization: `Bearer ${this.apiKey}` });
-          const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
-          this.emit('sentImage', {
-            chatId: normalizedChatId,
-            imageUrl: link,
-            caption: safeCaption,
-            ts: Date.now(),
-            messageId,
-            status: 'sent',
-            mode: 'wati-media'
+        const buildQuery = (parts) => {
+          const sp = new URLSearchParams();
+          Object.entries(parts || {}).forEach(([k, v]) => {
+            if (!k) return;
+            const val = v == null ? '' : String(v);
+            if (!val) return;
+            sp.set(String(k), val);
           });
-          return { success: true, messageId, mode: 'wati-media' };
-        } catch (e) {
-          // If WATI media fails, fallback to text so the user still receives something.
-          const textFallback = [safeCaption, link].filter(Boolean).join('\n');
-          const resp = await this.sendMessage(normalizedChatId, textFallback, { previewUrl: options.previewUrl });
-          this.emit('sentImage', {
-            chatId: normalizedChatId,
-            imageUrl: link,
-            caption: safeCaption,
-            ts: Date.now(),
-            status: 'sent',
-            mode: 'wati-text-fallback-after-error'
-          });
-          return { ...resp, mode: 'wati-text-fallback-after-error' };
+          return sp.toString();
+        };
+
+        const urlSendCandidates = (() => {
+          const q1 = buildQuery({ [urlParam]: link, ...(safeCaption ? { [captionParam]: safeCaption } : {}) });
+          const q2 = buildQuery({ [toParam]: normalizedChatId, [urlParam]: link, ...(safeCaption ? { [captionParam]: safeCaption } : {}) });
+          return [
+            // Most common: /sendSessionFile/{number}?fileUrl=...
+            `${watiHost}${path}/${normalizedChatId}?${q1}`,
+            // Alternate: /sendSessionFile?whatsappNumber=...&fileUrl=...
+            `${watiHost}${path}?${q2}`
+          ];
+        })();
+
+        let lastErr = null;
+
+        // Attempt 1: pass a public URL to WATI.
+        for (const candidateUrl of urlSendCandidates) {
+          try {
+            const resp = await this.makeRequest('POST', candidateUrl, null, 0, { Authorization: `Bearer ${this.apiKey}` });
+            const messageId = extractMessageId(resp);
+            this.emit('sentImage', {
+              chatId: normalizedChatId,
+              imageUrl: link,
+              caption: safeCaption,
+              ts: Date.now(),
+              messageId,
+              status: 'sent',
+              mode: 'wati-media-url'
+            });
+            return { success: true, messageId, mode: 'wati-media-url' };
+          } catch (e) {
+            lastErr = e;
+          }
         }
+
+        // Attempt 2 (fallback): download the image then upload as multipart.
+        const enableDownloadUploadFallback = String(process.env.WATI_MEDIA_DOWNLOAD_AND_UPLOAD || '').toLowerCase().trim();
+        const allowDownloadUpload = enableDownloadUploadFallback ? (enableDownloadUploadFallback === 'true') : true;
+
+        if (allowDownloadUpload) {
+          try {
+            const dl = await fetch(link, { method: 'GET' });
+            if (!dl.ok) {
+              throw new Error(`Failed to download image: HTTP ${dl.status} ${dl.statusText}`);
+            }
+
+            const lenHeader = dl.headers.get('content-length');
+            const maxBytesRaw = parseInt(process.env.WATI_MEDIA_MAX_DOWNLOAD_BYTES || process.env.MAX_FILE_SIZE || '15728640', 10);
+            const maxBytes = Number.isFinite(maxBytesRaw) && maxBytesRaw > 0 ? Math.min(50 * 1024 * 1024, maxBytesRaw) : 15 * 1024 * 1024;
+            const contentLen = lenHeader ? parseInt(lenHeader, 10) : null;
+            if (contentLen && Number.isFinite(contentLen) && contentLen > maxBytes) {
+              throw new Error(`Image too large to upload: ${contentLen} bytes > ${maxBytes}`);
+            }
+
+            const contentType = (dl.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim();
+            const arrayBuf = await dl.arrayBuffer();
+            const blob = new Blob([arrayBuf], { type: contentType || 'application/octet-stream' });
+
+            const fileName = (() => {
+              try {
+                const u = new URL(link);
+                const p = String(u.pathname || '');
+                const base = p.split('/').filter(Boolean).pop() || 'image';
+                return base.length > 120 ? base.slice(0, 120) : base;
+              } catch {
+                return 'image';
+              }
+            })();
+
+            const uploadCandidates = (() => {
+              const qCaption = safeCaption ? `?${buildQuery({ [captionParam]: safeCaption })}` : '';
+              const qTo = buildQuery({ [toParam]: normalizedChatId, ...(safeCaption ? { [captionParam]: safeCaption } : {}) });
+              return [
+                `${watiHost}${path}/${normalizedChatId}${qCaption}`,
+                `${watiHost}${path}?${qTo}`,
+              ];
+            })();
+
+            const parseOkBody = async (res) => {
+              const ct = res.headers.get('content-type') || '';
+              if (/application\/json/i.test(ct)) {
+                try { return await res.json(); } catch { return {}; }
+              }
+              let text = '';
+              try { text = await res.text(); } catch { text = ''; }
+              if (!text) return {};
+              try { return JSON.parse(text); } catch { return { rawText: text }; }
+            };
+
+            const parseErrBody = async (res, requestUrl) => {
+              let body = null;
+              try { body = await res.json(); } catch {
+                try { body = await res.text(); } catch { body = res.statusText; }
+              }
+              const msg = (typeof body === 'string') ? body : (body && (body.error || body.message || body.info)) ? String(body.error || body.message || body.info) : '';
+              throw new Error(JSON.stringify({ status: res.status, url: requestUrl, body, message: msg || undefined }));
+            };
+
+            for (const uploadUrl of uploadCandidates) {
+              try {
+                const makeForm = () => {
+                  const fd = new FormData();
+                  fd.append(formFileField, blob, fileName);
+                  // Try providing caption in form body as well.
+                  if (safeCaption) fd.append(captionParam, safeCaption);
+                  return fd;
+                };
+
+                const res = await fetch(uploadUrl, {
+                  method: 'POST',
+                  headers: { Authorization: `Bearer ${this.apiKey}` },
+                  body: makeForm(),
+                });
+
+                if (!res.ok) {
+                  await parseErrBody(res, uploadUrl);
+                }
+
+                const okBody = await parseOkBody(res);
+                const messageId = extractMessageId(okBody);
+                this.emit('sentImage', {
+                  chatId: normalizedChatId,
+                  imageUrl: link,
+                  caption: safeCaption,
+                  ts: Date.now(),
+                  messageId,
+                  status: 'sent',
+                  mode: 'wati-media-upload'
+                });
+                return { success: true, messageId, mode: 'wati-media-upload' };
+              } catch (e) {
+                lastErr = e;
+              }
+            }
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+
+        // If WATI media fails, fallback to text so the user still receives something.
+        console.error('[WhatsAppBusiness] WATI sendImage media failed; falling back to text', {
+          err: lastErr && lastErr.message ? lastErr.message : String(lastErr || '')
+        });
+        const textFallback = [safeCaption, link].filter(Boolean).join('\n');
+        const resp = await this.sendMessage(normalizedChatId, textFallback, { previewUrl: options.previewUrl });
+        this.emit('sentImage', {
+          chatId: normalizedChatId,
+          imageUrl: link,
+          caption: safeCaption,
+          ts: Date.now(),
+          status: 'sent',
+          mode: 'wati-text-fallback-after-error'
+        });
+        return { ...resp, mode: 'wati-text-fallback-after-error' };
       }
 
       // Meta Graph API (Cloud API)
@@ -433,7 +572,29 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         throw new Error(JSON.stringify({ status: response.status, body: errorBody }));
       }
 
-      return await response.json();
+      // Success responses are usually JSON, but some endpoints may return empty or plain text.
+      const contentType = response.headers.get('content-type') || '';
+      if (/application\/json/i.test(contentType)) {
+        try {
+          return await response.json();
+        } catch {
+          return {};
+        }
+      }
+
+      let text = '';
+      try {
+        text = await response.text();
+      } catch {
+        text = '';
+      }
+
+      if (!text) return {};
+      try {
+        return JSON.parse(text);
+      } catch {
+        return { rawText: text };
+      }
     } catch (err) {
       throw err;
     }
