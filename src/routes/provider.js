@@ -513,9 +513,10 @@ module.exports = function (provider) {
   function buildOtherCostsBesidesSemesterAnswer() {
     return (
       'Selain biaya per semester, ada biaya lain seperti:\n' +
+      '- Pendaftaran\n' +
       '- DPP\n' +
-      '- Jas almamater\n' +
-      '- GMTI'
+      '- Jas almamater & topi\n' +
+      '- Kaos, tas, GMTI'
     );
   }
 
@@ -1024,8 +1025,8 @@ module.exports = function (provider) {
       lines.push(`Rincian biaya untuk Prodi ${p}:`);
       if (table.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(table.pendaftaran)}`);
       if (table.dpp) lines.push(`- DPP: ${formatRupiah(table.dpp)}`);
-      if (table.atribut1) lines.push(`- Jas almamater: ${formatRupiah(table.atribut1)}`);
-      if (table.atribut2) lines.push(`- Kaos: ${formatRupiah(table.atribut2)}`);
+      if (table.atribut1) lines.push(`- Jas almamater & topi: ${formatRupiah(table.atribut1)}`);
+      if (table.atribut2) lines.push(`- Kaos, tas, GMTI: ${formatRupiah(table.atribut2)}`);
       if (table.totalAwalMasuk) lines.push(`Total biaya awal masuk (butir 1–4): ${formatRupiah(table.totalAwalMasuk)}`);
       if (table.semester) lines.push(`- Biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}`);
       lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
