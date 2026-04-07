@@ -3345,6 +3345,18 @@ module.exports = function (provider) {
         return label ? `${label}: ${url}` : String(url);
       });
 
+      // Pattern 3: Bare image URL in text (common admin mistake: storing only the URL).
+      // Example: https://your-domain.com/media/file.jpg
+      // Only auto-send if it's a https URL and looks like an image extension.
+      cleaned = cleaned.replace(
+        /(^|\s)(https?:\/\/[^\s)\]>"]+\.(?:jpe?g|png|gif|webp)(?:\?[^\s)\]>"]*)?)(?=\s|$)/gi,
+        (m, leadingWs, url) => {
+          const ok = OUTBOUND_IMAGES_ENABLED && images.length < MAX_OUTBOUND_IMAGES && pushImage(url, '');
+          if (ok) return leadingWs || '';
+          return m;
+        }
+      );
+
       // Normalize whitespace after removals
       cleaned = cleaned
         .replace(/\r\n/g, '\n')
