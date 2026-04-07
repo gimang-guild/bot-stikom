@@ -22,6 +22,9 @@ Dokumen ini menyatukan langkah deploy yang paling “langsung jalan” untuk:
 
 ## 1) Install & Build (di server)
 
+Catatan penting: Admin UI adalah **Next.js static export** (`admin-ui/out`).
+Jadi setiap kali Anda melakukan `git pull` (update code), Anda perlu **rebuild Admin UI** supaya tampilan terbaru muncul.
+
 ```bash
 # di folder project
 npm ci --omit=dev
