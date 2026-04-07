@@ -48,6 +48,49 @@ function firstNonEmptyString(...values) {
   return null;
 }
 
+function firstDefined(...values) {
+  for (const v of values) {
+    if (v !== undefined && v !== null) return v;
+  }
+  return null;
+}
+
+function parseTimestampMs(value) {
+  try {
+    if (value === undefined || value === null) return null;
+
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return null;
+      return value < 1e12 ? value * 1000 : value;
+    }
+
+    if (value instanceof Date) {
+      const t = value.getTime();
+      return Number.isNaN(t) ? null : t;
+    }
+
+    if (typeof value === 'string') {
+      const s = value.trim();
+      if (!s) return null;
+
+      // Numeric string (unix seconds or ms)
+      if (/^[0-9]+$/.test(s)) {
+        const n = Number(s);
+        if (!Number.isNaN(n) && Number.isFinite(n)) {
+          return n < 1e12 ? n * 1000 : n;
+        }
+      }
+
+      // ISO / RFC date string
+      const d = Date.parse(s);
+      if (!Number.isNaN(d)) return d;
+    }
+  } catch (e) {
+    // ignore
+  }
+  return null;
+}
+
 function safeObjectKeys(value) {
   try {
     if (!value || typeof value !== 'object') return [];
@@ -137,8 +180,53 @@ function extractPhoneAndText(body) {
     body?.messages?.[0]?.body
   ) || '';
 
-  const messageId = firstNonEmptyString(body?.whatsappMessageId, body?.id, body?.messageId, body?.data?.id, body?.data?.messageId);
-  const ts = body?.created || body?.timestamp || body?.ts || body?.data?.created || body?.data?.timestamp || body?.data?.ts || null;
+  // Prefer the stable WhatsApp message id when present.
+  const whatsappMessageId = firstNonEmptyString(
+    body?.whatsappMessageId,
+    body?.data?.whatsappMessageId,
+    body?.message?.whatsappMessageId,
+    body?.data?.message?.whatsappMessageId,
+    body?.messages?.[0]?.whatsappMessageId,
+    body?.data?.messages?.[0]?.whatsappMessageId
+  );
+
+  // Fallback ids (may be event ids per delivery).
+  const eventId = firstNonEmptyString(
+    body?.messageId,
+    body?.id,
+    body?.data?.messageId,
+    body?.data?.id,
+    body?.message?.id,
+    body?.data?.message?.id,
+    body?.messages?.[0]?.id,
+    body?.data?.messages?.[0]?.id
+  );
+
+  const messageId = whatsappMessageId || eventId || null;
+
+  const tsRaw = firstDefined(
+    body?.created,
+    body?.createdAt,
+    body?.timestamp,
+    body?.ts,
+    body?.time,
+    body?.messageTimestamp,
+    body?.data?.created,
+    body?.data?.createdAt,
+    body?.data?.timestamp,
+    body?.data?.ts,
+    body?.data?.time,
+    body?.data?.messageTimestamp,
+    body?.message?.created,
+    body?.message?.createdAt,
+    body?.message?.timestamp,
+    body?.message?.ts,
+    body?.data?.message?.created,
+    body?.data?.message?.createdAt,
+    body?.data?.message?.timestamp,
+    body?.data?.message?.ts
+  );
+  const ts = parseTimestampMs(tsRaw);
 
   // Normalize phone to digits-only and prefer E.164-like format without '+'
   // WATI sendSessionMessage commonly expects something like 62812xxxxxxx.
@@ -148,7 +236,7 @@ function extractPhoneAndText(body) {
     else if (phoneNorm.startsWith('8')) phoneNorm = '62' + phoneNorm;
   }
 
-  return { phone: phoneNorm, text, messageId, ts };
+  return { phone: phoneNorm, text, messageId, whatsappMessageId, eventId, ts };
 }
 
 // Simple WATI webhook
@@ -206,7 +294,7 @@ async function watiWebhookHandler(req, res) {
   try {
     const body = req.body || {};
 
-    const { phone, text, messageId, ts } = extractPhoneAndText(body);
+    const { phone, text, messageId, whatsappMessageId, eventId, ts } = extractPhoneAndText(body);
 
     const debugPayload = String(process.env.WATI_LOG_PAYLOAD || '').toLowerCase() === 'true';
     const safePath = redactWebhookUrl(req.originalUrl);
@@ -223,6 +311,9 @@ async function watiWebhookHandler(req, res) {
       hasPhone: Boolean(phone),
       hasText: Boolean(String(text || '').trim()),
       messageId: messageId || null,
+      whatsappMessageId: whatsappMessageId || null,
+      eventId: eventId || null,
+      ts: ts || null,
       phoneLast4: phone ? String(phone).slice(-4) : null
     })));
 
@@ -286,6 +377,8 @@ async function watiWebhookHandler(req, res) {
         chatId: phone,
         text,
         messageId,
+        whatsappMessageId,
+        watiEventId: eventId,
         ts
       }, {
         timeout: Number.isFinite(timeoutMs) ? timeoutMs : 60000,

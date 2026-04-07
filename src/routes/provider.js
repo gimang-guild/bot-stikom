@@ -3529,18 +3529,38 @@ module.exports = function (provider) {
   router.post('/webhook', providerWebhookAuth, async (req, res) => {
     const chatId = req.body.chatId;
     let text = req.body.text;
-    const messageIdRaw = req.body.messageId || req.body.whatsappMessageId || req.body.id || null;
+    // Prefer stable WhatsApp message ids when present.
+    const messageIdRaw = req.body.whatsappMessageId || req.body.messageId || req.body.id || null;
     const messageId = messageIdRaw ? String(messageIdRaw) : null;
     // Parse inbound timestamp early so dedupe can use it (webhook retries often keep original ts).
     const inboundTsRaw = req.body.ts || req.body.timestamp || req.body.messageTimestamp || null;
-    let inboundTs = null;
-    if (typeof inboundTsRaw === 'number') inboundTs = inboundTsRaw;
-    if (typeof inboundTsRaw === 'string' && inboundTsRaw.trim()) {
-      const parsed = Number(inboundTsRaw);
-      if (!Number.isNaN(parsed)) inboundTs = parsed;
-    }
-    // Normalize seconds -> ms if it looks like unix seconds
-    if (inboundTs && inboundTs < 1e12) inboundTs = inboundTs * 1000;
+    const parseInboundTsMs = (raw) => {
+      try {
+        if (raw === null || raw === undefined) return null;
+        if (typeof raw === 'number') {
+          if (!Number.isFinite(raw)) return null;
+          return raw < 1e12 ? raw * 1000 : raw;
+        }
+        if (raw instanceof Date) {
+          const t = raw.getTime();
+          return Number.isNaN(t) ? null : t;
+        }
+        if (typeof raw === 'string') {
+          const s = raw.trim();
+          if (!s) return null;
+          const asNum = Number(s);
+          if (!Number.isNaN(asNum) && Number.isFinite(asNum)) {
+            return asNum < 1e12 ? asNum * 1000 : asNum;
+          }
+          const asDate = Date.parse(s);
+          if (!Number.isNaN(asDate)) return asDate;
+        }
+      } catch {
+        // ignore
+      }
+      return null;
+    };
+    const inboundTs = parseInboundTsMs(inboundTsRaw);
 
     console.log('[ProviderRoute] POST /provider/webhook received', { chatId, text, messageId, inboundTs });
     if (!chatId || typeof text === 'undefined') return res.status(400).send({ error: 'chatId and text required' });
@@ -3550,9 +3570,10 @@ module.exports = function (provider) {
       return res.send({ ok: true, deduped: true });
     }
 
-    // If no messageId (or unstable), dedup by same text.
-    // Prefer inboundTs if present (stable across retries), otherwise fall back to a short arrival-time window.
-    if (!messageId && INBOUND_TEXT_WINDOW_MS > 0) {
+    // Dedupe by same text as a safety net, even if a messageId is provided.
+    // Some upstreams include per-delivery ids that change across retries.
+    // Prefer inboundTs if present (stable across retries), otherwise fall back to an arrival-time window.
+    if (INBOUND_TEXT_WINDOW_MS > 0) {
       const prev = lastInboundByChat.get(chatId);
       const nowMs = Date.now();
       const norm = normalizeTextForDedup(text);
@@ -3561,7 +3582,7 @@ module.exports = function (provider) {
       if (inboundTs) {
         const key = `${chatId}|${inboundTs}|${norm}`;
         if (hasSeenInboundKey(key)) {
-          console.log('[ProviderRoute] Duplicate inbound ignored via key cache (no messageId)', { chatId });
+          console.log('[ProviderRoute] Duplicate inbound ignored via key cache', { chatId });
           return res.send({ ok: true, deduped: true, reason: 'key_cache' });
         }
         // Reserve immediately (before any awaits) to prevent races.
