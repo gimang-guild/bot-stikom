@@ -124,6 +124,9 @@ describe('Message examples (real WA phrasing)', () => {
     if (/\bjadwal\b/i.test(msg) && /\b(gelombang|gel\.?|gbg)\b/i.test(msg)) {
       expect(joined).toMatch(/Jadwal\s+Gelombang/i);
       expect(rag.query).not.toHaveBeenCalled();
+    } else if (/(biaya|uang|\brp\b)/i.test(msg) && /\b(pendaftaran|daftar|registrasi)\b/i.test(msg)) {
+      expect(joined).toMatch(/Biaya\s+pendaftaran/i);
+      expect(rag.query).not.toHaveBeenCalled();
     } else {
       expect(joined).toContain('MAIN_ANSWER');
       expect(rag.query).toHaveBeenCalled();
@@ -160,7 +163,7 @@ describe('Message examples (real WA phrasing)', () => {
     'dokumen yang dibutuhin apa aja?',
     'kontak pmb dong',
     'nomor wa pmb brp?'
-  ])('common question "%s" -> welcome + RAG answer', async (msg) => {
+  ])('common question "%s" -> welcome + answer', async (msg) => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
 
@@ -179,8 +182,16 @@ describe('Message examples (real WA phrasing)', () => {
     const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
     expect(sentTexts.length).toBeGreaterThanOrEqual(2);
     expect(sentTexts[0]).toBe('WELCOME_MENU');
-    expect(sentTexts.join('\n')).toContain(`RAG_ANSWER: ${msg}`);
-    expect(rag.query).toHaveBeenCalled();
+
+    const joined = sentTexts.join('\n');
+    const isRegistrationFeeQuestion = /(biaya|uang|\brp\b)/i.test(msg) && /\b(pendaftaran|daftar|registrasi)\b/i.test(msg);
+    if (isRegistrationFeeQuestion) {
+      expect(joined).toMatch(/Biaya\s+pendaftaran/i);
+      expect(rag.query).not.toHaveBeenCalled();
+    } else {
+      expect(joined).toContain(`RAG_ANSWER: ${msg}`);
+      expect(rag.query).toHaveBeenCalled();
+    }
   });
 
   test.each([

@@ -908,7 +908,9 @@ describe('Provider webhook', () => {
     const sentTexts = provider.sendMessage.mock.calls.map((c) => String(c[1] || ''));
     expect(sentTexts.length).toBeGreaterThanOrEqual(2);
     expect(sentTexts[0]).toContain('WELCOME_FIRST');
-    expect(sentTexts.join('\n')).toContain('MAIN_ANSWER');
+    // Fee basics are answered deterministically from bundled index.
+    expect(sentTexts.join('\n')).toMatch(/Biaya\s+pendaftaran/i);
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test('program code in cost question uses fast fee path ("biaya pendaftaran si" => Sistem Informasi)', async () => {
@@ -1756,31 +1758,57 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
-  test('short pendaftaran answer does not append extra offer', async () => {
+  test('pendaftaran answer offers the full fee breakdown (YA/TIDAK)', async () => {
     process.env.ENABLE_RAG = 'true';
-
-    const chatId = 'user-fee-offer';
-
-    prisma.session.findUnique.mockResolvedValueOnce({ chatId, state: 'root', data: { lastProgramHint: 'Teknologi Informasi' } });
-    prisma.chat.findUnique.mockResolvedValueOnce({ chatId, status: 'BOT', lastSeenAt: new Date().toISOString() });
-    prisma.chat.upsert.mockResolvedValueOnce({ chatId, lastSeenAt: new Date().toISOString() });
-
     prisma.trainingData.count.mockResolvedValueOnce(1);
 
     const rag = require('../src/engine/ragEngine');
-    rag.query.mockResolvedValueOnce({
-      success: true,
-      answer: 'Untuk Prodi Teknologi Informasi, biaya pendaftaran: Rp 500.000 (dibayar saat daftar).'
-    });
+    rag.query.mockClear();
+
+    const chatId = 'user-fee-offer';
 
     await request(app)
       .post('/provider/webhook')
       .send({ chatId, text: 'berapa biaya pendaftaran prodi TI?' })
       .expect(200);
 
+    expect(rag.query).not.toHaveBeenCalled();
+
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sentText.toLowerCase()).toContain('biaya pendaftaran');
-    expect(sentText.toLowerCase()).not.toContain('apakah ingin detail rincian biayanya');
+    expect(sentText).toMatch(/biaya\s+pendaftaran/i);
+    expect(sentText).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
+
+    const sess = sessionStore.get(chatId);
+    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeTruthy();
+  });
+
+  test('pendaftaran question without explicit prodi does not mention a prodi; still offers breakdown', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'user-fee-pendaftaran-noprodi';
+
+    // Simulate prior context storing a program, but user does NOT mention it in this question.
+    sessionStore.set(chatId, { chatId, state: 'root', data: { lastProgramHint: 'Sistem Komputer' } });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya pendaftaran di stikom?' })
+      .expect(200);
+
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Biaya\s+pendaftaran\s*:/i);
+    expect(sentText).not.toMatch(/Prodi\s+Sistem\s+Komputer/i);
+    expect(sentText).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
+
+    const sess = sessionStore.get(chatId);
+    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeTruthy();
+    expect(sess.data.pendingFeeBreakdownOffer.program).toBe('Sistem Komputer');
   });
 
   test('total pembayaran request computes from last bot breakdown (butir 1–4 + extras)', async () => {

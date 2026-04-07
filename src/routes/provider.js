@@ -910,27 +910,51 @@ module.exports = function (provider) {
     }
   }
 
-  function buildFastFeeAnswer(program, choice, feeBasics) {
-    if (!program || !choice || !feeBasics) return null;
+  function buildFastFeeAnswer(program, choice, feeBasics, opts) {
+    if (!choice || !feeBasics) return null;
 
-    const p = String(program);
-    const isS1Group = /sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital/i.test(p);
-    const isSk = /sistem\s+komputer/i.test(p);
-    const table = isSk ? feeBasics.sk : (isS1Group ? feeBasics.s1 : null);
-    if (!table) return null;
+    const options = (opts && typeof opts === 'object') ? opts : {};
+    const showProgramLabel = options.showProgramLabel !== false;
+
+    const p = program ? String(program) : '';
+    const isS1Group = p ? /sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital/i.test(p) : false;
+    const isSk = p ? /sistem\s+komputer/i.test(p) : false;
+    const table = (isSk || isS1Group)
+      ? (isSk ? feeBasics.sk : feeBasics.s1)
+      : null;
+
+    const getUniform = (key) => {
+      const s1v = feeBasics && feeBasics.s1 ? feeBasics.s1[key] : null;
+      const skv = feeBasics && feeBasics.sk ? feeBasics.sk[key] : null;
+      if (s1v && skv) return s1v === skv ? s1v : null;
+      return s1v || skv || null;
+    };
+
+    const pick = (key) => {
+      const fromTable = table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : null;
+      if (fromTable) return fromTable;
+      return getUniform(key);
+    };
 
     const lines = [];
 
     if (choice === 'pendaftaran') {
-      if (!table.pendaftaran) return null;
-      lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(table.pendaftaran)} (dibayar saat daftar).`);
+      const amt = pick('pendaftaran');
+      if (!amt) return null;
+      if (showProgramLabel && p && table) lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
+      else lines.push(`Biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
     } else if (choice === 'dpp') {
-      if (!table.dpp) return null;
-      lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(table.dpp)}.`);
+      const amt = pick('dpp');
+      if (!amt) return null;
+      if (showProgramLabel && p && table) lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
+      else lines.push(`Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
     } else if (choice === 'semester') {
-      if (!table.semester) return null;
-      lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(table.semester)}.`);
+      const amt = pick('semester');
+      if (!amt) return null;
+      if (showProgramLabel && p && table) lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(amt)}.`);
+      else lines.push(`Biaya pendidikan per semester (UKT): ${formatRupiah(amt)}.`);
     } else if (choice === 'breakdown') {
+      if (!p || !table) return null;
       const any = table.pendaftaran || table.dpp || table.atribut1 || table.atribut2 || table.semester;
       if (!any) return null;
       lines.push(`Rincian biaya untuk Prodi ${p}:`);
@@ -7095,7 +7119,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               // After answering UKT-only, offer the user to request the full breakdown.
               // Do NOT offer when the original question already asks for rincian/detail/lengkap.
               const shouldOfferFeeBreakdown =
-                inferredFeeChoice === 'semester' &&
+                (inferredFeeChoice === 'semester' || inferredFeeChoice === 'pendaftaran' || inferredFeeChoice === 'dpp') &&
                 !/\b(rincian|detail|lengkap|komponen)\b/i.test(pendingQuestion || '');
 
               // Persist lastProgramHint and clear pending flag.
@@ -7502,14 +7526,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         try {
           const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(text);
           const feeChoice = parseFeeDetailChoice(trimmed);
-          const programFast = extractProgramHint(text) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+          const programFromText = extractProgramHint(text);
+          const programFromSession = (sessionData && sessionData.lastProgramHint) ? String(sessionData.lastProgramHint) : null;
+          const programFast = programFromText || programFromSession;
+          const showProgramLabel = !!programFromText;
 
-          if (!mentionsDiscountOrWave && feeChoice && programFast && HAS_BUNDLED_RAG_INDEX) {
+          if (!mentionsDiscountOrWave && feeChoice && HAS_BUNDLED_RAG_INDEX) {
             const feeBasics = extractFeeBasicsFromBundledIndex();
-            const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics);
+            const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
             if (fast) {
               const shouldOfferFeeBreakdown =
-                feeChoice === 'semester' &&
+                (feeChoice === 'semester' || feeChoice === 'pendaftaran' || feeChoice === 'dpp') &&
                 !/\b(rincian|detail|lengkap|komponen)\b/i.test(text);
 
               // Persist a short-lived pending flag so the next reply (YA/TIDAK)
@@ -7518,11 +7545,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 try {
                   const currentState = session ? session.state : 'root';
                   const prevData = sessionData || {};
-                  const newData = {
-                    ...prevData,
-                    lastProgramHint: programFast,
-                    pendingFeeBreakdownOffer: { ts: new Date().toISOString(), program: programFast }
-                  };
+                  const newData = { ...prevData };
+                  if (programFast) newData.lastProgramHint = programFast;
+                  newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFast || null };
                   await prisma.session.upsert({
                     where: { chatId },
                     create: { chatId, state: currentState, data: newData },
@@ -7533,9 +7558,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 }
               }
 
+              const offerProgramLabel = showProgramLabel ? programFast : null;
               const out =
                 String(maybeAppendCostDetailOffer(text, fast) || '').trim() +
-                (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(programFast) : '');
+                (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(offerProgramLabel) : '');
               await sendBotMessage(chatId, out.trim());
               return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice, offerBreakdown: shouldOfferFeeBreakdown });
             }
