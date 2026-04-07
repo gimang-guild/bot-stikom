@@ -251,6 +251,7 @@ export default function KeywordPage() {
                   value={formResponse}
                   onChange={(e) => setFormResponse(e.target.value)}
                   placeholder="Tulis balasan bot (boleh multi-baris)…"
+                  className="!field-sizing-fixed max-h-60 overflow-y-auto"
                   rows={5}
                 />
                 <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2">
