@@ -1974,6 +1974,10 @@ module.exports = function (provider) {
     // If the user is clearly in an active STIKOM flow/menu, don't block.
     const sd = (sessionData && typeof sessionData === 'object') ? sessionData : {};
     if (sd.numericMenuActive) return false;
+    if (sd.nonMarketingMenuActive) return false;
+    if (sd.pendingNonMarketingDeptContact) return false;
+    if (sd.nonMarketingMenuShownAt) return false;
+    if (sd.lastNonMarketingMenuSelection) return false;
     if (sd.pendingMenuCost) return false;
     if (sd.pendingPmbMenu) return false;
     if (sd.registrationFlow) return false;
@@ -2325,10 +2329,11 @@ module.exports = function (provider) {
   };
 
   const NON_MARKETING_DEPARTMENT_CONTACT_PHONES = {
-    1: '0812-0000-0001',
-    2: '0812-0000-0002',
-    3: '0812-0000-0003',
-    4: '0812-0000-0004'
+    // Defaults are dummy values. Override in production via env vars.
+    1: (process.env.NON_MARKETING_CONTACT_AKADEMIK || '0812-0000-0001').toString().trim(),
+    2: (process.env.NON_MARKETING_CONTACT_KEUANGAN || '0812-0000-0002').toString().trim(),
+    3: (process.env.NON_MARKETING_CONTACT_INTERNASIONAL || '0812-0000-0003').toString().trim(),
+    4: (process.env.NON_MARKETING_CONTACT_KERJASAMA || '0812-0000-0004').toString().trim()
   };
 
   function truncateForNonMarketingPrompt(rawText, maxLen = 140) {
@@ -2342,13 +2347,20 @@ module.exports = function (provider) {
     const t = String(rawText || '').toLowerCase();
     if (!t.trim()) return null;
 
+    // If user explicitly asks for a department contact, try to infer the specific dept.
+    // This helps short commands like: "kontak akademik" / "nomor keuangan".
+    if (/(kontak|nomor)\s*(?:admin\s*)?(akademik|kemahasiswaan)\b/i.test(t)) return 1;
+    if (/(kontak|nomor)\s*(?:admin\s*)?keuangan\b/i.test(t)) return 2;
+    if (/(kontak|nomor)\s*(?:admin\s*)?(internasional|international)\b/i.test(t)) return 3;
+    if (/(kontak|nomor)\s*(?:admin\s*)?(kerja\s*sama|kerjasama|inkubator|partnership|mitra)\b/i.test(t)) return 4;
+
     // Bantuan / Kontak Admin
     if (/(bantuan|kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t)) {
       return 5;
     }
 
     // Akademik & Kemahasiswaan
-    if (/(perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
+    if (/(\bakademik\b|perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
       return 1;
     }
 
@@ -2399,13 +2411,13 @@ module.exports = function (provider) {
   }
 
   function buildNonMarketingAdminContactsMessage() {
-    // NOTE: Dummy numbers only. Replace with real contacts when deploying.
+    // NOTE: Defaults are dummy. Configure real numbers via env vars.
     return (
-      'Berikut kontak admin (dummy):\n\n' +
-      '- Akademik & Kemahasiswaan: 0812-0000-0001\n' +
-      '- Keuangan: 0812-0000-0002\n' +
-      '- Program Internasional: 0812-0000-0003\n' +
-      '- Kerjasama & Inkubator Bisnis: 0812-0000-0004\n\n' +
+      'Berikut kontak admin:\n\n' +
+      `- Akademik & Kemahasiswaan: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[1] || '-'}\n` +
+      `- Keuangan: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[2] || '-'}\n` +
+      `- Program Internasional: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[3] || '-'}\n` +
+      `- Kerjasama & Inkubator Bisnis: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[4] || '-'}\n\n` +
       'Silakan chat nomor yang sesuai ya.'
     );
   }
@@ -2470,6 +2482,20 @@ module.exports = function (provider) {
     const t = String(rawText || '').trim();
     if (!t) return false;
     return /(kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service|(kontak|nomor)\s*(akademik|keuangan|internasional|kerja\s*sama|kerjasama))/i.test(t);
+  }
+
+  function looksLikeNonMarketingMenuOpenRequest(rawText) {
+    const t = String(rawText || '').trim().toLowerCase().replace(/\s{2,}/g, ' ');
+    if (!t) return false;
+
+    // Open the non-PMB/non-marketing department menu.
+    if (/^(menu\s*)?(non\s*-?\s*pmb|selain\s+pmb|non\s*-?\s*marketing|non\s*-?\s*promosi)$/i.test(t)) return true;
+
+    // Explicit menu requests per department.
+    if (/^menu\s+(akademik|kemahasiswaan|keuangan|internasional|kerja\s*sama|kerjasama|inkubator|bantuan|kontak\s*admin)\b/i.test(t)) return true;
+    if (/^layanan\s+(akademik|kemahasiswaan|keuangan|internasional|kerja\s*sama|kerjasama|inkubator)\b/i.test(t)) return true;
+
+    return false;
   }
 
   function resolveWelcomeMenuLabel(sessionData, welcomeSettingValue, selection) {
@@ -6152,12 +6178,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         menuFresh
       ) {
         // Clear the menu flag so future numbers aren't hijacked.
+        // If user picks a department (1-4), persist a pending offer so short replies
+        // (YA/TIDAK) can immediately return the right contact.
         try {
           const currentState = session ? session.state : 'root';
           const clearedData = { ...(sessionData || {}) };
           delete clearedData.nonMarketingMenuActive;
           delete clearedData.nonMarketingMenuShownAt;
           clearedData.lastNonMarketingMenuSelection = selection;
+
+          // Reset any previous pending offer (we will set it again for selections 1-4).
+          delete clearedData.pendingNonMarketingDeptContact;
+
+          if (selection >= 1 && selection <= 4) {
+            clearedData.pendingNonMarketingDeptContact = {
+              ts: now.toISOString(),
+              selection,
+              questionText: ''
+            };
+          }
 
           await prisma.session.upsert({
             where: { chatId },
@@ -6173,12 +6212,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           return res.send({ ok: true, source: 'non_marketing_menu', selection });
         }
 
-        const label = NON_MARKETING_MENU_OPTIONS[selection] || `opsi ${selection}`;
-        await sendBotMessage(
-          chatId,
-          `Baik, Anda memilih: ${label}.\n` +
-            'Silakan tulis pertanyaan kamu terkait topik ini, atau pilih 5 untuk Bantuan / Kontak Admin.'
-        );
+        await sendBotMessage(chatId, buildNonMarketingDepartmentOfferMessage({ questionText: '', inferredSelection: selection }));
         return res.send({ ok: true, source: 'non_marketing_menu', selection });
       }
     } catch (e) {
@@ -6754,6 +6788,38 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       const selection = getNumericMenuSelection(text);
       // Only prompt on non-numeric messages (avoid interfering with menu selections).
       if (!selection) {
+        // Explicit request to open the non-PMB menu.
+        if (looksLikeNonMarketingMenuOpenRequest(text)) {
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = { ...(sessionData || {}) };
+
+            // Clear any pending yes/no so short replies won't be hijacked.
+            delete newData.pendingNonMarketingDeptContact;
+
+            // Clear welcome numeric-menu context to avoid hijacking 1-5 selections.
+            delete newData.numericMenuActive;
+            delete newData.numericMenuShownAt;
+
+            newData.handoverOffered = false;
+            newData.unansweredCount = 0;
+
+            newData.nonMarketingMenuActive = true;
+            newData.nonMarketingMenuShownAt = now.toISOString();
+
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist nonMarketingMenuActive (open request)');
+          }
+
+          await sendBotMessage(chatId, buildNonMarketingMenuMessage({}));
+          return res.send({ ok: true, source: 'non_marketing_menu_open' });
+        }
+
         const inferredSelection = inferNonMarketingDepartmentSelection(text);
 
         // If user directly asks for admin contact (not PMB-specific), return the most relevant contact.
