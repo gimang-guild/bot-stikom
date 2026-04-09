@@ -1,6 +1,20 @@
 const prisma = require('../db');
 const logger = require('../logger');
 
+const DEFAULT_QUESTIONS_RECAP_CACHE_MS = 300000; // 5 minutes
+const MAX_QUESTIONS_RECAP_CACHE_ENTRIES = 10;
+
+// In-memory cache for expensive recap computation.
+// Process-local (fine for current PM2 config: instances=1).
+const questionsRecapCache = new Map();
+
+function getQuestionsRecapCacheMs() {
+  const raw = process.env.ANALYTICS_QUESTIONS_RECAP_CACHE_MS || process.env.ANALYTICS_RECAP_CACHE_MS;
+  const n = parseInt(String(raw || ''), 10);
+  if (Number.isFinite(n) && n >= 0) return n;
+  return DEFAULT_QUESTIONS_RECAP_CACHE_MS;
+}
+
 // Analytics Engine - track retention, cohort analysis, engagement metrics
 class AnalyticsEngine {
   static normalizeQuestion(text) {
@@ -84,13 +98,82 @@ class AnalyticsEngine {
   // Global recap of frequently asked user questions (across all sessions).
   // NOTE: this is limited by how many messages are retained in Session.data.messages.
   static async getGlobalQuestionRecap(opts = {}) {
+    const limitSessionsRaw = typeof opts.limitSessions === 'number' ? opts.limitSessions : 5000;
+    const topRaw = typeof opts.top === 'number' ? opts.top : 12;
+
+    const limitSessions = Math.min(Math.max(Math.trunc(limitSessionsRaw) || 5000, 1), 20000);
+    const top = Math.min(Math.max(Math.trunc(topRaw) || 12, 1), 50);
+
+    const cacheMs = getQuestionsRecapCacheMs();
+    const cacheKey = `${limitSessions}:${top}`;
+    const now = Date.now();
+
+    if (cacheMs > 0) {
+      const cached = questionsRecapCache.get(cacheKey);
+      if (cached && cached.value && now < cached.expiresAt) {
+        return cached.value;
+      }
+
+      // Stale-while-revalidate: return stale immediately, refresh in background.
+      if (cached && cached.value && now >= cached.expiresAt) {
+        if (!cached.refreshing) {
+          cached.refreshing = this._computeGlobalQuestionRecap({ limitSessions, top })
+            .then((val) => {
+              cached.value = val;
+              cached.expiresAt = Date.now() + cacheMs;
+              return val;
+            })
+            .catch((err) => {
+              logger.error({ err: err && err.message ? err.message : String(err) }, '[Analytics] getGlobalQuestionRecap refresh error');
+              return cached.value;
+            })
+            .finally(() => {
+              cached.refreshing = null;
+            });
+        }
+        return cached.value;
+      }
+
+      if (cached && cached.refreshing) {
+        return cached.refreshing;
+      }
+    }
+
+    const computePromise = this._computeGlobalQuestionRecap({ limitSessions, top });
+    if (cacheMs > 0) {
+      const entry = {
+        value: null,
+        expiresAt: 0,
+        refreshing: computePromise
+      };
+      questionsRecapCache.set(cacheKey, entry);
+      while (questionsRecapCache.size > MAX_QUESTIONS_RECAP_CACHE_ENTRIES) {
+        const oldestKey = questionsRecapCache.keys().next().value;
+        if (!oldestKey) break;
+        questionsRecapCache.delete(oldestKey);
+      }
+
+      try {
+        const val = await computePromise;
+        entry.value = val;
+        entry.expiresAt = Date.now() + cacheMs;
+        entry.refreshing = null;
+        return val;
+      } catch (err) {
+        entry.refreshing = null;
+        logger.error({ err: err && err.message ? err.message : String(err) }, '[Analytics] getGlobalQuestionRecap error');
+        const fallback = { sessionsScanned: 0, totalUserMessages: 0, includedUserMessages: 0, uniqueQuestions: 0, top: [], byDivision: {} };
+        entry.value = fallback;
+        entry.expiresAt = Date.now() + cacheMs;
+        return fallback;
+      }
+    }
+
+    return computePromise;
+  }
+
+  static async _computeGlobalQuestionRecap({ limitSessions, top }) {
     try {
-      const limitSessionsRaw = typeof opts.limitSessions === 'number' ? opts.limitSessions : 5000;
-      const topRaw = typeof opts.top === 'number' ? opts.top : 12;
-
-      const limitSessions = Math.min(Math.max(Math.trunc(limitSessionsRaw) || 5000, 1), 20000);
-      const top = Math.min(Math.max(Math.trunc(topRaw) || 12, 1), 50);
-
       const sessions = await prisma.session.findMany({
         orderBy: { updatedAt: 'desc' },
         take: limitSessions,
@@ -105,9 +188,37 @@ class AnalyticsEngine {
       for (const s of (sessions || [])) {
         const data = s && s.data ? s.data : {};
         const messages = Array.isArray(data.messages) ? data.messages : [];
+
+        // Cheap total user message count for reporting.
+        for (const m of messages) {
+          if (m && m.direction === 'user') totalUserMessages += 1;
+        }
+
+        const questionCounts = (data && typeof data === 'object' && data.questionCounts && typeof data.questionCounts === 'object')
+          ? data.questionCounts
+          : null;
+
+        // Fast path: aggregate per-session rollups if present.
+        if (questionCounts) {
+          for (const [q, cRaw] of Object.entries(questionCounts || {})) {
+            const question = String(q || '').trim();
+            const count = Number(cRaw || 0);
+            if (!question || !Number.isFinite(count) || count <= 0) continue;
+
+            includedUserMessages += count;
+            counts.set(question, (counts.get(question) || 0) + count);
+
+            const div = this.categorizeDivision(question);
+            if (!byDivisionCounts.has(div)) byDivisionCounts.set(div, new Map());
+            const dMap = byDivisionCounts.get(div);
+            dMap.set(question, (dMap.get(question) || 0) + count);
+          }
+          continue;
+        }
+
+        // Legacy fallback: scan message log if rollup not available.
         for (const m of messages) {
           if (!m || m.direction !== 'user') continue;
-          totalUserMessages += 1;
           const raw = (m.message || '').toString().trim();
           if (!raw) continue;
           if (!this.shouldIncludeUserMessageForRecap(raw)) continue;

@@ -88,7 +88,7 @@ export default function DashboardPage() {
   useEffect(() => {
     let cancelled = false
 
-    async function load() {
+    async function loadCore() {
       try {
         setStatsError(null)
         setRecentChatsError(null)
@@ -98,7 +98,6 @@ export default function DashboardPage() {
           adminFetchJson<EngagementSummary>('/admin/analytics/engagement'),
           adminFetchJson<HandoverRate>('/admin/analytics/handover'),
           adminFetchJson<ChatListItem[]>('/admin/chats?limit=10'),
-          adminFetchJson<QuestionsRecap>('/admin/analytics/questions-recap?top=10'),
         ])
 
         if (cancelled) return
@@ -107,7 +106,6 @@ export default function DashboardPage() {
         const engagementRes = results[1].status === 'fulfilled' ? results[1].value : null
         const handoverRes = results[2].status === 'fulfilled' ? results[2].value : null
         const chatsRes = results[3].status === 'fulfilled' ? results[3].value : null
-        const recapRes = results[4].status === 'fulfilled' ? results[4].value : null
 
         if (statsRes) {
           setStats(statsRes)
@@ -134,13 +132,24 @@ export default function DashboardPage() {
           setRecentChatsError(msg)
           setRecentChats([])
         }
-        if (recapRes) setQuestionsRecap(recapRes)
       } catch {
         // Keep the UI stable if API/token is not available.
       }
     }
 
-    load()
+    async function loadRecap() {
+      try {
+        const recapRes = await adminFetchJson<QuestionsRecap>('/admin/analytics/questions-recap?top=10')
+        if (cancelled) return
+        if (recapRes) setQuestionsRecap(recapRes)
+      } catch {
+        // ignore
+      }
+    }
+
+    loadCore()
+    // Do not block core dashboard render on recap computation.
+    void Promise.resolve().then(() => loadRecap())
     return () => {
       cancelled = true
     }

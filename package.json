@@ -35,6 +35,7 @@
     "adm-zip": "^0.5.10",
     "axios": "^1.13.6",
     "bcrypt": "^6.0.0",
+    "compression": "^1.8.1",
     "cors": "^2.8.5",
     "dotenv": "^17.2.4",
     "eventemitter3": "^5.0.0",
