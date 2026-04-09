@@ -2574,6 +2574,51 @@ describe('Provider webhook', () => {
     expect(payload.update.data.unansweredCount).toBe(0);
   });
 
+  test('typing "menu" resets session and re-sends welcome_message (preferred)', async () => {
+    const chatId = 'user-menu-reset';
+
+    // Seed an in-progress session so we can verify pending flags are cleared.
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root.2',
+      data: {
+        pendingMenuCost: true,
+        registrationFlow: { stage: 'choose_program', degree: 'S1', startedAt: new Date().toISOString() },
+        lastProgramHint: 'Teknologi Informasi',
+        handoverOffered: true,
+        handoverOfferedAt: new Date().toISOString(),
+        unansweredCount: 2,
+        numericMenuActive: true,
+        numericMenuShownAt: new Date().toISOString(),
+      }
+    });
+
+    prisma.setting.findUnique.mockImplementation(async ({ where }) => {
+      if (where && where.key === 'welcome_message') return { key: 'welcome_message', value: 'WELCOME_MENU' };
+      return null;
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'menu' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('menu_reset_welcome');
+
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(provider.sendMessage).toHaveBeenCalledWith(chatId, 'WELCOME_MENU');
+
+    const persisted = sessionStore.get(chatId);
+    expect(persisted).toBeTruthy();
+    expect(persisted.state).toBe('root');
+    expect(persisted.data.pendingMenuCost).toBeUndefined();
+    expect(persisted.data.registrationFlow).toBeUndefined();
+    expect(persisted.data.lastProgramHint).toBeUndefined();
+    expect(persisted.data.handoverOffered).toBe(false);
+    expect(persisted.data.unansweredCount).toBe(0);
+  });
+
   test('greeting + question is not hijacked by welcome-only', async () => {
     prisma.setting.findUnique
       .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })

@@ -4434,14 +4434,7 @@ module.exports = function (provider) {
           update: { lastSeenAt: now }
         });
 
-        // Prefer FSM menu (DB-driven).
-        const fsmReply = await handleFSM(chatId, trimmedReset);
-        if (fsmReply) {
-          await sendBotMessage(chatId, fsmReply);
-          return res.send({ ok: true, source: 'menu_reset_fsm' });
-        }
-
-        // Fallback: show welcome_message if available.
+        // Preferred: show welcome_message if available (so "menu" returns to the exact main menu copy).
         const welcomeSetting = await prisma.setting.findUnique({ where: { key: 'welcome_message' } }).catch(() => null);
         const welcomeValue = welcomeSetting && welcomeSetting.value ? String(welcomeSetting.value || '').trim() : '';
         if (welcomeValue) {
@@ -4461,6 +4454,13 @@ module.exports = function (provider) {
 
           await sendBotMessage(chatId, welcomeValue);
           return res.send({ ok: true, source: 'menu_reset_welcome' });
+        }
+
+        // Fallback: show FSM menu (DB-driven) when welcome_message is not configured.
+        const fsmReply = await handleFSM(chatId, trimmedReset);
+        if (fsmReply) {
+          await sendBotMessage(chatId, fsmReply);
+          return res.send({ ok: true, source: 'menu_reset_fsm' });
         }
 
         await sendBotMessage(chatId, 'Siap, kak. Silakan tulis pertanyaan kamu seputar ITB STIKOM Bali ya.');
