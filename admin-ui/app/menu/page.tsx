@@ -306,7 +306,7 @@ export default function MenuPage() {
             </DialogHeader>
 
             <ScrollArea className="flex-1 min-h-0 pr-4">
-              <div className="space-y-4">
+              <div className="space-y-4 pb-6">
                 <div className="space-y-2">
                   <Label htmlFor="menu-parent">Parent</Label>
                   <Select value={formParentId} onValueChange={setFormParentId}>
@@ -371,7 +371,7 @@ export default function MenuPage() {
               </div>
             </ScrollArea>
 
-            <DialogFooter>
+            <DialogFooter className="relative z-10 bg-background pt-2">
               <Button variant="outline" onClick={() => setAddOpen(false)} disabled={saving}>
                 Cancel
               </Button>
@@ -398,7 +398,7 @@ export default function MenuPage() {
           </DialogHeader>
 
           <ScrollArea className="flex-1 min-h-0 pr-4">
-            <div className="space-y-4">
+            <div className="space-y-4 pb-6">
               <div className="space-y-2">
                 <Label htmlFor="edit-menu-parent">Parent</Label>
                 <Select value={editParentId} onValueChange={setEditParentId}>
@@ -456,7 +456,7 @@ export default function MenuPage() {
             </div>
           </ScrollArea>
 
-          <DialogFooter>
+          <DialogFooter className="relative z-10 bg-background pt-2">
             <Button variant="outline" onClick={() => setEditOpen(false)} disabled={saving}>
               Cancel
             </Button>
