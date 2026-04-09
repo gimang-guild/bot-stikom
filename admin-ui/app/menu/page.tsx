@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import {
   Select,
@@ -41,6 +42,17 @@ type MenuRow = {
   parentId: string | null
   submenu: number
   status: 'active'
+}
+
+function menuLabelFromText(text: string) {
+  const raw = String(text || '').replace(/\r\n/g, '\n')
+  const firstNonEmpty = raw
+    .split('\n')
+    .map((l) => String(l || '').trim())
+    .find((l) => !!l) || ''
+  const compact = firstNonEmpty.replace(/\s{2,}/g, ' ').trim()
+  if (!compact) return '(empty)'
+  return compact.length > 80 ? compact.slice(0, 79) + '…' : compact
 }
 
 export default function MenuPage() {
@@ -247,7 +259,7 @@ export default function MenuPage() {
 
     return topLevel.map((it) => ({
       id: it.id,
-      title: it.text,
+      title: menuLabelFromText(it.text),
       key: it.key,
       order: it.order || 0,
       parentId: it.parentId ?? null,
@@ -261,7 +273,7 @@ export default function MenuPage() {
     list.sort((a, b) => {
       const byOrder = (a.order || 0) - (b.order || 0)
       if (byOrder !== 0) return byOrder
-      return String(a.text || '').localeCompare(String(b.text || ''))
+      return menuLabelFromText(a.text).localeCompare(menuLabelFromText(b.text))
     })
     return list
   }, [items])
@@ -303,7 +315,7 @@ export default function MenuPage() {
                     <SelectItem value="__root__">Top-level (tanpa parent)</SelectItem>
                     {parentOptions.map((it) => (
                       <SelectItem key={it.id} value={it.id}>
-                        {it.text} ({it.key})
+                        {menuLabelFromText(it.text)} ({it.key})
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -326,11 +338,12 @@ export default function MenuPage() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="menu-text">Text</Label>
-                <Input
+                <Textarea
                   id="menu-text"
                   value={formText}
                   onChange={(e) => setFormText(e.target.value)}
                   placeholder="Teks balasan/menu yang akan dikirim bot"
+                  rows={6}
                 />
               </div>
               <div className="space-y-2">
@@ -393,7 +406,7 @@ export default function MenuPage() {
                     .filter((it) => it.id !== editingId)
                     .map((it) => (
                       <SelectItem key={it.id} value={it.id}>
-                        {it.text} ({it.key})
+                        {menuLabelFromText(it.text)} ({it.key})
                       </SelectItem>
                     ))}
                 </SelectContent>
@@ -411,10 +424,11 @@ export default function MenuPage() {
 
             <div className="space-y-2">
               <Label htmlFor="edit-menu-text">Text</Label>
-              <Input
+              <Textarea
                 id="edit-menu-text"
                 value={editText}
                 onChange={(e) => setEditText(e.target.value)}
+                rows={8}
               />
             </div>
 
