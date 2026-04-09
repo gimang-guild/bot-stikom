@@ -23,6 +23,7 @@ jest.mock('../src/db', () => ({
     upsert: jest.fn().mockResolvedValue({})
   },
   menuItem: {
+    findFirst: jest.fn().mockResolvedValue(null),
     findMany: jest.fn().mockResolvedValue([])
   }
 }));
@@ -3347,6 +3348,51 @@ describe('Provider webhook', () => {
     expect(msg).toMatch(/Bisnis Digital/i);
     expect(msg).toMatch(/Sistem Komputer/i);
     expect(rag.query).not.toHaveBeenCalled();
+  });
+
+  test('welcome numeric selection prefers DB menuItem root.<digit> when available', async () => {
+    const nowIso = new Date().toISOString();
+
+    // Simulate that a welcome numeric menu was just shown.
+    prisma.session.findUnique.mockResolvedValueOnce({
+      chatId: 'user-db-menu',
+      state: 'root',
+      data: {
+        numericMenuActive: true,
+        numericMenuShownAt: nowIso,
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Silakan pilih menu berikut atau ketik pertanyaan kamu:\n' +
+              '1) Informasi PMB\n' +
+              '2) Biaya & Beasiswa\n' +
+              '3) Cara Daftar\n' +
+              '4) Jadwal Pendaftaran\n' +
+              '5) Kontak Admin PMB',
+            at: nowIso
+          }
+        ]
+      }
+    });
+
+    prisma.menuItem.findFirst.mockResolvedValueOnce({
+      id: 'm-db-2',
+      key: 'root.2',
+      text: 'DB_MENU_ROOT_2_TEXT'
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user-db-menu', text: '2' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('menu_db');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    const sent = String(provider.sendMessage.mock.calls[0][1] || '');
+    // Outgoing text may be sanitized for WhatsApp formatting (e.g., underscores removed).
+    expect(sent.replace(/_/g, '')).toContain('DBMENUROOT2TEXT');
   });
 
   test('menu 3 follow-up: program reply returns semester fee and clears pendingMenuCost', async () => {

@@ -6290,6 +6290,35 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           return res.send({ ok: true, source: 'numeric_menu', selection });
         }
 
+        // If DB-driven menu items exist (admin panel / Menu page), prefer them over the legacy
+        // hardcoded numeric menu mapping. This fixes cases where the user set `root.2` etc.
+        // but the reply still comes from the built-in numeric menu handler.
+        try {
+          if (prisma && prisma.menuItem && typeof prisma.menuItem.findFirst === 'function') {
+            const dbKey = `root.${selection}`;
+            const dbMenu = await prisma.menuItem.findFirst({ where: { key: dbKey } }).catch(() => null);
+            const dbText = dbMenu && Object.prototype.hasOwnProperty.call(dbMenu, 'text') ? String(dbMenu.text || '') : '';
+
+            if (dbText.trim()) {
+              // Update session state without wiping Session.data.
+              try {
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: dbKey },
+                  update: { state: dbKey }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist DB menu state');
+              }
+
+              await sendBotMessage(chatId, dbText);
+              return res.send({ ok: true, source: 'menu_db', selection, key: dbKey });
+            }
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] DB menu override failed');
+        }
+
         // Dynamic routing based on the actual welcome menu option text.
         // This prevents mismatches when welcome_message numbering is customized.
         const welcomeLabel = resolveWelcomeMenuLabel(sessionData, welcomeSetting && welcomeSetting.value ? welcomeSetting.value : '', selection);
