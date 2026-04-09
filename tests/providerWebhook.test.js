@@ -1591,6 +1591,52 @@ describe('Provider webhook', () => {
     expect(calledWith.toLowerCase()).toContain('gelombang i');
   });
 
+  test('alumni SMK TI discount question is answered deterministically (no fallback)', async () => {
+    // RAG is mocked to no-answer in this test suite, so this must be deterministic.
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = 'user-alumni-discount';
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'apakah ada potongan untuk alumni smk ti?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('alumni_smk_discount_fast');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toContain('potongan biaya pendaftaran');
+    expect(sentText.toLowerCase()).toContain('gelombang');
+    expect(sentText.toLowerCase()).toContain('alumni');
+    expect(sentText.toLowerCase()).not.toContain('maaf kak, saya belum bisa menjawab');
+  });
+
+  test('must-pay phrasing with SI + gelombang 2B computes total (not clarify-wave)', async () => {
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = 'user-must-pay';
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({
+        chatId,
+        text: 'saya dari smk ti ingin mendaftar prodi si gelombang 2 b jadi berapa saya harus bayar?'
+      })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('deterministic_total_must_pay');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
+    expect(sentText).toMatch(/Gelombang\s+II/i);
+    expect(sentText).toMatch(/Total\s+awal\s+masuk\s+setelah\s+potongan/i);
+    // With bundled index: base 16.000.000, gelombang II discount 200.000, alumni extra 50.000.
+    expect(sentText).toContain('Rp 15.750.000');
+    expect(sentText).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
+  });
+
   test('choose program + specific question: skips mini-menu and answers via anchored RAG', async () => {
     process.env.ENABLE_RAG = 'true';
 

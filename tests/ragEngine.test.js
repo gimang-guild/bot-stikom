@@ -189,6 +189,12 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).toMatch(/Anda ingin informasi apa/i);
   });
 
+  test('must-pay phrasing counts as intent (does not trigger clarify-wave menu)', async () => {
+    const res = await query('gelombang 2 b jadi berapa saya harus bayar?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).not.toBe('rag-clarify-wave');
+  });
+
   test('schedule for roman-only wave is grouped and deduped (no repeated IV A/B/C blocks)', async () => {
     const res = await query('jadwal gelombang 4');
     expect(res && res.success).toBe(true);

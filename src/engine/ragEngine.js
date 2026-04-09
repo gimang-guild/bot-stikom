@@ -2796,7 +2796,7 @@ async function query(question, topK = 3, options = null) {
 
       const mentionsWave = qLower.includes('gelombang');
       const mentionsIntent =
-        /(jadwal|testing|test\b|pengumuman|registrasi|daftar\s+ulang|registrasi\s+ulang|pendaftaran|tanggal\s+pendaftaran|sampai\s+kapan|deadline|penutupan|batas\s+waktu|potongan|diskon|biaya|dpp)/i.test(qLower);
+        /(jadwal|testing|test\b|pengumuman|registrasi|daftar\s+ulang|registrasi\s+ulang|pendaftaran|tanggal\s+pendaftaran|sampai\s+kapan|deadline|penutupan|batas\s+waktu|potongan|diskon|biaya|dpp|bayar|dibayar|pembayaran|total|hitung|itung|jumlahkan|kalkulasi)/i.test(qLower);
 
       if (mentionsWave && !mentionsIntent) {
         const waveMatch = /gelombang\s*(khusus|[0-9]+|[ivx]+)(\s*[a-c])?/i.exec(currentQ);
