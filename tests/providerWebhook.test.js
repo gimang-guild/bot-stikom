@@ -2082,8 +2082,13 @@ describe('Provider webhook', () => {
     expect(res2.body.source).toBe('fee_breakdown_offer_need_program');
 
     const sent2 = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sent2).toMatch(/prodi\s+apa/i);
+    expect(sent2).toMatch(/(prodi|program)\s+apa/i);
     expect(sent2).toMatch(/SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
+    expect(sent2).toMatch(/\bD3\b/i);
+    expect(sent2).toMatch(/\bS2\b/i);
+    expect(sent2).toMatch(/\bUTB\b/i);
+    expect(sent2).toMatch(/\bDNUI\b/i);
+    expect(sent2).toMatch(/\bHELP\b/i);
   });
 
   test('breakdown request with explicit SK overrides prior TI hint (answers SK)', async () => {
@@ -2149,8 +2154,13 @@ describe('Provider webhook', () => {
     expect(res2.body.source).toBe('fee_breakdown_offer_need_program');
 
     sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sent).toMatch(/prodi\s+apa/i);
+    expect(sent).toMatch(/(prodi|program)\s+apa/i);
     expect(sent).toMatch(/SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
+    expect(sent).toMatch(/\bD3\b/i);
+    expect(sent).toMatch(/\bS2\b/i);
+    expect(sent).toMatch(/\bUTB\b/i);
+    expect(sent).toMatch(/\bDNUI\b/i);
+    expect(sent).toMatch(/\bHELP\b/i);
 
     // 3) Pick the program code; must answer breakdown deterministically.
     provider.sendMessage.mockClear();

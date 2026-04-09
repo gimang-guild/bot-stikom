@@ -5782,7 +5782,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         try {
           const lastBot = await getLastBotMessage(sessionData, chatId);
           if (lastBot) {
-            breakdownPromptOk = /(rincian\s+(biaya\s+)?lengkap|biaya\s+lengkap|balas\s*:\s*si\s*\/\s*ti\s*\/\s*bd\s*\/\s*sk)/i.test(String(lastBot));
+            breakdownPromptOk = /(rincian\s+(biaya\s+)?lengkap|biaya\s+lengkap|balas\s*:.*\b(si|ti|bd|sk|d3|s2|utb|dnui|help)\b)/i.test(String(lastBot));
           }
         } catch (e) {
           breakdownPromptOk = true;
@@ -5810,7 +5810,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           // IMPORTANT: do not auto-pick a program from session context here.
           // If the user didn't specify a program when accepting the offer, ask them to choose.
           const programHint =
-            extractProgramHint(trimmed) ||
+            extractSpecificProgramHint(trimmed) ||
             parseS1ProgramChoice(trimmed) ||
             (pending && pending.program ? String(pending.program) : null) ||
             null;
@@ -5837,7 +5837,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const accepts =
             isShortAffirmation(trimmed) ||
             isShortContinueRequest(trimmed) ||
-            !!extractProgramHint(trimmed) ||
+            !!extractSpecificProgramHint(trimmed) ||
             !!parseS1ProgramChoice(trimmed);
 
           if (accepts) {
@@ -5860,8 +5860,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
               await sendBotMessage(
                 chatId,
-                'Siap, kak. Kakak mau rincian biaya lengkap untuk prodi apa?\n' +
-                  'Balas: SI / TI / BD / SK.'
+                'Siap, kak. Kakak mau rincian biaya lengkap untuk program apa?\n' +
+                  'Balas: SI / TI / BD / SK (S1), atau D3, atau S2.\n' +
+                  'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
               );
               return res.send({ ok: true, source: 'fee_breakdown_offer_need_program' });
             }
