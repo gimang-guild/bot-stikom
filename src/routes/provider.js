@@ -623,6 +623,8 @@ module.exports = function (provider) {
   let cachedFeeBasicsMtimeMs = 0;
   let cachedS1PendaftaranDiscounts = null;
   let cachedS1PendaftaranDiscountsMtimeMs = 0;
+  let cachedBundledIndexCorpus = null;
+  let cachedBundledIndexCorpusMtimeMs = 0;
   let cachedCampusLocations = null;
   let cachedCampusLocationsMtimeMs = 0;
   let cachedAdmissionCalendar = null;
@@ -919,6 +921,37 @@ module.exports = function (provider) {
     return n;
   }
 
+  function getBundledIndexCorpus() {
+    try {
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+      if (cachedBundledIndexCorpus && cachedBundledIndexCorpusMtimeMs === mtimeMs) return cachedBundledIndexCorpus;
+
+      const raw = fs.readFileSync(p, 'utf-8');
+      if (!raw || raw.length < 1000) return null;
+
+      let corpus = null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          corpus = parsed
+            .map((x) => (x && typeof x.chunk === 'string') ? x.chunk : '')
+            .filter(Boolean)
+            .join('\n\n');
+        }
+      } catch (e) {
+        corpus = null;
+      }
+
+      cachedBundledIndexCorpus = corpus || raw.replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+      cachedBundledIndexCorpusMtimeMs = mtimeMs;
+      return cachedBundledIndexCorpus;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function extractFeeBasicsFromSection(sectionText) {
     const section = String(sectionText || '').replace(/\\n/g, '\n').replace(/\s{2,}/g, ' ').trim();
     if (!section) return null;
@@ -967,6 +1000,142 @@ module.exports = function (provider) {
     return { pendaftaran, dpp, atribut1, atribut2, semester, totalAwalMasuk };
   }
 
+  function extractS2FeeBasicsFromSection(sectionText) {
+    const section = String(sectionText || '').replace(/\\n/g, '\n').replace(/\s{2,}/g, ' ').trim();
+    if (!section) return null;
+
+    const grab = (res, parseOpts = null) => {
+      for (const re of res) {
+        const m = re.exec(section);
+        if (m && m[1]) {
+          const n = parseCompactRupiahNumber(m[1], parseOpts);
+          if (n) return n;
+        }
+      }
+      return null;
+    };
+
+    const pendaftaran = grab([
+      /\b1\s*\.\s*Pendaftaran\s*([0-9][0-9.]{0,20})/i,
+      /\bPendaftaran\s*([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 5_000_000 });
+
+    const semester = grab([
+      /\b2\s*\.\s*(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i,
+      /(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i
+    ], { min: 1_000_000, max: 50_000_000 });
+
+    const lunas2Tahun = grab([
+      /Lunas\s+Selama\s+2\s*Tahun\s*[-—]*\s*([0-9][0-9.]{0,20})/i,
+      /Selama\s+2\s*Tahun\s*[-—]*\s*([0-9][0-9.]{0,20})/i
+    ], { min: 5_000_000, max: 250_000_000 });
+
+    if (!pendaftaran && !semester && !lunas2Tahun) return null;
+    return { pendaftaran, semester, lunas2Tahun };
+  }
+
+  function extractD3FeeBasicsFromSection(sectionText) {
+    const section = String(sectionText || '').replace(/\\n/g, '\n').replace(/\s{2,}/g, ' ').trim();
+    if (!section) return null;
+
+    const grab = (res, parseOpts = null) => {
+      for (const re of res) {
+        const m = re.exec(section);
+        if (m && m[1]) {
+          const n = parseCompactRupiahNumber(m[1], parseOpts);
+          if (n) return n;
+        }
+      }
+      return null;
+    };
+
+    const pendaftaran = grab([
+      /\b1\s*\.\s*Pendaftaran\s*([0-9][0-9.]{0,20})/i,
+      /\bPendaftaran\s*([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 5_000_000 });
+
+    const registrasi = grab([
+      /\b2\s*\.\s*Biaya\s*Registrasi[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
+      /Biaya\s*Registrasi[^0-9]{0,80}([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 50_000_000 });
+
+    const semester = grab([
+      /\b3\s*\.\s*(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i,
+      /(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 50_000_000 });
+
+    const pengalamanInternasional = grab([/\bInternasio[a-z]*\s*([0-9][0-9.]{0,20})/i], { min: 100_000, max: 50_000_000 });
+    const pengalamanNasional = grab([/\bNasional\s*([0-9][0-9.]{0,20})/i], { min: 100_000, max: 50_000_000 });
+    const pengalamanLokal = grab([/\bLokal\s*([0-9][0-9.]{0,20})/i], { min: 100_000, max: 50_000_000 });
+
+    const pengalamanIndustri = (pengalamanInternasional || pengalamanNasional || pengalamanLokal)
+      ? {
+        internasional: pengalamanInternasional,
+        nasional: pengalamanNasional,
+        lokal: pengalamanLokal
+      }
+      : null;
+
+    if (!pendaftaran && !registrasi && !semester && !pengalamanIndustri) return null;
+    return { pendaftaran, registrasi, semester, pengalamanIndustri };
+  }
+
+  function extractDualDegreeIntlFeeBasicsFromSection(sectionText, opts = null) {
+    const section = String(sectionText || '').replace(/\\n/g, '\n').replace(/\s{2,}/g, ' ').trim();
+    if (!section) return null;
+
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const language = String(o.language || '').toLowerCase(); // 'inggris' | 'mandarin'
+    const languageLabel = language === 'mandarin' ? 'Bahasa Mandarin' : 'Bahasa Inggris';
+
+    const grab = (res, parseOpts = null) => {
+      for (const re of res) {
+        const m = re.exec(section);
+        if (m && m[1]) {
+          const n = parseCompactRupiahNumber(m[1], parseOpts);
+          if (n) return n;
+        }
+      }
+      return null;
+    };
+
+    const pendaftaran = grab([
+      /\b1\s*\.\s*Pendaftaran\s*([0-9][0-9.]{0,20})/i,
+      /\bPendaftaran\s*([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 50_000_000 });
+
+    const dpp = grab([
+      /\b2\s*\.\s*(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i,
+      /(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 250_000_000 });
+
+    const bahasa = grab([
+      new RegExp(`\\bBahasa\\s+${language === 'mandarin' ? 'Mandarin' : 'Inggris'}\\s*([0-9][0-9.]{0,20})`, 'i'),
+      /\bBahasa\s+(?:Inggris|Mandarin)\s*([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 100_000_000 });
+
+    // HELP table uses "Biaya Pendidikan & Ujian/Subject", DNUI uses "Biaya Pendidikan Per Semester".
+    const biayaPendidikan = grab([
+      /Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/i,
+      /Biaya\s*Pendidikan\s*&\s*Ujian\/Subject[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
+      /Biaya\s*Pendidikan[^0-9]{0,40}([0-9][0-9.]{0,20})/i
+    ], { min: 100_000, max: 250_000_000 });
+
+    const biayaPendidikanLabel = /Ujian\/Subject/i.test(section)
+      ? 'Biaya Pendidikan & Ujian/Subject'
+      : 'Biaya Pendidikan Per Semester';
+
+    if (!pendaftaran && !dpp && !biayaPendidikan && !bahasa) return null;
+    return {
+      pendaftaran,
+      dpp,
+      bahasa,
+      bahasaLabel: languageLabel,
+      biayaPendidikan,
+      biayaPendidikanLabel
+    };
+  }
+
   function extractFeeBasicsFromBundledIndex() {
     try {
       const p = path.join(__dirname, '..', 'data', 'rag_index.json');
@@ -974,11 +1143,8 @@ module.exports = function (provider) {
       const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
       if (cachedFeeBasics && cachedFeeBasicsMtimeMs === mtimeMs) return cachedFeeBasics;
 
-      const raw = fs.readFileSync(p, 'utf-8');
-      if (!raw || raw.length < 1000) return null;
-
-      // Normalize JSON-escaped newlines so markers and row regexes match reliably.
-      const norm = raw.replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+      const norm = getBundledIndexCorpus();
+      if (!norm || norm.length < 1000) return null;
 
       const takeAround = (markerRe, window = 120000) => {
         const m = markerRe.exec(norm);
@@ -1000,8 +1166,33 @@ module.exports = function (provider) {
       const skSection = takeAround(skMarker);
       const sk = skSection ? extractFeeBasicsFromSection(skSection) : null;
 
-      cachedFeeBasics = (s1 || sk)
-        ? { s1, sk }
+      // D3 / Diploma (Manajemen Informatika)
+      const d3Marker =
+        /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,2000}(?:PROGRAM\s*STUDI\s*MANAJEMEN\s*INFORMATIKA|MANAGEMENT\s*INFORMATIKA|INFORMATIC\s*DIPLOMA)/i;
+      const d3Section = takeAround(d3Marker, 160000);
+      const d3 = d3Section ? extractD3FeeBasicsFromSection(d3Section) : null;
+
+      // S2 / Pascasarjana
+      const s2Marker = /BIAYA\s*PENDIDIKAN\s*MAHASISWA\s*BARU\s*PASCASARJANA/i;
+      const s2Section = takeAround(s2Marker, 160000);
+      const s2 = s2Section ? extractS2FeeBasicsFromSection(s2Section) : null;
+
+      // Dual Degree UTB (National Class) — similar component structure to S1.
+      const utbMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:UNIVERSITAS\s*TEKNOLOGI\s*BANDUNG|\bUTB\b)/i;
+      const utbSection = takeAround(utbMarker, 160000);
+      const utb = utbSection ? extractFeeBasicsFromSection(utbSection) : null;
+
+      // Dual Degree DNUI / HELP (International Class)
+      const dnuiMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:DALIAN\s+NEUSOFT[\s\S]{0,1200}\bDNUI\b|\bDNUI\b)/i;
+      const dnuiSection = takeAround(dnuiMarker, 200000);
+      const dnui = dnuiSection ? extractDualDegreeIntlFeeBasicsFromSection(dnuiSection, { language: 'mandarin' }) : null;
+
+      const helpMarker = /DUAL\s*DEGREE[\s\S]{0,1200}HELP\s+UNIVERSITY/i;
+      const helpSection = takeAround(helpMarker, 200000);
+      const help = helpSection ? extractDualDegreeIntlFeeBasicsFromSection(helpSection, { language: 'inggris' }) : null;
+
+      cachedFeeBasics = (s1 || sk || d3 || s2 || utb || dnui || help)
+        ? { s1, sk, d3, s2, utb, dnui, help }
         : null;
       cachedFeeBasicsMtimeMs = mtimeMs;
       return cachedFeeBasics;
@@ -1156,9 +1347,18 @@ module.exports = function (provider) {
     const isD3 = p ? (/\b(d3|diploma)\b/i.test(p) || /manajemen\s+informatika/i.test(p)) : false;
     const isS1Group = p ? /sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital/i.test(p) : false;
     const isSk = p ? /sistem\s+komputer/i.test(p) : false;
-    const table = (!isDualDegree && !isS2 && !isD3 && (isSk || isS1Group))
+
+    const isUtb = isDualDegree && /\bUTB\b/i.test(p);
+    const isDnui = isDualDegree && /\bDNUI\b/i.test(p);
+    const isHelp = isDualDegree && /help\s+university/i.test(p);
+
+    const tableS1Like = (!isDualDegree && !isS2 && !isD3 && (isSk || isS1Group))
       ? (isSk ? feeBasics.sk : feeBasics.s1)
-      : null;
+      : (isUtb ? feeBasics.utb : null);
+
+    const tableS2 = isS2 ? feeBasics.s2 : null;
+    const tableD3 = isD3 ? feeBasics.d3 : null;
+    const tableDualIntl = (isDnui ? feeBasics.dnui : (isHelp ? feeBasics.help : null));
 
     const getUniform = (key) => {
       const s1v = feeBasics && feeBasics.s1 ? feeBasics.s1[key] : null;
@@ -1168,7 +1368,7 @@ module.exports = function (provider) {
     };
 
     const pick = (key) => {
-      const fromTable = table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : null;
+      const fromTable = tableS1Like && Object.prototype.hasOwnProperty.call(tableS1Like, key) ? tableS1Like[key] : null;
       if (fromTable) return fromTable;
       return getUniform(key);
     };
@@ -1176,32 +1376,80 @@ module.exports = function (provider) {
     const lines = [];
 
     if (choice === 'pendaftaran') {
-      const amt = pick('pendaftaran');
+      const amt = pick('pendaftaran') || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || (tableDualIntl && tableDualIntl.pendaftaran);
       if (!amt) return null;
-      if (showProgramLabel && p && table) lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
+      if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
+      else if (showProgramLabel && p) lines.push(`Untuk ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       else lines.push(`Biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
     } else if (choice === 'dpp') {
-      const amt = pick('dpp');
+      const amt = pick('dpp') || (tableDualIntl && tableDualIntl.dpp);
       if (!amt) return null;
-      if (showProgramLabel && p && table) lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
+      if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
+      else if (showProgramLabel && p) lines.push(`Untuk ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       else lines.push(`Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
     } else if (choice === 'semester') {
-      const amt = pick('semester');
+      const amt = pick('semester') || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan);
       if (!amt) return null;
-      if (showProgramLabel && p && table) lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(amt)}.`);
-      else lines.push(`Biaya pendidikan per semester (UKT): ${formatRupiah(amt)}.`);
+      const label = (tableDualIntl && tableDualIntl.biayaPendidikanLabel) ? tableDualIntl.biayaPendidikanLabel : 'Biaya pendidikan per semester (UKT)';
+      if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(amt)}.`);
+      else if (showProgramLabel && p) lines.push(`Untuk ${p}, ${label}: ${formatRupiah(amt)}.`);
+      else lines.push(`${label}: ${formatRupiah(amt)}.`);
     } else if (choice === 'breakdown') {
-      if (!p || !table) return null;
-      const any = table.pendaftaran || table.dpp || table.atribut1 || table.atribut2 || table.semester;
-      if (!any) return null;
-      lines.push(`Rincian biaya untuk Prodi ${p}:`);
-      if (table.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(table.pendaftaran)}`);
-      if (table.dpp) lines.push(`- DPP: ${formatRupiah(table.dpp)}`);
-      if (table.atribut1) lines.push(`- Jas almamater & topi: ${formatRupiah(table.atribut1)}`);
-      if (table.atribut2) lines.push(`- Kaos, tas, GMTI: ${formatRupiah(table.atribut2)}`);
-      if (table.totalAwalMasuk) lines.push(`Total biaya awal masuk (butir 1–4): ${formatRupiah(table.totalAwalMasuk)}`);
-      if (table.semester) lines.push(`- Biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}`);
-      lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
+      if (!p) return null;
+
+      if (tableS1Like) {
+        const any = tableS1Like.pendaftaran || tableS1Like.dpp || tableS1Like.atribut1 || tableS1Like.atribut2 || tableS1Like.semester;
+        if (!any) return null;
+        lines.push(`Rincian biaya untuk Prodi ${p}:`);
+        if (tableS1Like.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableS1Like.pendaftaran)}`);
+        if (tableS1Like.dpp) lines.push(`- DPP: ${formatRupiah(tableS1Like.dpp)}`);
+        if (tableS1Like.atribut1) lines.push(`- Jas almamater & topi: ${formatRupiah(tableS1Like.atribut1)}`);
+        if (tableS1Like.atribut2) lines.push(`- Kaos, tas, GMTI: ${formatRupiah(tableS1Like.atribut2)}`);
+        if (tableS1Like.totalAwalMasuk) lines.push(`Total biaya awal masuk (butir 1–4): ${formatRupiah(tableS1Like.totalAwalMasuk)}`);
+        if (tableS1Like.semester) lines.push(`- Biaya pendidikan per semester (UKT): ${formatRupiah(tableS1Like.semester)}`);
+        lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
+      } else if (tableS2) {
+        const any = tableS2.pendaftaran || tableS2.semester || tableS2.lunas2Tahun;
+        if (!any) return null;
+        lines.push(`Rincian biaya untuk Program ${p}:`);
+        if (tableS2.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableS2.pendaftaran)}`);
+        if (tableS2.semester) lines.push(`- Biaya pendidikan per semester: ${formatRupiah(tableS2.semester)}`);
+        if (tableS2.lunas2Tahun) lines.push(`- Opsi pembayaran lunas 2 tahun (umum): ${formatRupiah(tableS2.lunas2Tahun)}`);
+        lines.push('', 'Catatan: detail potongan/alumni dan skema cicil mengikuti ketentuan yang tercantum.');
+      } else if (tableD3) {
+        const any = tableD3.pendaftaran || tableD3.registrasi || tableD3.semester || tableD3.pengalamanIndustri;
+        if (!any) return null;
+        lines.push(`Rincian biaya untuk Program ${p}:`);
+        if (tableD3.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableD3.pendaftaran)}`);
+        if (tableD3.registrasi) lines.push(`- Biaya registrasi (Jas, Topi, GMTI): ${formatRupiah(tableD3.registrasi)}`);
+        if (tableD3.semester) lines.push(`- Biaya pendidikan per semester: ${formatRupiah(tableD3.semester)}`);
+        if (tableD3.pengalamanIndustri) {
+          if (tableD3.pengalamanIndustri.lokal) lines.push(`- Pengalaman industri (Lokal): ${formatRupiah(tableD3.pengalamanIndustri.lokal)}`);
+          if (tableD3.pengalamanIndustri.nasional) lines.push(`- Pengalaman industri (Nasional): ${formatRupiah(tableD3.pengalamanIndustri.nasional)}`);
+          if (tableD3.pengalamanIndustri.internasional) lines.push(`- Pengalaman industri (Internasional): ${formatRupiah(tableD3.pengalamanIndustri.internasional)}`);
+        }
+        lines.push('', 'Catatan: pengalaman industri adalah opsi/pilihan (jika berlaku).');
+      } else if (tableDualIntl) {
+        const any = tableDualIntl.pendaftaran || tableDualIntl.dpp || tableDualIntl.bahasa || tableDualIntl.biayaPendidikan;
+        if (!any) return null;
+        lines.push(`Rincian biaya untuk Program ${p}:`);
+        if (tableDualIntl.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableDualIntl.pendaftaran)}`);
+        if (tableDualIntl.dpp) lines.push(`- Dana Pendidikan Pokok (DPP): ${formatRupiah(tableDualIntl.dpp)}`);
+        if (tableDualIntl.bahasa) lines.push(`- ${tableDualIntl.bahasaLabel || 'Bahasa'}: ${formatRupiah(tableDualIntl.bahasa)}`);
+
+        if (tableDualIntl.pendaftaran && tableDualIntl.dpp && tableDualIntl.bahasa) {
+          const oneTime = tableDualIntl.pendaftaran + tableDualIntl.dpp + tableDualIntl.bahasa;
+          lines.push(`Total awal masuk (butir 1–3): ${formatRupiah(oneTime)}`);
+        }
+
+        if (tableDualIntl.biayaPendidikan) {
+          lines.push(`- ${tableDualIntl.biayaPendidikanLabel || 'Biaya Pendidikan'}: ${formatRupiah(tableDualIntl.biayaPendidikan)}`);
+        }
+
+        lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');
+      } else {
+        return null;
+      }
     } else if (choice === 'cicilan') {
       // Keep this on RAG because cicilan rules can be longer/varied.
       return null;
@@ -8290,7 +8538,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         try {
           const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(text);
           const feeChoice = parseFeeDetailChoice(trimmed);
-          const programFromText = extractProgramHint(text);
+          const programFromText = extractSpecificProgramHint(text);
           const programFromSession = (sessionData && sessionData.lastProgramHint) ? String(sessionData.lastProgramHint) : null;
           const programFast = programFromText || programFromSession;
           const showProgramLabel = !!programFromText;

@@ -477,12 +477,50 @@ describe('Provider webhook', () => {
     expect(res.body.ok).toBe(true);
     expect(res.body.source).not.toBe('non_marketing_dept_offer');
 
-    expect(rag.query).toHaveBeenCalledTimes(1);
-    expect(String(rag.query.mock.calls[0][0] || '')).toMatch(/Program\s+Studi:\s*Dual\s+Degree\s+HELP\s+University/i);
+    // Fee breakdown should be answered deterministically from bundled index when possible.
+    expect(res.body.source).toBe('fast_fee');
+    expect(rag.query).toHaveBeenCalledTimes(0);
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sentText).toContain('RAG HELP BREAKDOWN');
+    expect(sentText).toMatch(/HELP\s+University/i);
+    expect(sentText).toMatch(/Rincian\s+biaya/i);
+    expect(sentText).toMatch(/Rp\s*3\.000\.000/);
     expect(sentText).not.toMatch(/ranah\s*:\s*Bantuan/i);
+  });
+
+  test('explicit "HELP" fee breakdown does not fall back to previous S1 prodi (session lastProgramHint)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    // First, set lastProgramHint to S1 TI.
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-help-switch', text: 'rincian biaya prodi TI' })
+      .expect(200);
+
+    const s1 = sessionStore.get('fee-help-switch');
+    expect(s1).toBeTruthy();
+    expect(String(s1.data.lastProgramHint || '')).toMatch(/Teknologi\s+Informasi/i);
+
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-help-switch', text: 'berapa rincian biaya di help' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('fast_fee');
+    expect(rag.query).toHaveBeenCalledTimes(0);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/HELP\s+University/i);
+    expect(sentText).toMatch(/Rincian\s+biaya/i);
+    expect(sentText).not.toMatch(/Prodi\s+Teknologi\s+Informasi/i);
   });
 
   test('tuition fee prompt -> picking HELP triggers RAG anchored to Dual Degree HELP University', async () => {
