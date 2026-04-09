@@ -1808,7 +1808,53 @@ describe('Provider webhook', () => {
 
     const sess = sessionStore.get(chatId);
     expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeTruthy();
-    expect(sess.data.pendingFeeBreakdownOffer.program).toBe('Sistem Komputer');
+    expect(sess.data.pendingFeeBreakdownOffer.program).toBeNull();
+
+    // Accepting the offer must ask prodi (should NOT auto-pick from lastProgramHint).
+    provider.sendMessage.mockClear();
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'YA' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('fee_breakdown_offer_need_program');
+
+    const sent2 = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent2).toMatch(/prodi\s+apa/i);
+    expect(sent2).toMatch(/SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
+  });
+
+  test('breakdown request with explicit SK overrides prior TI hint (answers SK)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'fee-breakdown-program-override-sk';
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: { lastProgramHint: 'Teknologi Informasi' }
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa rincian biaya sk?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('fast_fee');
+    expect(res.body.choice).toBe('breakdown');
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Rincian\s+biaya\s+untuk\s+Prodi\s+Sistem\s+Komputer/i);
+    expect(sent).not.toMatch(/Teknologi\s+Informasi/i);
+
+    const persisted = sessionStore.get(chatId);
+    expect(persisted && persisted.data && persisted.data.lastProgramHint).toBe('Sistem Komputer');
   });
 
   test('breakdown offer: pendaftaran without prodi -> YA -> pick TI -> returns full breakdown (fast)', async () => {

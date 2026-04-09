@@ -479,13 +479,32 @@ module.exports = function (provider) {
     if (/(sertifikasi|yudisium|wisuda)/.test(t)) return 'graduation_fees';
 
     // Full breakdown requests: "rincian/detail/lengkap" should not collapse into UKT-only.
-    // Example: "berapa rincian biaya kuliah" -> want pendaftaran + DPP + atribut + per semester.
-    // Keep conservative: only trigger when clearly asking for a full breakdown.
-    const wantsBreakdown =
-      /\b(rincian|detail|lengkap|komponen)\b/i.test(t) &&
-      /\bbiaya\b/i.test(t) &&
-      (/(kuliah|pendidikan|awal\s*masuk|komponen)/i.test(t) || /\b(lengkap(nya)?|keseluruhan|total|semua)\b/i.test(t));
-    if (wantsBreakdown) return 'breakdown';
+    // Examples:
+    // - "berapa rincian biaya kuliah" -> want pendaftaran + DPP + atribut + per semester.
+    // - "berapa rincian biaya sk" -> treat as full breakdown for the mentioned program.
+    // Keep conservative: do NOT treat "rincian biaya pendaftaran" as full breakdown.
+    const hasBreakdownWord = /\b(rincian|detail|lengkap|komponen)\b/i.test(t);
+    const hasBiayaWord = /\bbiaya\b/i.test(t);
+    if (hasBreakdownWord && hasBiayaWord) {
+      const mentionsPendaftaran = /\b(pendaftaran|daftar|registrasi)\b/i.test(t);
+      const mentionsDpp = /\b(dpp|dana\s+pendidikan\s+pokok)\b/i.test(t);
+      const mentionsSemester = /(per\s*semester|biaya\s+semester|biaya\s+kuliah|uang\s+kuliah|biaya\s+pendidikan|ukt\b)/i.test(t);
+      const mentionsCicilan = /(cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/i.test(t);
+      const componentCount = [mentionsPendaftaran, mentionsDpp, mentionsSemester, mentionsCicilan].filter(Boolean).length;
+
+      const explicitFullContext =
+        /(kuliah|pendidikan|awal\s*masuk|komponen)/i.test(t) ||
+        /\b(keseluruhan|total|semua)\b/i.test(t);
+      const mentionsProgram = !!(extractProgramHint(t) || extractDualDegreeHint(t));
+      const isShort = t.length <= 120;
+
+      const wantsBreakdown =
+        explicitFullContext ||
+        componentCount >= 2 ||
+        (componentCount === 0 && (mentionsProgram || isShort));
+
+      if (wantsBreakdown) return 'breakdown';
+    }
 
     if (/\b(biaya|uang)\s+(pendaftaran|daftar|registrasi)\b/i.test(t)) return 'pendaftaran';
     if (/^pendaftaran[\s\?\!\.]*$/.test(t)) return 'pendaftaran';
@@ -5181,11 +5200,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // Avoid hijacking numeric welcome menu choices.
         const selection = getNumericMenuSelection(trimmed);
         if (!(selection && sessionData && sessionData.numericMenuActive)) {
+          // IMPORTANT: do not auto-pick a program from session context here.
+          // If the user didn't specify a program when accepting the offer, ask them to choose.
           const programHint =
             extractProgramHint(trimmed) ||
             parseS1ProgramChoice(trimmed) ||
             (pending && pending.program ? String(pending.program) : null) ||
-            (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+            null;
 
           if (isShortNegation(trimmed)) {
             try {
@@ -7130,8 +7151,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 const currentState = session ? session.state : 'root';
                 const prevData = sessionData || {};
                 const newData = { ...prevData };
-                if (programFast) newData.lastProgramHint = programFast;
-                newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFast || null };
+                // Only store/offer a specific prodi if the user explicitly mentioned it.
+                // Otherwise, keep offer program null so the bot asks for prodi on "YA".
+                if (programFromText) newData.lastProgramHint = programFromText;
+                newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFromText || null };
                 await prisma.session.upsert({
                   where: { chatId },
                   create: { chatId, state: currentState, data: newData },
@@ -7139,6 +7162,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 });
               } catch (e) {
                 logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (fast_fee_pre_keyword)');
+              }
+            }
+
+            // Best-effort: remember the program when the user explicitly mentioned it,
+            // even if we did not create a pending breakdown offer.
+            if (!shouldOfferFeeBreakdown && programFromText) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                if (String(prevData.lastProgramHint || '') !== String(programFromText)) {
+                  const newData = { ...prevData, lastProgramHint: programFromText };
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: newData },
+                    update: { state: currentState, data: newData }
+                  });
+                }
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint (fast_fee_pre_keyword)');
               }
             }
 
@@ -7968,8 +8010,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   const currentState = session ? session.state : 'root';
                   const prevData = sessionData || {};
                   const newData = { ...prevData };
-                  if (programFast) newData.lastProgramHint = programFast;
-                  newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFast || null };
+                  // Only store/offer a specific prodi if the user explicitly mentioned it.
+                  // Otherwise, keep offer program null so the bot asks for prodi on "YA".
+                  if (programFromText) newData.lastProgramHint = programFromText;
+                  newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFromText || null };
                   await prisma.session.upsert({
                     where: { chatId },
                     create: { chatId, state: currentState, data: newData },
@@ -7977,6 +8021,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   });
                 } catch (e) {
                   logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (fast_fee)');
+                }
+              }
+
+              // Best-effort: remember the program when the user explicitly mentioned it,
+              // even if we did not create a pending breakdown offer.
+              if (!shouldOfferFeeBreakdown && programFromText) {
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const prevData = sessionData || {};
+                  if (String(prevData.lastProgramHint || '') !== String(programFromText)) {
+                    const newData = { ...prevData, lastProgramHint: programFromText };
+                    await prisma.session.upsert({
+                      where: { chatId },
+                      create: { chatId, state: currentState, data: newData },
+                      update: { state: currentState, data: newData }
+                    });
+                  }
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint (fast_fee)');
                 }
               }
 
