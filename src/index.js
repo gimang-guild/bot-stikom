@@ -26,11 +26,25 @@ dotenv.config({
 
 // Modul inti
 const express = require('express');
-const compression = require('compression');
 const helmet = require('helmet');
 const cors = require('cors');
 const crypto = require('crypto');
 const logger = require('./logger');
+
+// Optional dependency: do not crash the whole server if not installed yet.
+// (e.g., deploy pulled code but forgot to run `npm install`)
+let compression = null;
+try {
+  // eslint-disable-next-line global-require
+  compression = require('compression');
+} catch (e) {
+  compression = null;
+  try {
+    logger.warn({ err: e && e.message ? e.message : String(e) }, '[Server] compression module not available, skipping response compression');
+  } catch (_) {
+    // ignore
+  }
+}
 
 // Telegram incident notifications + repair confirmation webhook
 const telegramRouterFactory = require('./routes/telegram');
@@ -128,7 +142,9 @@ app.use(cors({
 }));
 
 // 2.5. Compress responses (faster admin-ui static + JSON APIs)
-app.use(compression());
+if (typeof compression === 'function') {
+  app.use(compression());
+}
 
 // 3. Parse JSON body dari request SEBELUM routing
 // Capture raw body buffer for webhook signature verification
