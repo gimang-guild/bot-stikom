@@ -126,6 +126,37 @@ module.exports = function (provider) {
     return envFlag('ENABLE_RAG', envFlag('ENABLE_AI', false));
   }
 
+  // Optional: bot identity / intro on the first message.
+  // - If BOT_INTRO_MESSAGE is set, it will be sent as a prefix to welcome_message.
+  // - If BOT_INTRO_MESSAGE is empty but BOT_NAME is set, a default intro will be generated.
+  // - If neither is set, behavior remains unchanged.
+  const BOT_DISPLAY_NAME = (process.env.BOT_NAME || process.env.BOT_DISPLAY_NAME || '').toString().trim();
+  const BOT_INTRO_MESSAGE = (() => {
+    const raw = (process.env.BOT_INTRO_MESSAGE || '').toString().trim();
+    if (raw) return raw;
+    if (!BOT_DISPLAY_NAME) return '';
+    return `Halo, perkenalkan saya ${BOT_DISPLAY_NAME}, asisten dari ITB STIKOM Bali. Saya siap membantu kakak seputar PMB, biaya, prodi, jadwal, dan info kampus.`;
+  })();
+
+  function buildWelcomeMessageWithIntro(welcomeValue) {
+    const welcomeRaw = (welcomeValue === null || welcomeValue === undefined) ? '' : String(welcomeValue);
+    const welcomeTrimmed = welcomeRaw.trim();
+    const intro = String(BOT_INTRO_MESSAGE || '').trim();
+
+    if (!intro) return welcomeRaw;
+    if (!welcomeTrimmed) return intro;
+
+    // Avoid duplicating intro if the welcome message already introduces the bot.
+    const lower = welcomeTrimmed.toLowerCase();
+    const nameLower = BOT_DISPLAY_NAME ? BOT_DISPLAY_NAME.toLowerCase() : '';
+    const alreadyHasIntro =
+      /perkenalkan\s+saya/i.test(lower) ||
+      (nameLower && lower.includes(nameLower) && /(perkenalkan|asisten)/i.test(lower));
+
+    if (alreadyHasIntro) return welcomeTrimmed;
+    return `${intro}\n\n${welcomeTrimmed}`.trim();
+  }
+
   const TRAINING_STATE_CACHE_MS = (() => {
     const ms = parseInt(process.env.TRAINING_STATE_CACHE_MS || '5000', 10); // 5s default
     return Number.isFinite(ms) && ms > 0 ? ms : 5000;
@@ -4606,8 +4637,12 @@ module.exports = function (provider) {
 
     // Welcome logic: jika pertama kali chat atau sudah lewat threshold jam
     const welcomeSetting = await prisma.setting.findUnique({ where: { key: 'welcome_message' } });
+    const welcomeValue = (welcomeSetting && Object.prototype.hasOwnProperty.call(welcomeSetting, 'value'))
+      ? String(welcomeSetting.value || '')
+      : '';
+    const welcomeToSend = buildWelcomeMessageWithIntro(welcomeValue);
 
-    if (welcomeSetting) {
+    if (welcomeToSend) {
       // Persisted guard: once welcome has been sent for this chat, don't send it again.
       const welcomeAlreadySent = !!(sessionData && (sessionData.welcomeSentAt || sessionData.welcomeSent === true));
       const isGreetingRestart = isPureGreetingRestart(text);
@@ -4630,7 +4665,7 @@ module.exports = function (provider) {
         // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
         try {
           const currentState = session ? session.state : 'root';
-          const isNumericMenu = looksLikeNumericWelcomeMenu(welcomeSetting.value);
+          const isNumericMenu = looksLikeNumericWelcomeMenu(welcomeValue);
           const newData = { ...sessionData };
 
           // Reset flow-related data so user truly starts fresh.
@@ -4654,7 +4689,7 @@ module.exports = function (provider) {
           logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
         }
 
-        await sendBotMessage(chatId, welcomeSetting.value);
+        await sendBotMessage(chatId, welcomeToSend);
 
         // Greeting: stop after welcome to avoid extra replies.
         // IMPORTANT: still upsert Chat.lastSeenAt so next message isn't treated as first-time.
@@ -4676,7 +4711,7 @@ module.exports = function (provider) {
         // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
         try {
           const currentState = session ? session.state : 'root';
-          const isNumericMenu = looksLikeNumericWelcomeMenu(welcomeSetting.value);
+          const isNumericMenu = looksLikeNumericWelcomeMenu(welcomeValue);
           const newData = { ...(sessionData || {}) };
 
           // Do not reset the whole flow here; just ensure we don't force handover loops.
@@ -4697,7 +4732,7 @@ module.exports = function (provider) {
           logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
         }
 
-        await sendBotMessage(chatId, welcomeSetting.value);
+        await sendBotMessage(chatId, welcomeToSend);
       }
     }
 
