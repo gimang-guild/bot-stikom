@@ -299,13 +299,13 @@ export default function MenuPage() {
               Add Menu Item
             </Button>
           </DialogTrigger>
-          <DialogContent className="max-h-[90vh] overflow-hidden">
+          <DialogContent className="flex max-h-[90vh] flex-col overflow-hidden">
             <DialogHeader>
               <DialogTitle>Add Menu Item</DialogTitle>
               <DialogDescription>Tambahkan menu top-level baru.</DialogDescription>
             </DialogHeader>
 
-            <ScrollArea className="max-h-[65vh] pr-4">
+            <ScrollArea className="flex-1 min-h-0 pr-4">
               <div className="space-y-4">
                 <div className="space-y-2">
                   <Label htmlFor="menu-parent">Parent</Label>
@@ -390,13 +390,13 @@ export default function MenuPage() {
           setEditError(null)
         }
       }}>
-        <DialogContent className="max-h-[90vh] overflow-hidden">
+        <DialogContent className="flex max-h-[90vh] flex-col overflow-hidden">
           <DialogHeader>
             <DialogTitle>Edit Menu Item</DialogTitle>
             <DialogDescription>Ubah key/text/order/parent untuk item menu.</DialogDescription>
           </DialogHeader>
 
-          <ScrollArea className="max-h-[65vh] pr-4">
+          <ScrollArea className="flex-1 min-h-0 pr-4">
             <div className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="edit-menu-parent">Parent</Label>
