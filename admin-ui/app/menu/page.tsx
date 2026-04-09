@@ -345,6 +345,7 @@ export default function MenuPage() {
                     value={formText}
                     onChange={(e) => setFormText(e.target.value)}
                     placeholder="Teks balasan/menu yang akan dikirim bot"
+                    className="!field-sizing-fixed max-h-72 overflow-y-auto"
                     rows={6}
                   />
                 </div>
@@ -432,6 +433,7 @@ export default function MenuPage() {
                   id="edit-menu-text"
                   value={editText}
                   onChange={(e) => setEditText(e.target.value)}
+                  className="!field-sizing-fixed max-h-72 overflow-y-auto"
                   rows={8}
                 />
               </div>
