@@ -960,13 +960,9 @@ describe('Provider webhook', () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
 
-    prisma.keywordReply.findMany.mockImplementation(async ({ where }) => {
-      const mt = where && where.matchType ? String(where.matchType) : '';
-      if (mt === 'starts_with') {
-        return [{ keyword: 'promo', response: 'PROMO_REPLY', priority: 10, active: true }];
-      }
-      return [];
-    });
+    prisma.keywordReply.findMany.mockResolvedValue([
+      { keyword: 'promo', response: 'PROMO_REPLY', priority: 10, active: true, matchType: 'starts_with' }
+    ]);
 
     const rag = require('../src/engine/ragEngine');
     rag.query.mockClear();
