@@ -1085,6 +1085,17 @@ class FileParser {
         where: { id: trainingDataId },
         data: { active: false }
       });
+
+      try {
+        const { removeTrainingFromIndex } = require('./ragEngine');
+        if (typeof removeTrainingFromIndex === 'function') {
+          const purge = removeTrainingFromIndex(trainingDataId);
+          logger.info({ trainingDataId, purge }, '[FileParser] Purged deactivated training from RAG index');
+        }
+      } catch (e) {
+        logger.warn({ err: e.message, trainingDataId }, '[FileParser] Failed to purge deactivated training from RAG index');
+      }
+
       console.log(`[FileParser] Training data deactivated: ${trainingDataId}`);
       return { success: true };
     } catch (err) {

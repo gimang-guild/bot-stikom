@@ -64,6 +64,25 @@ function saveIndex(index) {
   }
 }
 
+function removeTrainingFromIndex(trainingId) {
+  const tid = String(trainingId || '').trim();
+  if (!tid) return { removed: 0, before: 0, after: 0 };
+
+  const index = loadIndex();
+  const list = Array.isArray(index) ? index : [];
+  const before = list.length;
+
+  const filtered = list.filter((it) => {
+    const itemTid = it && it.trainingId ? String(it.trainingId).trim() : '';
+    return itemTid !== tid;
+  });
+
+  const after = filtered.length;
+  const removed = before - after;
+  if (removed > 0) saveIndex(filtered);
+  return { removed, before, after };
+}
+
 function cosineSimilarity(a, b) {
   const dot = a.reduce((s, v, i) => s + v * (b[i] || 0), 0);
   const na = Math.sqrt(a.reduce((s, v) => s + v * v, 0));
@@ -2992,4 +3011,4 @@ async function query(question, topK = 3, options = null) {
   }
 }
 
-module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage };
+module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage, removeTrainingFromIndex };

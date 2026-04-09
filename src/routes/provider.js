@@ -126,6 +126,36 @@ module.exports = function (provider) {
     return envFlag('ENABLE_RAG', envFlag('ENABLE_AI', false));
   }
 
+  const TRAINING_STATE_CACHE_MS = (() => {
+    const ms = parseInt(process.env.TRAINING_STATE_CACHE_MS || '5000', 10); // 5s default
+    return Number.isFinite(ms) && ms > 0 ? ms : 5000;
+  })();
+
+  let cachedTrainingState = null; // { ts, activeCount, totalCount }
+
+  async function getTrainingStateCached() {
+    const nowMs = Date.now();
+    if (cachedTrainingState && cachedTrainingState.ts && (nowMs - cachedTrainingState.ts) <= TRAINING_STATE_CACHE_MS) {
+      return cachedTrainingState;
+    }
+
+    if (!prisma || !prisma.trainingData || typeof prisma.trainingData.count !== 'function') {
+      cachedTrainingState = { ts: nowMs, activeCount: 0, totalCount: 0 };
+      return cachedTrainingState;
+    }
+
+    const [activeCountRaw, totalCountRaw] = await Promise.all([
+      prisma.trainingData.count({ where: { active: true } }).catch(() => 0),
+      prisma.trainingData.count().catch(() => 0)
+    ]);
+
+    const activeCount = (typeof activeCountRaw === 'number' && Number.isFinite(activeCountRaw)) ? activeCountRaw : 0;
+    const totalCount = (typeof totalCountRaw === 'number' && Number.isFinite(totalCountRaw)) ? totalCountRaw : 0;
+
+    cachedTrainingState = { ts: nowMs, activeCount, totalCount };
+    return cachedTrainingState;
+  }
+
   async function getSettingValue(key) {
     try {
       const k = String(key || '').trim();
@@ -3532,8 +3562,11 @@ module.exports = function (provider) {
 
     // Try RAG first (best chance to compute from official components/totals).
     if (isRagEnabled()) {
-      const trainingCount = await prisma.trainingData.count().catch(() => 0);
-      if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+      const trainingState = await getTrainingStateCached();
+      const activeCount = (trainingState && trainingState.activeCount ? trainingState.activeCount : 0);
+      const totalCount = (trainingState && trainingState.totalCount ? trainingState.totalCount : 0);
+      const allowBundledIndex = HAS_BUNDLED_RAG_INDEX && (activeCount > 0 || totalCount === 0);
+      if (activeCount > 0 || allowBundledIndex) {
         const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
         const q =
           `Program Studi: ${programLabel}\n` +
@@ -4470,6 +4503,16 @@ module.exports = function (provider) {
       logger.warn({ err: e.message }, '[Provider] Menu reset handler failed');
     }
 
+    // Training/RAG availability (respect TrainingData.active).
+    // Rules:
+    // - If there is NO training row at all (fresh install), bundled index may be used as a fallback.
+    // - If training rows exist but all are inactive, treat training as disabled (no index fast-paths, no RAG).
+    const trainingState = await getTrainingStateCached();
+    const hasAnyTrainingData = (trainingState && trainingState.totalCount ? trainingState.totalCount : 0) > 0;
+    const hasActiveTrainingData = (trainingState && trainingState.activeCount ? trainingState.activeCount : 0) > 0;
+    const allowIndexFallbackNoDb = HAS_BUNDLED_RAG_INDEX && !hasAnyTrainingData;
+    const allowBundledIndex = HAS_BUNDLED_RAG_INDEX && (hasActiveTrainingData || !hasAnyTrainingData);
+
     // User feedback: reported wrong/incorrect answer.
     // We can't safely auto-edit code from production signals; the fastest "repair" is:
     // - notify admin via Telegram
@@ -4826,8 +4869,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           });
 
           if (isRagEnabled()) {
-            const trainingCount = await prisma.trainingData.count().catch(() => 0);
-            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+            if (hasActiveTrainingData || allowIndexFallbackNoDb) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const ragResult = await ragQueryWithEval(chatId, anchored, topK, { conversationContext: ctx.transcript || '', answerQuestion: answerQ });
               if (ragResult && ragResult.success && ragResult.answer) {
@@ -5031,7 +5073,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // This avoids the slow RAG path (timeout + generic fallback) when OpenAI/RAG is flaky.
     try {
       const trimmed = String(text || '').trim();
-      if (trimmed && HAS_BUNDLED_RAG_INDEX && looksLikeAlumniSmkTiDiscountQuestion(trimmed)) {
+      if (trimmed && allowBundledIndex && looksLikeAlumniSmkTiDiscountQuestion(trimmed)) {
         const discounts = extractS1PendaftaranDiscountsFromBundledIndex();
         if (discounts && discounts.byWave && Object.keys(discounts.byWave).length > 0) {
           const order = ['Khusus', 'I', 'II', 'III', 'IV'];
@@ -5220,8 +5262,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           // No deterministic breakdown found; fall back to anchored RAG to compute using history.
           if (isRagEnabled()) {
-            const trainingCount = await prisma.trainingData.count().catch(() => 0);
-            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+            if (hasActiveTrainingData || allowIndexFallbackNoDb) {
               const program =
                 (pending && pending.program ? String(pending.program) : null) ||
                 (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program ? String(sessionData.registrationFlow.program) : null) ||
@@ -5277,27 +5318,29 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // Special-case: user asks "jadi berapa saya harus bayar" with program + gelombang in one message.
         // Compute quickly from bundled index so we don't fall into RAG's clarify-wave menu.
         try {
-          const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(text);
-          if (det && det.message) {
-            // Clear any pending follow-up flags so future wave messages don't get misrouted.
-            if (sessionData && (sessionData.pendingTotalCost || sessionData.pendingFollowupChoice)) {
-              try {
-                const currentState = session ? session.state : 'root';
-                const clearedData = { ...sessionData };
-                delete clearedData.pendingTotalCost;
-                delete clearedData.pendingFollowupChoice;
-                await prisma.session.upsert({
-                  where: { chatId },
-                  create: { chatId, state: currentState, data: clearedData },
-                  update: { state: currentState, data: clearedData }
-                });
-              } catch (e) {
-                logger.warn({ err: e.message }, '[Provider] Failed to clear pending flags after deterministic_total_must_pay');
+          if (allowBundledIndex) {
+            const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(text);
+            if (det && det.message) {
+              // Clear any pending follow-up flags so future wave messages don't get misrouted.
+              if (sessionData && (sessionData.pendingTotalCost || sessionData.pendingFollowupChoice)) {
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const clearedData = { ...sessionData };
+                  delete clearedData.pendingTotalCost;
+                  delete clearedData.pendingFollowupChoice;
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: clearedData },
+                    update: { state: currentState, data: clearedData }
+                  });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to clear pending flags after deterministic_total_must_pay');
+                }
               }
-            }
 
-            await sendBotMessage(chatId, det.message);
-            return res.send({ ok: true, source: 'deterministic_total_must_pay', program: det.program, gelombang: det.gelombang });
+              await sendBotMessage(chatId, det.message);
+              return res.send({ ok: true, source: 'deterministic_total_must_pay', program: det.program, gelombang: det.gelombang });
+            }
           }
         } catch (e) {
           logger.warn({ err: e.message }, '[Provider] deterministic_total_must_pay handler failed');
@@ -5455,7 +5498,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               // Requirement update: "biaya pendidikan" = biaya per semester (UKT) per prodi.
               // Prefer deterministic fast-path from bundled index (to avoid slow RAG and avoid showing other components).
               try {
-                if (HAS_BUNDLED_RAG_INDEX) {
+                if (allowBundledIndex) {
                   const feeBasics = extractFeeBasicsFromBundledIndex();
                   const fast = buildFastFeeAnswer(program, 'semester', feeBasics);
                   if (fast) {
@@ -5469,8 +5512,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
               // Fallback: narrow RAG question (semester only).
               if (isRagEnabled()) {
-                const trainingCount = await prisma.trainingData.count().catch(() => 0);
-                if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                if (hasActiveTrainingData || allowIndexFallbackNoDb) {
                   const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                   const answerQ =
                     'Berapa biaya pendidikan per semester (UKT) untuk program studi ini? ' +
@@ -5613,7 +5655,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               return false;
             })();
 
-            if (wantsAllWaves && HAS_BUNDLED_RAG_INDEX) {
+            if (wantsAllWaves && allowBundledIndex) {
               const cal = extractAdmissionCalendarFromBundledIndex();
               const msg = cal ? buildAdmissionCalendarOverviewMessage(cal) : '';
               if (msg) {
@@ -5885,7 +5927,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             // Prefer deterministic breakdown from bundled index.
             try {
-              if (HAS_BUNDLED_RAG_INDEX) {
+              if (allowBundledIndex) {
                 const feeBasics = extractFeeBasicsFromBundledIndex();
                 const fast = buildFastFeeAnswer(programHint, 'breakdown', feeBasics);
                 if (fast) {
@@ -5900,8 +5942,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             // Fallback to RAG if enabled.
             try {
               if (isRagEnabled()) {
-                const trainingCount = await prisma.trainingData.count().catch(() => 0);
-                if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                if (hasActiveTrainingData || allowIndexFallbackNoDb) {
                   const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                   const answerQ =
                     'Jelaskan rincian biaya pendidikan (minimal: pendaftaran, DPP, atribut/registrasi awal, biaya per semester, dan komponen awal masuk) untuk program studi ini.';
@@ -6398,8 +6439,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           let answer = null;
           if (isRagEnabled()) {
-            const trainingCount = await prisma.trainingData.count().catch(() => 0);
-            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+            if (hasActiveTrainingData || allowIndexFallbackNoDb) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const ragResult = await ragQueryWithEval(chatId, question, topK, { answerQuestion: question, minScore: 0 });
               if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
@@ -6455,7 +6495,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (effectiveSelection === 2) {
             let answer = null;
             try {
-              if (HAS_BUNDLED_RAG_INDEX) {
+              if (allowBundledIndex) {
                 const programs = extractProgramListFromBundledIndex();
                 if (programs && programs.length) {
                   const dualDegreeLines = extractDualDegreeListFromBundledIndex();
@@ -6524,8 +6564,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           let answer = null;
           let answerSource = null;
           if (isRagEnabled()) {
-            const trainingCount = await prisma.trainingData.count().catch(() => 0);
-            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+            if (hasActiveTrainingData || allowIndexFallbackNoDb) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const ragResult = await ragQueryWithEval(chatId, menu.ragQuestion, topK, { answerQuestion: menu.ragQuestion, minScore: 0 });
               if (ragResult && ragResult.success && ragResult.answer && contextsLookRelevantForMenu(effectiveSelection, ragResult.contexts)) {
@@ -6600,9 +6639,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const mentionsSk = /(sistem\s*komputer|\bsk\b)/i.test(base);
 
             // If the model says SK is not listed (or simply omits it), double-check directly from training chunks.
-            if (isRagEnabled()) {
+            if (isRagEnabled() && (hasActiveTrainingData || allowIndexFallbackNoDb)) {
               // Prefer deterministic list from bundled index when available (stable, complete).
-              if (HAS_BUNDLED_RAG_INDEX) {
+              if (allowBundledIndex) {
                 const programs = extractProgramListFromBundledIndex();
                 if (programs && programs.length) {
                   const dualDegreeLines = extractDualDegreeListFromBundledIndex();
@@ -6625,7 +6664,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   ...(detectedS1 && detectedS1.found ? detectedS1.found.map((p) => p.label) : [])
                 ];
 
-                const dd = HAS_BUNDLED_RAG_INDEX ? extractDualDegreeListFromBundledIndex() : null;
+                const dd = allowBundledIndex ? extractDualDegreeListFromBundledIndex() : null;
                 const built = buildProgramListMessage(programsRaw, footer, dd);
                 if (built) answer = built;
               } else if (answer) {
@@ -6994,7 +7033,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               const programFast = programFromText || program;
               const showProgramLabel = !!programFromText;
 
-              if (!mentionsDiscountOrWave && HAS_BUNDLED_RAG_INDEX && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester')) {
+              if (!mentionsDiscountOrWave && allowBundledIndex && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester')) {
                 const feeBasics = extractFeeBasicsFromBundledIndex();
                 const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
                 if (fast) {
@@ -7041,23 +7080,20 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
 
             // For pendaftaran/DPP/semester/cicilan, answer via anchored RAG.
-            if (isRagEnabled()) {
-              const trainingCount = await prisma.trainingData.count().catch(() => 0);
-              if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
-                const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
-                const topicLabel = feeChoice === 'pendaftaran'
-                  ? 'biaya pendaftaran'
-                  : feeChoice === 'dpp'
-                    ? 'DPP'
-                    : feeChoice === 'semester'
-                      ? 'biaya per semester'
-                      : 'skema cicilan/pembayaran';
-                const q = `Program Studi: ${program}\nJelaskan ${topicLabel} yang tertulis di dokumen (sebutkan nominal dan ketentuan terkait jika ada).`;
-                const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
-                if (ragResult && ragResult.success && ragResult.answer) {
-                  await sendBotMessage(chatId, ragResult.answer);
-                  return res.send({ ok: true, source: 'registration_followup_fee_detail_rag', choice: feeChoice, degree: 'S1', program });
-                }
+            if (isRagEnabled() && (hasActiveTrainingData || allowIndexFallbackNoDb)) {
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              const topicLabel = feeChoice === 'pendaftaran'
+                ? 'biaya pendaftaran'
+                : feeChoice === 'dpp'
+                  ? 'DPP'
+                  : feeChoice === 'semester'
+                    ? 'biaya per semester'
+                    : 'skema cicilan/pembayaran';
+              const q = `Program Studi: ${program}\nJelaskan ${topicLabel} yang tertulis di dokumen (sebutkan nominal dan ketentuan terkait jika ada).`;
+              const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
+              if (ragResult && ragResult.success && ragResult.answer) {
+                await sendBotMessage(chatId, ragResult.answer);
+                return res.send({ ok: true, source: 'registration_followup_fee_detail_rag', choice: feeChoice, degree: 'S1', program });
               }
             }
 
@@ -7112,8 +7148,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (flow && flow.degree === 'S1' && program && !keywordOnly && looksLikeProgramSpecificQuestion(trimmed)) {
           let answer = null;
           if (isRagEnabled()) {
-            const trainingCount = await prisma.trainingData.count().catch(() => 0);
-            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+            if (hasActiveTrainingData || allowIndexFallbackNoDb) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const isReq = looksLikeAdmissionRequirementsQuestion(trimmed);
               const reqQuery =
@@ -7147,8 +7182,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (choice === 'syarat') {
             let answer = null;
             if (isRagEnabled()) {
-              const trainingCount = await prisma.trainingData.count().catch(() => 0);
-              if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              if (hasActiveTrainingData || allowIndexFallbackNoDb) {
                 const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                 const q =
                   'Apa saja persyaratan (syarat) dan dokumen/berkas yang dibutuhkan untuk pendaftaran kuliah (PMB) di ITB STIKOM Bali? ' +
@@ -7204,8 +7238,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             if (!answer && isRagEnabled()) {
               try {
-                const trainingCount = await prisma.trainingData.count().catch(() => 0);
-                if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+                if (hasActiveTrainingData || allowIndexFallbackNoDb) {
                   const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                   const q = 'Berikan kontak pendaftaran ITB STIKOM Bali: nomor telepon/WA, email, website, dan alamat kampus (jika ada di dokumen).';
                   const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
@@ -7259,8 +7292,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             let answer = null;
             if (isRagEnabled()) {
-              const trainingCount = await prisma.trainingData.count().catch(() => 0);
-              if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+              if (hasActiveTrainingData || allowIndexFallbackNoDb) {
                 const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                 const q = `Program Studi: ${program}\nJelaskan rincian biaya pendidikan untuk S1 (pendaftaran, DPP, biaya per semester, dan komponen awal masuk) serta skema cicilan/pembayaran yang tertulis di dokumen.`;
                 const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
@@ -7482,8 +7514,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (!isPureS1ProgramSelection(trimmed) && looksLikeProgramSpecificQuestion(trimmed)) {
           let answer = null;
           if (isRagEnabled()) {
-            const trainingCount = await prisma.trainingData.count().catch(() => 0);
-            if (trainingCount > 0 || HAS_BUNDLED_RAG_INDEX) {
+            if (hasActiveTrainingData || allowIndexFallbackNoDb) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const q = `Program Studi: ${s1Program}\n${trimmed}`;
               const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
@@ -7776,7 +7807,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         const needsProgramInText = feeChoice === 'semester' || feeChoice === 'breakdown';
         const allowFast = !needsProgramInText || hasProgramInText;
 
-        if (allowFast && !mentionsDiscountOrWave && feeChoice && HAS_BUNDLED_RAG_INDEX) {
+        if (allowFast && !mentionsDiscountOrWave && feeChoice && allowBundledIndex) {
           const feeBasics = extractFeeBasicsFromBundledIndex();
           const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
           if (fast) {
@@ -7849,7 +7880,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // Fast-path: answer campus location deterministically from bundled training.
     // This avoids slow OpenAI/web calls and works well with BOT_REPLY_TIMEOUT_MS hard mode.
-    if (HAS_BUNDLED_RAG_INDEX && isCampusLocationQuestion(text)) {
+    if (allowBundledIndex && isCampusLocationQuestion(text)) {
       const loc = extractCampusLocationsFromBundledIndex();
       const msg = buildCampusLocationsMessage(loc);
       if (msg) {
@@ -7867,7 +7898,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
       let programs = null;
       let dualDegreeLines = null;
-      if (HAS_BUNDLED_RAG_INDEX) {
+      if (allowBundledIndex) {
         programs = extractProgramListFromBundledIndex();
         dualDegreeLines = extractDualDegreeListFromBundledIndex();
       }
@@ -7974,7 +8005,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // This often happens right after we ask "gelombang yang mana?".
     // IMPORTANT: do NOT hijack explicit "gelombang 3a" messages here — those are ambiguous
     // (jadwal/potongan/biaya) and should go through the clarify-wave flow.
-    if (HAS_BUNDLED_RAG_INDEX) {
+    if (allowBundledIndex) {
       const trimmedWaveOnly = String(text || '').trim();
       const hasExplicitWaveWord = /\b(gelombang|gel\.?|gbg)\b/i.test(trimmedWaveOnly);
 
@@ -8029,7 +8060,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // Fast-path: jadwal PMB/gelombang deterministically from bundled training.
     // Keeps schedule queries responsive under BOT_REPLY_TIMEOUT_MS + hard mode.
-    if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
+    if (allowBundledIndex && isAdmissionScheduleQuestion(text)) {
       const cal = extractAdmissionCalendarFromBundledIndex();
       if (cal && Array.isArray(cal.rows) && cal.rows.length) {
         const trimmed = String(text || '').trim();
@@ -8153,13 +8184,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // RAG-powered reply: gunakan data training sebagai sumber utama
     let shouldCountAsBotFail = false;
     if (isRagEnabled()) {
-      // If we have a bundled index, don't block on DB existence checks here.
-      // Otherwise, use a cheap existence check (findFirst) instead of count().
-      let hasTrainingOrIndex = HAS_BUNDLED_RAG_INDEX;
-      if (!hasTrainingOrIndex) {
-        const anyTraining = await prisma.trainingData.findFirst({ select: { id: true } }).catch(() => null);
-        hasTrainingOrIndex = !!anyTraining;
-      }
+      const hasTrainingOrIndex = hasActiveTrainingData || allowIndexFallbackNoDb;
 
       if (hasTrainingOrIndex) {
         // If the bot just asked the user to pick a program (e.g., after sending program list)
@@ -8258,7 +8283,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
                 // If user explicitly asked for rincian lengkap, prefer deterministic fee table first.
                 try {
-                  if (inferred === 'breakdown' && HAS_BUNDLED_RAG_INDEX) {
+                  if (inferred === 'breakdown' && allowBundledIndex) {
                     const feeBasics = extractFeeBasicsFromBundledIndex();
                     const fast = buildFastFeeAnswer(programPick, 'breakdown', feeBasics);
                     if (fast) {
@@ -8287,7 +8312,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
                 // Deterministic fallback (bundled fee table) if RAG didn't return an answer.
                 try {
-                  if (HAS_BUNDLED_RAG_INDEX) {
+                  if (allowBundledIndex) {
                     const choice = inferred;
                     const feeBasics = extractFeeBasicsFromBundledIndex();
                     const fast = buildFastFeeAnswer(programPick, choice, feeBasics);
@@ -8637,7 +8662,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const programFast = programFromText || programFromSession;
           const showProgramLabel = !!programFromText;
 
-          if (!mentionsDiscountOrWave && feeChoice && HAS_BUNDLED_RAG_INDEX) {
+          if (!mentionsDiscountOrWave && feeChoice && allowBundledIndex) {
             const feeBasics = extractFeeBasicsFromBundledIndex();
             const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
             if (fast) {
