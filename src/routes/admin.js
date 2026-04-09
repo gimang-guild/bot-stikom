@@ -1884,7 +1884,7 @@ router.get('/training', async (req, res, next) => {
             uploadedById: true,
             uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
           },
-          orderBy: { createdAt: 'desc' }
+          orderBy: [{ active: 'desc' }, { createdAt: 'desc' }]
         });
         return res.send(items);
       } catch (e) {
@@ -1918,7 +1918,7 @@ router.get('/training', async (req, res, next) => {
           uploadedById: true,
           uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
         },
-        orderBy: { createdAt: 'desc' }
+        orderBy: [{ active: 'desc' }, { createdAt: 'desc' }]
       });
     } catch (e) {
       const msg = (e && e.message) ? String(e.message) : '';

@@ -628,6 +628,10 @@ export default function TrainingDataPage() {
 
     const dir = sortOrder === 'oldest' ? 1 : -1
     return withCreated.slice().sort((a: any, b: any) => {
+      const ar = a && a.status === 'inactive' ? 1 : 0
+      const br = b && b.status === 'inactive' ? 1 : 0
+      if (ar !== br) return ar - br
+
       const am = typeof a.__createdAtMs === 'number' ? a.__createdAtMs : null
       const bm = typeof b.__createdAtMs === 'number' ? b.__createdAtMs : null
       if (am === null && bm === null) return 0
