@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   Select,
   SelectContent,
@@ -298,74 +299,76 @@ export default function MenuPage() {
               Add Menu Item
             </Button>
           </DialogTrigger>
-          <DialogContent>
+          <DialogContent className="max-h-[90vh] overflow-hidden">
             <DialogHeader>
               <DialogTitle>Add Menu Item</DialogTitle>
               <DialogDescription>Tambahkan menu top-level baru.</DialogDescription>
             </DialogHeader>
 
-            <div className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="menu-parent">Parent</Label>
-                <Select value={formParentId} onValueChange={setFormParentId}>
-                  <SelectTrigger id="menu-parent" className="w-full">
-                    <SelectValue placeholder="Top-level (tanpa parent)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__root__">Top-level (tanpa parent)</SelectItem>
-                    {parentOptions.map((it) => (
-                      <SelectItem key={it.id} value={it.id}>
-                        {menuLabelFromText(it.text)} ({it.key})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">
-                  Untuk submenu, pilih parent lalu isi <b>Key</b> dengan pola seperti <b>root.1.2</b>.
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="menu-key">Key</Label>
-                <Input
-                  id="menu-key"
-                  value={formKey}
-                  onChange={(e) => setFormKey(e.target.value)}
-                  placeholder="mis: root.1 (top-level) atau root.1.2 (submenu)"
-                />
-                <p className="text-xs text-muted-foreground">
-                  Bot membaca menu berdasarkan <b>Key</b> (contoh: <b>root.1</b>, <b>root.1.2</b>). Parent hanya untuk struktur di admin.
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="menu-text">Text</Label>
-                <Textarea
-                  id="menu-text"
-                  value={formText}
-                  onChange={(e) => setFormText(e.target.value)}
-                  placeholder="Teks balasan/menu yang akan dikirim bot"
-                  rows={6}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="menu-order">Order (optional)</Label>
-                <Input
-                  id="menu-order"
-                  type="number"
-                  value={formOrder}
-                  onChange={(e) => setFormOrder(e.target.value)}
-                  placeholder="Auto"
-                />
-                <p className="text-xs text-muted-foreground">
-                  Kosongkan untuk urutan otomatis (berdasarkan parent yang sama).
-                </p>
-              </div>
-
-              {error ? (
-                <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
-                  {error}
+            <ScrollArea className="max-h-[65vh] pr-4">
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor="menu-parent">Parent</Label>
+                  <Select value={formParentId} onValueChange={setFormParentId}>
+                    <SelectTrigger id="menu-parent" className="w-full">
+                      <SelectValue placeholder="Top-level (tanpa parent)" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__root__">Top-level (tanpa parent)</SelectItem>
+                      {parentOptions.map((it) => (
+                        <SelectItem key={it.id} value={it.id}>
+                          {menuLabelFromText(it.text)} ({it.key})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">
+                    Untuk submenu, pilih parent lalu isi <b>Key</b> dengan pola seperti <b>root.1.2</b>.
+                  </p>
                 </div>
-              ) : null}
-            </div>
+                <div className="space-y-2">
+                  <Label htmlFor="menu-key">Key</Label>
+                  <Input
+                    id="menu-key"
+                    value={formKey}
+                    onChange={(e) => setFormKey(e.target.value)}
+                    placeholder="mis: root.1 (top-level) atau root.1.2 (submenu)"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    Bot membaca menu berdasarkan <b>Key</b> (contoh: <b>root.1</b>, <b>root.1.2</b>). Parent hanya untuk struktur di admin.
+                  </p>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="menu-text">Text</Label>
+                  <Textarea
+                    id="menu-text"
+                    value={formText}
+                    onChange={(e) => setFormText(e.target.value)}
+                    placeholder="Teks balasan/menu yang akan dikirim bot"
+                    rows={6}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="menu-order">Order (optional)</Label>
+                  <Input
+                    id="menu-order"
+                    type="number"
+                    value={formOrder}
+                    onChange={(e) => setFormOrder(e.target.value)}
+                    placeholder="Auto"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    Kosongkan untuk urutan otomatis (berdasarkan parent yang sama).
+                  </p>
+                </div>
+
+                {error ? (
+                  <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+                    {error}
+                  </div>
+                ) : null}
+              </div>
+            </ScrollArea>
 
             <DialogFooter>
               <Button variant="outline" onClick={() => setAddOpen(false)} disabled={saving}>
@@ -387,67 +390,69 @@ export default function MenuPage() {
           setEditError(null)
         }
       }}>
-        <DialogContent>
+        <DialogContent className="max-h-[90vh] overflow-hidden">
           <DialogHeader>
             <DialogTitle>Edit Menu Item</DialogTitle>
             <DialogDescription>Ubah key/text/order/parent untuk item menu.</DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="edit-menu-parent">Parent</Label>
-              <Select value={editParentId} onValueChange={setEditParentId}>
-                <SelectTrigger id="edit-menu-parent" className="w-full">
-                  <SelectValue placeholder="Top-level (tanpa parent)" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__root__">Top-level (tanpa parent)</SelectItem>
-                  {parentOptions
-                    .filter((it) => it.id !== editingId)
-                    .map((it) => (
-                      <SelectItem key={it.id} value={it.id}>
-                        {menuLabelFromText(it.text)} ({it.key})
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="edit-menu-key">Key</Label>
-              <Input
-                id="edit-menu-key"
-                value={editKey}
-                onChange={(e) => setEditKey(e.target.value)}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="edit-menu-text">Text</Label>
-              <Textarea
-                id="edit-menu-text"
-                value={editText}
-                onChange={(e) => setEditText(e.target.value)}
-                rows={8}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="edit-menu-order">Order (optional)</Label>
-              <Input
-                id="edit-menu-order"
-                type="number"
-                value={editOrder}
-                onChange={(e) => setEditOrder(e.target.value)}
-              />
-            </div>
-
-            {editError ? (
-              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
-                {editError}
+          <ScrollArea className="max-h-[65vh] pr-4">
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="edit-menu-parent">Parent</Label>
+                <Select value={editParentId} onValueChange={setEditParentId}>
+                  <SelectTrigger id="edit-menu-parent" className="w-full">
+                    <SelectValue placeholder="Top-level (tanpa parent)" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__root__">Top-level (tanpa parent)</SelectItem>
+                    {parentOptions
+                      .filter((it) => it.id !== editingId)
+                      .map((it) => (
+                        <SelectItem key={it.id} value={it.id}>
+                          {menuLabelFromText(it.text)} ({it.key})
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
               </div>
-            ) : null}
-          </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-menu-key">Key</Label>
+                <Input
+                  id="edit-menu-key"
+                  value={editKey}
+                  onChange={(e) => setEditKey(e.target.value)}
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-menu-text">Text</Label>
+                <Textarea
+                  id="edit-menu-text"
+                  value={editText}
+                  onChange={(e) => setEditText(e.target.value)}
+                  rows={8}
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-menu-order">Order (optional)</Label>
+                <Input
+                  id="edit-menu-order"
+                  type="number"
+                  value={editOrder}
+                  onChange={(e) => setEditOrder(e.target.value)}
+                />
+              </div>
+
+              {editError ? (
+                <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
+                  {editError}
+                </div>
+              ) : null}
+            </div>
+          </ScrollArea>
 
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditOpen(false)} disabled={saving}>
