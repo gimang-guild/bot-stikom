@@ -3014,7 +3014,7 @@ module.exports = function (provider) {
     if (/\bkhusus\b/.test(t)) return 'Khusus';
 
     // Prefer explicit "gelombang" mentions.
-    const m = /\bgelombang\s*([1-4]|i{1,3}|iv)\b/i.exec(t);
+    const m = /\bgelombang\s*([1-4]|i{1,3}|iv)\s*[a-c]?\b/i.exec(t);
     if (m && m[1]) {
       const v = String(m[1]).toUpperCase();
       if (v === '1') return 'I';
@@ -3025,8 +3025,8 @@ module.exports = function (provider) {
     }
 
     // Also accept bare roman/digit only when user indicates it is a choice.
-    if (/\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\b/i.test(t)) {
-      const mm = /\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\b/i.exec(t);
+    if (/\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*[a-c]?\b/i.test(t)) {
+      const mm = /\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*[a-c]?\b/i.exec(t);
       const v = mm && mm[2] ? String(mm[2]).toUpperCase() : '';
       if (v === '1') return 'I';
       if (v === '2') return 'II';

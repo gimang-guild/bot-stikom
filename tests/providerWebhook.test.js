@@ -1771,6 +1771,28 @@ describe('Provider webhook', () => {
     expect(sentText).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
   });
 
+  test('must-pay phrasing with SI + gelombang 2B (compact) computes total', async () => {
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = 'user-must-pay-compact';
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({
+        chatId,
+        text: 'saya dari smk ti ingin mendaftar prodi si gelombang 2b jadi berapa saya harus bayar?'
+      })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('deterministic_total_must_pay');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
+    expect(sentText).toMatch(/Gelombang\s+II/i);
+    expect(sentText).toContain('Rp 15.750.000');
+  });
+
   test('choose program + specific question: skips mini-menu and answers via anchored RAG', async () => {
     process.env.ENABLE_RAG = 'true';
 
