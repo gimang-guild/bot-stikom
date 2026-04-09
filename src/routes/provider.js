@@ -307,11 +307,13 @@ module.exports = function (provider) {
 
     // Common selection formats after the bot asked user to choose a prodi.
     if (/^(si|ti|bd|sk)$/.test(normalized)) return true;
+    if (/^(s2|d3)$/.test(normalized)) return true;
     if (/^(utb|dnui)$/.test(normalized)) return true;
-    if (/^help(\s+university)?$/.test(normalized)) return true;
+    if (/^help(\s+university)?[.!?]*$/.test(normalized)) return true;
     if (/\b(prodi|jurusan|program\s+studi)\b/i.test(t)) return true;
     if (/\b(sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer)\b/i.test(t)) return true;
     if (/\b(dual\s*degree|international\s+class|kelas\s+internasional|internasional)\b/i.test(t)) return true;
+    if (/\b(pascasarjana|pasca\s*sarjana|magister|master|diploma|manajemen\s+informatika)\b/i.test(t)) return true;
     return false;
   }
 
@@ -328,6 +330,13 @@ module.exports = function (provider) {
     if (!raw) return null;
     const t = raw.toLowerCase().replace(/\s{2,}/g, ' ').trim();
 
+     // HELP University can appear as a short partner code in longer fee questions
+     // e.g. "rincian biaya help". Avoid treating generic "help" as admin/support.
+     const hasHelpToken = /\bhelp\b/i.test(t);
+     const endsWithHelp = /\bhelp\b\s*[.!?]*$/i.test(t);
+     const hasFeeOrProgramContext = /\b(biaya|rincian|detail|lengkap|dpp|semester|ukt|pendaftaran|registrasi|kuliah|pendidikan|prodi|program)\b/i.test(t);
+     const hasDualDegreeContext = /\b(dual\s*degree|international\s+class|kelas\s+internasional|internasional|program\s+internasional)\b/i.test(t);
+
     // Accept ultra-short partner picks (the bot sometimes asks users to reply with UTB/DNUI/HELP).
     if (t === 'utb') return 'Dual Degree UTB (Bisnis Digital)';
     if (t === 'dnui') return 'Dual Degree DNUI (Bisnis Digital)';
@@ -340,6 +349,11 @@ module.exports = function (provider) {
     if (hasUtb) return 'Dual Degree UTB (Bisnis Digital)';
     if (hasDnui) return 'Dual Degree DNUI (Bisnis Digital)';
     if (hasHelpUni) return 'Dual Degree HELP University (Sistem Informasi)';
+
+    // Fee/program questions ending with the short code "help" should be treated as the HELP partner.
+    if (hasHelpToken && (hasDualDegreeContext || (endsWithHelp && hasFeeOrProgramContext))) {
+      return 'Dual Degree HELP University (Sistem Informasi)';
+    }
 
     if (/dual\s*degree/i.test(t)) return 'Program Dual Degree';
     return null;
@@ -1001,9 +1015,12 @@ module.exports = function (provider) {
     const showProgramLabel = options.showProgramLabel !== false;
 
     const p = program ? String(program) : '';
+    const isDualDegree = p ? (/(\bdual\s*degree\b)/i.test(p) || /\b(utb|dnui)\b/i.test(p) || /help\s+university/i.test(p)) : false;
+    const isS2 = p ? /\b(s2|pascasarjana|pasca\s*sarjana|magister|master)\b/i.test(p) : false;
+    const isD3 = p ? (/\b(d3|diploma)\b/i.test(p) || /manajemen\s+informatika/i.test(p)) : false;
     const isS1Group = p ? /sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital/i.test(p) : false;
     const isSk = p ? /sistem\s+komputer/i.test(p) : false;
-    const table = (isSk || isS1Group)
+    const table = (!isDualDegree && !isS2 && !isD3 && (isSk || isS1Group))
       ? (isSk ? feeBasics.sk : feeBasics.s1)
       : null;
 
@@ -1822,7 +1839,7 @@ module.exports = function (provider) {
     if (!t.trim()) return null;
 
     // Bantuan / Kontak Admin
-    if (/(bantuan|help\b|kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t)) {
+    if (/(bantuan|kontak\s*admin|hubungi\s*admin|nomor\s*admin|kontak\s*cs|customer\s*service)/i.test(t)) {
       return 5;
     }
 
@@ -3216,6 +3233,29 @@ module.exports = function (provider) {
     return null;
   }
 
+  function extractNonS1ProgramHint(text) {
+    const t = String(text || '').toLowerCase().replace(/\s{2,}/g, ' ').trim();
+    if (!t) return null;
+
+    // D3 / Diploma
+    if (/\b(d3|diploma)\b/i.test(t) || /manajemen\s+informatika/i.test(t)) return 'D3 Manajemen Informatika';
+
+    // S2 / Pascasarjana
+    if (/\b(s2|pascasarjana|pasca\s*sarjana|magister|master)\b/i.test(t)) return 'S2 Sistem Informasi (SI)';
+
+    return null;
+  }
+
+  function extractSpecificDualDegreeProgramHint(text) {
+    const dd = extractDualDegreeHint(text);
+    if (dd && dd !== 'Program Dual Degree') return dd;
+    return null;
+  }
+
+  function extractSpecificProgramHint(text) {
+    return extractNonS1ProgramHint(text) || extractSpecificDualDegreeProgramHint(text) || extractProgramHint(text) || null;
+  }
+
   function extractPendingExplainIntentFromLastBot(lastBotText) {
     const t = String(lastBotText || '').replace(/\s+/g, ' ').trim();
     if (!t) return null;
@@ -4458,7 +4498,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             lines.push('- Ijazah terakhir / Surat Keterangan Lulus (SKL)');
             lines.push('- Pas foto');
             lines.push('');
-            lines.push('Kakak minat prodi yang mana? (SI / TI / BD / SK, atau Dual Degree: UTB / DNUI / HELP)');
+            lines.push('Kakak minat prodi/program yang mana? (SI / TI / BD / SK, D3, S2, atau Dual Degree: UTB / DNUI / HELP)');
           } else {
             lines.push('Siap kak, untuk transfer/alih jenjang biasanya berkas yang disiapkan:');
             lines.push('');
@@ -4828,7 +4868,21 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
             // Let numeric menu handler run below.
           } else {
-            const program = parseS1ProgramChoice(trimmed);
+            const normalizedPick = normalizeProgramSelectionText(trimmed);
+            const dualDegreePick = extractDualDegreeHint(normalizedPick) || extractDualDegreeHint(trimmed);
+            const nonS1Pick = extractNonS1ProgramHint(normalizedPick) || extractNonS1ProgramHint(trimmed);
+            const s1Pick = parseS1ProgramChoice(normalizedPick) || parseS1ProgramChoice(trimmed);
+
+            // If user only says "dual degree" without specifying the partner, ask for the partner.
+            if (dualDegreePick === 'Program Dual Degree') {
+              await sendBotMessage(chatId, 'Siap, kakak pilih program Dual Degree yang mana?\nBalas: UTB / DNUI / HELP.');
+              return res.send({ ok: true, source: 'pending_menu_cost_need_dual_degree_partner' });
+            }
+
+            const program = (dualDegreePick && dualDegreePick !== 'Program Dual Degree')
+              ? dualDegreePick
+              : (nonS1Pick || s1Pick);
+
             if (program) {
               const currentState = session ? session.state : 'root';
 
@@ -4904,8 +4958,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             } else {
               await sendBotMessage(
                 chatId,
-                'Untuk info biaya pendidikan per semester (UKT), kakak mau untuk prodi apa?\n' +
-                  'Balas: SI / TI / BD / SK.'
+                'Untuk info biaya pendidikan per semester (UKT), kakak mau untuk program apa?\n' +
+                  'Balas: SI / TI / BD / SK (S1), atau D3, atau S2.\n' +
+                  'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
               );
               return res.send({ ok: true, source: 'pending_menu_cost_need_program' });
             }
@@ -5876,8 +5931,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             await sendBotMessage(
               chatId,
               `Baik, Anda memilih: ${menu.label}.\n` +
-                'Untuk biaya pendidikan per semester (UKT), kakak mau untuk prodi apa?\n' +
-                'Balas: SI / TI / BD / SK.'
+                'Untuk biaya pendidikan per semester (UKT), kakak mau untuk program apa?\n' +
+                'Balas: SI / TI / BD / SK (S1), atau D3, atau S2.\n' +
+                'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
             );
             return res.send({ ok: true, source: 'numeric_menu', selection });
           }
@@ -6164,15 +6220,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // This matches the desired UX: tanya prodi dulu, baru jawab UKT per semester.
         try {
           const feeChoiceNow = parseFeeDetailChoice(trimmed);
-          const hasProgramInText = !!(extractProgramHint(trimmed) || parseS1ProgramChoice(trimmed) || extractDualDegreeHint(trimmed));
+          const hasProgramInText = !!extractSpecificProgramHint(trimmed);
           if (!pendingFeeFresh && feeChoiceNow === 'semester' && !hasProgramInText) {
             await sendBotMessage(
               chatId,
-              'Untuk info biaya kuliah, kakak ingin mendaftar prodi atau program Dual Degree yang mana?\n' +
+              'Untuk info biaya kuliah, kakak ingin mendaftar prodi/program yang mana?\n' +
                 '- Sistem Informasi (SI)\n' +
                 '- Teknologi Informasi (TI)\n' +
                 '- Bisnis Digital (BD)\n' +
-                '- Sistem Komputer (SK)\n\n' +
+                '- Sistem Komputer (SK)\n' +
+                '- D3 Manajemen Informatika (D3)\n' +
+                '- S2 Sistem Informasi (S2)\n\n' +
                 'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
             );
 
@@ -7081,22 +7139,20 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         /\bbiaya\s+pendidikan\b/i.test(trimmedFee) ||
         /\bukt\b/i.test(trimmedFee);
 
-      const hasProgramInText = !!(
-        extractProgramHint(trimmedFee) ||
-        parseS1ProgramChoice(trimmedFee) ||
-        extractDualDegreeHint(trimmedFee)
-      );
+      const hasProgramInText = !!extractSpecificProgramHint(trimmedFee);
 
       // Tuition fee question without specifying prodi/program: ask a follow-up first.
       // Keep this before keyword rules so static rules can't hijack tuition-fee UX.
       if (isRagEnabled() && wantsTuition && !hasProgramInText) {
         await sendBotMessage(
           chatId,
-          'Untuk info biaya kuliah, kakak ingin mendaftar prodi atau program Dual Degree yang mana?\n' +
+          'Untuk info biaya kuliah, kakak ingin mendaftar prodi/program yang mana?\n' +
             '- Sistem Informasi (SI)\n' +
             '- Teknologi Informasi (TI)\n' +
             '- Bisnis Digital (BD)\n' +
-            '- Sistem Komputer (SK)\n\n' +
+            '- Sistem Komputer (SK)\n' +
+            '- D3 Manajemen Informatika (D3)\n' +
+            '- S2 Sistem Informasi (S2)\n\n' +
             'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
         );
 
@@ -7129,7 +7185,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       // Allow answering pendaftaran/DPP even without an explicit prodi in the message.
       try {
         const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(trimmedFee);
-        const programFromText = extractProgramHint(trimmedFee);
+        const programFromText = extractSpecificProgramHint(trimmedFee);
         const programFromSession = (sessionData && sessionData.lastProgramHint) ? String(sessionData.lastProgramHint) : null;
         const programFast = programFromText || programFromSession;
         const showProgramLabel = !!programFromText;
@@ -7289,16 +7345,18 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         /\bbiaya\s+pendidikan\b/i.test(trimmedFee) ||
         /\bukt\b/i.test(trimmedFee);
 
-      const hasProgramInText = !!(extractProgramHint(trimmedFee) || parseS1ProgramChoice(trimmedFee) || extractDualDegreeHint(trimmedFee));
+      const hasProgramInText = !!extractSpecificProgramHint(trimmedFee);
 
       if (isRagEnabled() && wantsTuition && !hasProgramInText) {
         await sendBotMessage(
           chatId,
-          'Untuk info biaya kuliah, kakak ingin mendaftar prodi atau program Dual Degree yang mana?\n' +
+          'Untuk info biaya kuliah, kakak ingin mendaftar prodi/program yang mana?\n' +
             '- Sistem Informasi (SI)\n' +
             '- Teknologi Informasi (TI)\n' +
             '- Bisnis Digital (BD)\n' +
-            '- Sistem Komputer (SK)\n\n' +
+            '- Sistem Komputer (SK)\n' +
+            '- D3 Manajemen Informatika (D3)\n' +
+            '- S2 Sistem Informasi (S2)\n\n' +
             'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
         );
 
@@ -7544,12 +7602,14 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (enableContextFollowupsEarly && shortEarly && looksLikePickEarly && (pendingFresh || lastBotAsks)) {
             const normalizedPick = normalizeProgramSelectionText(trimmedEarly);
             const programPick =
-              extractProgramHint(normalizedPick) ||
-              extractProgramHint(trimmedEarly) ||
+              extractNonS1ProgramHint(normalizedPick) ||
+              extractNonS1ProgramHint(trimmedEarly) ||
+              extractDualDegreeHint(normalizedPick) ||
+              extractDualDegreeHint(trimmedEarly) ||
               parseS1ProgramChoice(normalizedPick) ||
               parseS1ProgramChoice(trimmedEarly) ||
-              extractDualDegreeHint(normalizedPick) ||
-              extractDualDegreeHint(trimmedEarly);
+              extractProgramHint(normalizedPick) ||
+              extractProgramHint(trimmedEarly);
             if (programPick) {
               // If user only said "dual degree" without picking the partner, ask a 1-step clarification.
               if (/^Program\s+Dual\s+Degree$/i.test(String(programPick).trim())) {
@@ -7729,7 +7789,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // Anchor initial program-specific cost/registration questions to the detected program.
         // This prevents drift to other prodi when user uses short codes like "SI".
         if (!ragOptions && ragQuestion === text) {
-          const programHint = extractProgramHint(text);
+          const programHint = extractSpecificProgramHint(text);
           if (programHint && looksLikeProgramSpecificQuestion(text) && !/^Program Studi:/i.test(ragQuestion)) {
             ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
           }
@@ -7929,7 +7989,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         // Final safety net: if the current user message itself contains a program hint (e.g. "... biaya pendaftaran SI"),
         // make sure we keep it anchored even if follow-up heuristics rewrote ragQuestion back to the trimmed text.
-        const programHintFromText = extractProgramHint(text);
+        const programHintFromText = extractSpecificProgramHint(text);
         if (programHintFromText && looksLikeProgramSpecificQuestion(text) && !/^Program Studi:/i.test(ragQuestion)) {
           ragQuestion = `Program Studi: ${programHintFromText}\n${ragQuestion}`;
         }

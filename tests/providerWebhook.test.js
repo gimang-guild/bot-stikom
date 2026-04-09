@@ -424,6 +424,7 @@ describe('Provider webhook', () => {
     expect(firstText).toMatch(/prodi|program/i);
     expect(firstText).toMatch(/dual\s*degree/i);
     expect(firstText).toMatch(/\bSI\b|\bTI\b|\bBD\b|\bSK\b/);
+    expect(firstText).toMatch(/\bS2\b|\bD3\b/i);
 
     // Pending selection should be persisted in session.
     const s1 = sessionStore.get('fee-chat');
@@ -458,6 +459,64 @@ describe('Provider webhook', () => {
     expect(s2).toBeTruthy();
     expect(s2.data.pendingProgramSelection).toBeUndefined();
     expect(s2.data.lastProgramHint).toBe('Sistem Informasi');
+  });
+
+  test('fee breakdown question with HELP code is treated as Dual Degree (not non-marketing)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'RAG HELP BREAKDOWN', source: 'rag', contexts: [] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-help-direct', text: 'berapa rincian biaya help' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).not.toBe('non_marketing_dept_offer');
+
+    expect(rag.query).toHaveBeenCalledTimes(1);
+    expect(String(rag.query.mock.calls[0][0] || '')).toMatch(/Program\s+Studi:\s*Dual\s+Degree\s+HELP\s+University/i);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('RAG HELP BREAKDOWN');
+    expect(sentText).not.toMatch(/ranah\s*:\s*Bantuan/i);
+  });
+
+  test('tuition fee prompt -> picking HELP triggers RAG anchored to Dual Degree HELP University', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-help-pick', text: 'Berapa biaya kuliah di STIKOM Bali?' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('tuition_fee_need_program');
+
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({ success: true, answer: 'RAG HELP ANSWER', source: 'rag', contexts: [] });
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-help-pick', text: 'HELP' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('tuition_fee_program_pick_rag');
+
+    expect(rag.query).toHaveBeenCalledTimes(1);
+    expect(String(rag.query.mock.calls[0][0] || '')).toMatch(/Program\s+Studi:\s*Dual\s+Degree\s+HELP\s+University/i);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('RAG HELP ANSWER');
   });
 
   test('fee breakdown question ("rincian biaya kuliah") without prodi -> asks program, then after pick returns full breakdown (fast)', async () => {
@@ -3020,7 +3079,7 @@ describe('Provider webhook', () => {
     expect(res.body.selection).toBe(3);
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
     const msg = String(provider.sendMessage.mock.calls[0][1] || '');
-    expect(msg).toMatch(/prodi|program\s*studi/i);
+    expect(msg).toMatch(/prodi|program/i);
     expect(msg).toMatch(/SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
 
     const upserts = prisma.session.upsert.mock.calls
