@@ -1316,6 +1316,65 @@ module.exports = function (provider) {
     );
   }
 
+  function buildDeterministicMustPayTotalAnswerFromBundledIndex(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return null;
+    if (!HAS_BUNDLED_RAG_INDEX) return null;
+    if (!looksLikeMustPayTotalQuestion(trimmed)) return null;
+
+    const normalizedPick = normalizeProgramSelectionText(trimmed);
+    const s1Program = parseS1ProgramChoice(normalizedPick) || parseS1ProgramChoice(trimmed);
+    const gel = parseGelombang(trimmed);
+    if (!s1Program || !gel) return null;
+
+    const feeBasics = extractFeeBasicsFromBundledIndex();
+    const isSk = /sistem\s+komputer/i.test(String(s1Program));
+    const table = feeBasics ? (isSk ? feeBasics.sk : feeBasics.s1) : null;
+    const baseTotal = table && typeof table.totalAwalMasuk === 'number' ? table.totalAwalMasuk : null;
+    if (!table || !baseTotal) return null;
+
+    const discountTable = extractS1PendaftaranDiscountsFromBundledIndex();
+    const baseDiscount = discountTable && discountTable.byWave && Object.prototype.hasOwnProperty.call(discountTable.byWave, gel)
+      ? discountTable.byWave[gel]
+      : null;
+    const alumniExtra = (discountTable && typeof discountTable.alumniExtra === 'number' && Number.isFinite(discountTable.alumniExtra) && discountTable.alumniExtra > 0 && isAlumniSmkTiClaim(trimmed))
+      ? discountTable.alumniExtra
+      : null;
+
+    let totalAfter = baseTotal;
+    if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) totalAfter = Math.max(0, totalAfter - baseDiscount);
+    if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) totalAfter = Math.max(0, totalAfter - alumniExtra);
+
+    const waveLabel = gel === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${gel}`;
+
+    const lines = [
+      `Baik, kak. Perhitungan total biaya awal masuk (butir 1–4) untuk Prodi ${s1Program} (${waveLabel}):`,
+      '',
+      `- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`,
+      `- DPP: ${table.dpp ? formatRupiah(table.dpp) : '(tidak tercantum)'}`,
+      `- Jas almamater & topi: ${table.atribut1 ? formatRupiah(table.atribut1) : '(tidak tercantum)'}`,
+      `- Kaos, tas, GMTI: ${table.atribut2 ? formatRupiah(table.atribut2) : '(tidak tercantum)'}`,
+      `Subtotal awal masuk: ${formatRupiah(baseTotal)}`
+    ];
+
+    if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) {
+      lines.push(`- Potongan biaya pendaftaran (${waveLabel}): -${formatRupiah(baseDiscount)}`);
+    }
+    if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) {
+      lines.push(`- Tambahan potongan alumni SMK TI/SMK Pandawa: -${formatRupiah(alumniExtra)}`);
+    }
+    if ((baseDiscount && baseDiscount > 0) || (alumniExtra && alumniExtra > 0)) {
+      lines.push(`Total awal masuk setelah potongan: ${formatRupiah(totalAfter)}`);
+    }
+
+    if (table.semester) {
+      lines.push('', `Catatan: biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}.`);
+    }
+    lines.push('Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
+
+    return { program: s1Program, gelombang: gel, message: lines.join('\n').trim() };
+  }
+
   function isAlumniSmkTiClaim(text) {
     const t = String(text || '').toLowerCase();
     if (!t.trim()) return false;
@@ -3174,12 +3233,17 @@ module.exports = function (provider) {
       const text = String(m.message || '');
       if (!/gelombang/i.test(text) || !/rp\s*[0-9]/i.test(text)) continue;
 
+      const messageLooksLikeDiscountSchedule =
+        /\b(potongan|diskon)\b/i.test(text) &&
+        /\bpendaftaran\b/i.test(text) &&
+        /\bgelombang\b/i.test(text);
+
       const lines = text.replace(/\r\n/g, '\n').split('\n');
       for (const line of lines) {
         const l = String(line || '').trim();
         if (!l) continue;
         if (!/gelombang/i.test(l)) continue;
-        if (!/(potongan|diskon|pendaftaran)/i.test(l)) continue;
+        if (!messageLooksLikeDiscountSchedule && !/(potongan|diskon|pendaftaran)/i.test(l)) continue;
 
         const g = parseGelombang(l);
         if (!g) continue;
@@ -3265,6 +3329,17 @@ module.exports = function (provider) {
 
     const first4 = bullets.slice(0, 4);
     if (first4.length < 4) return null;
+
+    // Guard against misclassifying discount-per-gelombang tables as the initial-entry breakdown.
+    // Discount tables often have 4 bullets with Rp amounts (one per wave), which previously got summed.
+    const waveMentions = first4.reduce((n, b) => n + (/\bgelombang\b/i.test(b) ? 1 : 0), 0);
+    const discountMentions = first4.reduce((n, b) => n + (/\b(potongan|diskon)\b/i.test(b) ? 1 : 0), 0);
+    if (waveMentions >= 2 || discountMentions >= 2) return null;
+
+    // Require strong signals of the real cost components (butir 1–4).
+    const hasPendaftaran = first4.some((b) => /\bpendaftaran\b/i.test(b));
+    const hasDpp = first4.some((b) => /\b(dpp|dana\s+pendidikan\s+pokok|dana\s+pengembangan\s+pendidikan)\b/i.test(b));
+    if (!hasPendaftaran || !hasDpp) return null;
 
     const items = [];
     let total = 0;
@@ -5068,13 +5143,37 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         const looksLikeFollowupForTotal = isTotalCostRequest(lastUserMsg) || lastBotAskedGelombangForTotal(lastBotMsg);
 
         if ((pending && pendingFresh) || looksLikeFollowupForTotal) {
+          // If user sends a full must-pay question (program + gelombang) while a pending flag exists,
+          // prefer the deterministic bundled-index calculator (more reliable than session bullet parsing).
+          const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(text);
+          if (det && det.message) {
+            const currentState = session ? session.state : 'root';
+            const clearedData = { ...(sessionData || {}) };
+            delete clearedData.pendingTotalCost;
+            delete clearedData.pendingFollowupChoice;
+            try {
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: clearedData },
+                update: { state: currentState, data: clearedData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to clear pendingTotalCost after deterministic_total_must_pay');
+            }
+
+            await sendBotMessage(chatId, det.message);
+            return res.send({ ok: true, source: 'deterministic_total_must_pay', program: det.program, gelombang: det.gelombang });
+          }
+
           const breakdown = findLastInitialEntryCostBreakdownFromSessionData(sessionData);
           const discounts = extractPendaftaranDiscountsByGelombangFromSessionData(sessionData);
           const discountAmt = discounts && Object.prototype.hasOwnProperty.call(discounts, gel) ? discounts[gel] : null;
 
           if (breakdown && breakdown.computed) {
             const base = breakdown.computed;
+            const currentProgramHint = extractProgramHint(text);
             const program =
+              currentProgramHint ||
               (pending && pending.program ? String(pending.program) : null) ||
               (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program ? String(sessionData.registrationFlow.program) : null) ||
               (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
@@ -5178,62 +5277,27 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // Special-case: user asks "jadi berapa saya harus bayar" with program + gelombang in one message.
         // Compute quickly from bundled index so we don't fall into RAG's clarify-wave menu.
         try {
-          const trimmed = String(text || '').trim();
-          if (trimmed && HAS_BUNDLED_RAG_INDEX && looksLikeMustPayTotalQuestion(trimmed)) {
-            const normalizedPick = normalizeProgramSelectionText(trimmed);
-            const s1Program = parseS1ProgramChoice(normalizedPick) || parseS1ProgramChoice(trimmed);
-            const gel = parseGelombang(trimmed);
-            if (s1Program && gel) {
-              const feeBasics = extractFeeBasicsFromBundledIndex();
-              const isSk = /sistem\s+komputer/i.test(String(s1Program));
-              const table = feeBasics ? (isSk ? feeBasics.sk : feeBasics.s1) : null;
-              const baseTotal = table && typeof table.totalAwalMasuk === 'number' ? table.totalAwalMasuk : null;
-
-              if (table && baseTotal) {
-                const discountTable = extractS1PendaftaranDiscountsFromBundledIndex();
-                const baseDiscount = discountTable && discountTable.byWave && Object.prototype.hasOwnProperty.call(discountTable.byWave, gel)
-                  ? discountTable.byWave[gel]
-                  : null;
-                const alumniExtra = (discountTable && typeof discountTable.alumniExtra === 'number' && Number.isFinite(discountTable.alumniExtra) && discountTable.alumniExtra > 0 && isAlumniSmkTiClaim(trimmed))
-                  ? discountTable.alumniExtra
-                  : null;
-
-                let totalAfter = baseTotal;
-                if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) totalAfter = Math.max(0, totalAfter - baseDiscount);
-                if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) totalAfter = Math.max(0, totalAfter - alumniExtra);
-
-                const waveLabel = gel === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${gel}`;
-
-                const lines = [
-                  `Baik, kak. Perhitungan total biaya awal masuk (butir 1–4) untuk Prodi ${s1Program} (${waveLabel}):`,
-                  '',
-                  `- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`,
-                  `- DPP: ${table.dpp ? formatRupiah(table.dpp) : '(tidak tercantum)'}`,
-                  `- Jas almamater & topi: ${table.atribut1 ? formatRupiah(table.atribut1) : '(tidak tercantum)'}`,
-                  `- Kaos, tas, GMTI: ${table.atribut2 ? formatRupiah(table.atribut2) : '(tidak tercantum)'}`,
-                  `Subtotal awal masuk: ${formatRupiah(baseTotal)}`
-                ];
-
-                if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) {
-                  lines.push(`- Potongan biaya pendaftaran (${waveLabel}): -${formatRupiah(baseDiscount)}`);
-                }
-                if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) {
-                  lines.push(`- Tambahan potongan alumni SMK TI/SMK Pandawa: -${formatRupiah(alumniExtra)}`);
-                }
-
-                if ((baseDiscount && baseDiscount > 0) || (alumniExtra && alumniExtra > 0)) {
-                  lines.push(`Total awal masuk setelah potongan: ${formatRupiah(totalAfter)}`);
-                }
-
-                if (table.semester) {
-                  lines.push('', `Catatan: biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}.`);
-                }
-                lines.push('Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
-
-                await sendBotMessage(chatId, lines.join('\n').trim());
-                return res.send({ ok: true, source: 'deterministic_total_must_pay', program: s1Program, gelombang: gel });
+          const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(text);
+          if (det && det.message) {
+            // Clear any pending follow-up flags so future wave messages don't get misrouted.
+            if (sessionData && (sessionData.pendingTotalCost || sessionData.pendingFollowupChoice)) {
+              try {
+                const currentState = session ? session.state : 'root';
+                const clearedData = { ...sessionData };
+                delete clearedData.pendingTotalCost;
+                delete clearedData.pendingFollowupChoice;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pending flags after deterministic_total_must_pay');
               }
             }
+
+            await sendBotMessage(chatId, det.message);
+            return res.send({ ok: true, source: 'deterministic_total_must_pay', program: det.program, gelombang: det.gelombang });
           }
         } catch (e) {
           logger.warn({ err: e.message }, '[Provider] deterministic_total_must_pay handler failed');

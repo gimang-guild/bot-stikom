@@ -1590,6 +1590,102 @@ describe('Provider webhook', () => {
     expect(sentText).toContain('Total biaya awal masuk setelah potongan: Rp 5.600.000');
   });
 
+  test('pending total-cost follow-up: discount table is not treated as butir 1–4 costs', async () => {
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = 'user-pending-discount-only';
+    const nowIso = new Date().toISOString();
+
+    // Only a discount-per-gelombang table exists in history (4 bullets with Rp amounts).
+    // Previously, this could be misread as the 4 cost components and summed into a fake total.
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: {
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Potongan biaya pendaftaran per gelombang:\n' +
+              '- Gelombang I: Rp 300.000\n' +
+              '- Gelombang II: Rp 250.000\n' +
+              '- Gelombang III: Rp 200.000\n' +
+              '- Gelombang IV: Rp 150.000',
+            at: nowIso
+          }
+        ],
+        pendingTotalCost: { type: 's1_total', program: 'Teknologi Informasi', ts: nowIso },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    });
+
+    provider.sendMessage.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Gelombang II' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('pending_total_cost_need_breakdown');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Gelombang\s+II/i);
+    expect(sentText).toMatch(/perlu\s+rincian\s+komponen\s+biaya\s+awal\s+masuk/i);
+    expect(sentText).not.toMatch(/Total\s+biaya\s+awal\s+masuk\s*:\s*Rp\s*900\.000/i);
+  });
+
+  test('must-pay question still uses deterministic total even when pendingTotalCost exists', async () => {
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = 'user-pending-must-pay';
+    const nowIso = new Date().toISOString();
+
+    // Simulate a stale pending flag (e.g., bot previously asked for gelombang on TI)
+    // but the user now asks a full must-pay question for SI + gelombang 2B.
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: {
+        messages: [
+          {
+            direction: 'bot',
+            message:
+              'Potongan biaya pendaftaran per gelombang:\n' +
+              '- Gelombang I: Rp 300.000\n' +
+              '- Gelombang II: Rp 200.000\n' +
+              '- Gelombang III: Rp 150.000\n' +
+              '- Gelombang IV: Rp 100.000',
+            at: nowIso
+          }
+        ],
+        pendingTotalCost: { type: 's1_total', program: 'Teknologi Informasi', ts: nowIso },
+        lastProgramHint: 'Teknologi Informasi'
+      }
+    });
+
+    provider.sendMessage.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({
+        chatId,
+        text: 'saya dari smk ti ingin mendaftar prodi si gelombang 2 b jadi berapa saya harus bayar?'
+      })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('deterministic_total_must_pay');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
+    expect(sentText).toMatch(/Gelombang\s+II/i);
+    expect(sentText).toContain('Rp 15.750.000');
+
+    const persisted = sessionStore.get(chatId);
+    expect(persisted && persisted.data && persisted.data.pendingTotalCost).toBeUndefined();
+  });
+
   test('wave-only follow-up: uses last-bot intent (discount) instead of asking "info apa"', async () => {
     process.env.ENABLE_RAG = 'true';
 
