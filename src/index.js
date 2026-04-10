@@ -31,6 +31,20 @@ const cors = require('cors');
 const crypto = require('crypto');
 const logger = require('./logger');
 
+// Quick config sanity log (helps verify production env files are actually loaded)
+try {
+  logger.info({
+    dotenvPath,
+    nodeEnv: process.env.NODE_ENV || null,
+    botTone: (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || null),
+    botFriendlyTone: process.env.BOT_FRIENDLY_TONE || null,
+    botFriendlyOpening: process.env.BOT_FRIENDLY_OPENING || null,
+    botFriendlyClosing: process.env.BOT_FRIENDLY_CLOSING || null,
+  }, '[Config] Bot tone loaded');
+} catch (e) {
+  // ignore
+}
+
 // Optional dependency: do not crash the whole server if not installed yet.
 // (e.g., deploy pulled code but forgot to run `npm install`)
 let compression = null;

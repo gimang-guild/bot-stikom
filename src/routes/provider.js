@@ -174,6 +174,36 @@ module.exports = function (provider) {
     return `${open}\nAku cek dulu ya, jawabannya nyusul sebentar.`.trim();
   }
 
+  function buildHandoverOfferMessage() {
+    const tone = getBotToneConfig();
+    if (tone.enabled) {
+      return (
+        'Mau aku sambungkan ke admin/human agent?\n' +
+        'Balas: YA/ADMIN kalau setuju, atau TIDAK kalau mau lanjut sama bot.'
+      );
+    }
+
+    return (
+      'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
+      'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+    );
+  }
+
+  function buildBotFailHandoverOfferMessage() {
+    const tone = getBotToneConfig();
+    if (tone.enabled) {
+      return (
+        'Maaf ya, aku belum bisa jawab pertanyaan ini dengan pasti.\n' +
+        buildHandoverOfferMessage()
+      );
+    }
+
+    return (
+      'Saya belum bisa menjawab pertanyaan ini dengan pasti.\n' +
+      buildHandoverOfferMessage()
+    );
+  }
+
   function buildTotalVsDiscountChoicePrompt() {
     const tone = getBotToneConfig();
     const header = tone.enabled ? 'Mau pilih yang mana?' : 'Mau pilih yang mana, kak?';
@@ -2355,12 +2385,14 @@ module.exports = function (provider) {
     5: 'Bantuan / Kontak Admin'
   };
 
+  const NON_MARKETING_CONTACTS_ALLOW_DUMMY = String(process.env.NODE_ENV || '').toLowerCase() !== 'production';
   const NON_MARKETING_DEPARTMENT_CONTACT_PHONES = {
-    // Defaults are dummy values. Override in production via env vars.
-    1: (process.env.NON_MARKETING_CONTACT_AKADEMIK || '0812-0000-0001').toString().trim(),
-    2: (process.env.NON_MARKETING_CONTACT_KEUANGAN || '0812-0000-0002').toString().trim(),
-    3: (process.env.NON_MARKETING_CONTACT_INTERNASIONAL || '0812-0000-0003').toString().trim(),
-    4: (process.env.NON_MARKETING_CONTACT_KERJASAMA || '0812-0000-0004').toString().trim()
+    // In production, do NOT fall back to dummy numbers (avoid misleading users).
+    // Configure real numbers via env vars.
+    1: (process.env.NON_MARKETING_CONTACT_AKADEMIK || (NON_MARKETING_CONTACTS_ALLOW_DUMMY ? '0812-0000-0001' : '')).toString().trim(),
+    2: (process.env.NON_MARKETING_CONTACT_KEUANGAN || (NON_MARKETING_CONTACTS_ALLOW_DUMMY ? '0812-0000-0002' : '')).toString().trim(),
+    3: (process.env.NON_MARKETING_CONTACT_INTERNASIONAL || (NON_MARKETING_CONTACTS_ALLOW_DUMMY ? '0812-0000-0003' : '')).toString().trim(),
+    4: (process.env.NON_MARKETING_CONTACT_KERJASAMA || (NON_MARKETING_CONTACTS_ALLOW_DUMMY ? '0812-0000-0004' : '')).toString().trim()
   };
 
   function truncateForNonMarketingPrompt(rawText, maxLen = 140) {
@@ -2444,13 +2476,31 @@ module.exports = function (provider) {
 
   function buildNonMarketingAdminContactsMessage() {
     const tone = getBotToneConfig();
-    // NOTE: Defaults are dummy. Configure real numbers via env vars.
+
+    const entries = [
+      { n: 1, label: 'Akademik & Kemahasiswaan' },
+      { n: 2, label: 'Keuangan' },
+      { n: 3, label: 'Program Internasional' },
+      { n: 4, label: 'Kerjasama & Inkubator Bisnis' }
+    ];
+
+    const lines = [];
+    for (const e of entries) {
+      const phone = (NON_MARKETING_DEPARTMENT_CONTACT_PHONES[e.n] || '').toString().trim();
+      if (!phone) continue;
+      lines.push(`- ${e.label}: ${phone}`);
+    }
+
+    if (lines.length === 0) {
+      return tone.enabled
+        ? 'Maaf ya, aku belum punya kontak admin departemen di sistem.\nBalas: ADMIN biar aku sambungkan ke human agent.'
+        : 'Maaf, kontak admin belum dikonfigurasi.\nBalas: ADMIN agar dihubungkan ke human agent.';
+    }
+
     return (
       (tone.enabled ? 'Ini kontak adminnya ya:\n\n' : 'Berikut kontak admin:\n\n') +
-      `- Akademik & Kemahasiswaan: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[1] || '-'}\n` +
-      `- Keuangan: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[2] || '-'}\n` +
-      `- Program Internasional: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[3] || '-'}\n` +
-      `- Kerjasama & Inkubator Bisnis: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[4] || '-'}\n\n` +
+      lines.join('\n') +
+      '\n\n' +
       (tone.enabled ? 'Kalau perlu, tinggal chat nomor yang sesuai ya.' : 'Silakan chat nomor yang sesuai ya.')
     );
   }
@@ -3528,7 +3578,7 @@ module.exports = function (provider) {
     if (!t) return false;
 
     // Gratitude
-    if (/(^|\b)(terima\s*kasih|trimakasih|makasih|mksh|thanks|thx)(\b|$)/i.test(t)) return true;
+    if (/(^|\b)(terima\s*kasi(?:h)?|trimakasi(?:h)?|makasi(?:h)?|mksh|tks|thanks|thx)(\b|$)/i.test(t)) return true;
 
     // Compliments / praise (keep conservative)
     if (/(^|\b)(keren|mantap|bagus|hebat|top|good\s+job)(\b|$)/i.test(t)) return true;
@@ -3537,6 +3587,14 @@ module.exports = function (provider) {
   }
 
   function gratitudeReply() {
+    const tone = getBotToneConfig();
+    if (tone.enabled) {
+      return (
+        'Sama-sama! Senang bisa bantu.\n' +
+        'Kalau masih ada yang mau ditanyain, chat aja ya.'
+      );
+    }
+
     return (
       'Terima kasih juga, kak. Senang bisa membantu.\n' +
       'Kalau ada pertanyaan lain seputar STIKOM Bali, silakan ditanyakan ya.'
@@ -6443,8 +6501,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           await sendBotMessage(
             chatId,
-            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
-            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+            buildHandoverOfferMessage()
           );
           return res.send({ ok: true, source: 'numeric_menu', selection });
         }
@@ -6546,8 +6603,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           await sendBotMessage(
             chatId,
-            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
-            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+            buildHandoverOfferMessage()
           );
           return res.send({ ok: true, source: 'numeric_menu', selection });
         }
@@ -7882,8 +7938,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
       await sendBotMessage(
         chatId,
-        'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
-        'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+        buildHandoverOfferMessage()
       );
       return res.send({ ok: true, handoverOffer: true, via: 'keyword_offer' });
     }
@@ -9016,8 +9071,11 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             await sendBotMessage(
               chatId,
-              'Maaf kak, saya belum nangkap maksudnya.\n' +
-              'Coba tulis pakai format ini ya:\n' +
+              (getBotToneConfig().enabled
+                ? 'Maaf ya, aku belum nangkap maksudnya.\n' +
+                  'Coba tulis pakai format ini ya:\n'
+                : 'Maaf kak, saya belum nangkap maksudnya.\n' +
+                  'Coba tulis pakai format ini ya:\n') +
               `- "jadwal gelombang ${pretty}"\n` +
               `- atau "jadwal pendaftaran gelombang ${pretty}"`
             );
@@ -9073,9 +9131,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           // Tawarkan handover ke user, jangan langsung ubah ke HUMAN
           await sendBotMessage(
             chatId,
-            'Saya belum bisa menjawab pertanyaan ini dengan pasti.\n' +
-            'Apakah Anda ingin dihubungkan ke admin/human agent?\n' +
-            'Balas dengan YA/ADMIN jika setuju, atau TIDAK jika ingin tetap dengan bot.'
+            buildBotFailHandoverOfferMessage()
           );
           return res.send({ ok: true, handoverOffer: true, reason: 'bot_fail_threshold' });
         }
@@ -9086,16 +9142,38 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // Fallback jika tidak ada data training atau RAG tidak menemukan jawaban
     const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
-    const repeatHint = 'Boleh tolong ulangi pertanyaannya dengan sedikit lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)';
-    const adminHint = 'Kalau mau dibantu admin/human agent, balas: ADMIN.';
-    const defaultFallback = (
+    const tone = getBotToneConfig();
+    const shippedFormalRepeatHint = 'Boleh tolong ulangi pertanyaannya dengan sedikit lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)';
+    const shippedFormalAdminHint = 'Kalau mau dibantu admin/human agent, balas: ADMIN.';
+    const shippedFormalFallback = (
       'Maaf kak, saya belum bisa menjawab pertanyaan itu.\n' +
-      repeatHint + '\n' +
-      adminHint
+      shippedFormalRepeatHint + '\n' +
+      shippedFormalAdminHint
     );
 
+    const repeatHint = tone.enabled
+      ? 'Boleh tulis ulang pertanyaannya agak lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)'
+      : shippedFormalRepeatHint;
+    const adminHint = tone.enabled
+      ? 'Kalau mau, aku sambungkan ke admin/human agent, balas: ADMIN.'
+      : shippedFormalAdminHint;
+
+    const defaultFallback = tone.enabled
+      ? (
+        'Maaf ya, aku belum bisa jawab pertanyaan itu.\n' +
+        repeatHint + '\n' +
+        adminHint
+      )
+      : shippedFormalFallback;
+
     const baseFallback = (fallback && fallback.value) ? String(fallback.value || '').trim() : '';
-    let out = baseFallback || defaultFallback;
+    const baseNorm = baseFallback.replace(/\s+/g, ' ').trim();
+    const formalNorm = shippedFormalFallback.replace(/\s+/g, ' ').trim();
+    const shouldOverrideDefault = tone.enabled && baseNorm && baseNorm === formalNorm;
+
+    let out = (tone.enabled && (!baseFallback || shouldOverrideDefault))
+      ? defaultFallback
+      : (baseFallback || shippedFormalFallback);
 
     // Ensure recovery instruction is always present.
     const outLower = out.toLowerCase();
@@ -9140,9 +9218,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       try {
         await sendBotMessage(
           chatId,
-          'Maaf kak, sistem kami sedang kendala sehingga pesan tadi belum terbaca dengan benar.\n' +
-            'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
-            'Kalau masih sama, balas: ADMIN agar dibantu human agent.'
+          (getBotToneConfig().enabled
+            ? 'Maaf ya, aku lagi ada kendala jadi pesan tadi belum kebaca dengan benar.\n' +
+              'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
+              'Kalau masih sama, balas: ADMIN biar dibantu human agent.'
+            : 'Maaf kak, sistem kami sedang kendala sehingga pesan tadi belum terbaca dengan benar.\n' +
+              'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
+              'Kalau masih sama, balas: ADMIN agar dibantu human agent.')
         );
       } catch (e) {
         // swallow; sendBotMessage already logs send failures

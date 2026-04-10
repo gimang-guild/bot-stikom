@@ -3114,6 +3114,13 @@ router.get('/test/status', async (req, res, next) => {
         businessConfigured: isBusinessConfigured,
         environment: process.env.NODE_ENV || 'development'
       },
+      config: {
+        dotenvConfigPath: process.env.DOTENV_CONFIG_PATH || null,
+        botTone: process.env.BOT_TONE || null,
+        botFriendlyTone: process.env.BOT_FRIENDLY_TONE || null,
+        botFriendlyOpening: process.env.BOT_FRIENDLY_OPENING || null,
+        botFriendlyClosing: process.env.BOT_FRIENDLY_CLOSING || null
+      },
       ai: {
         enabled: aiEnabled,
         provider: aiProvider
