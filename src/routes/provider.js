@@ -157,6 +157,33 @@ module.exports = function (provider) {
     return `${intro}\n\n${welcomeTrimmed}`.trim();
   }
 
+  // Optional: friendly tone for deterministic/template messages (menus, timeout, etc.)
+  // Keep OFF by default to preserve existing production wording unless enabled.
+  function getBotToneConfig() {
+    const toneRaw = (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || '').toString().trim().toLowerCase();
+    const enabled = envFlag('BOT_FRIENDLY_TONE', false) || ['casual', 'santai', 'friendly'].includes(toneRaw);
+    const opening = (process.env.BOT_FRIENDLY_OPENING || 'Siap! Aku bantu ya 👍').toString().trim();
+    const closing = (process.env.BOT_FRIENDLY_CLOSING || 'Kalau masih bingung, bilang aja—aku bantu lagi 😊').toString().trim();
+    return { enabled, opening: opening || '', closing: closing || '' };
+  }
+
+  function buildFriendlyProcessingMessage() {
+    const tone = getBotToneConfig();
+    const open = tone.opening || 'Siap! Aku bantu ya 👍';
+    // Keep it short; avoid extra emojis to keep WhatsApp tidy.
+    return `${open}\nAku cek dulu ya, jawabannya nyusul sebentar.`.trim();
+  }
+
+  function buildTotalVsDiscountChoicePrompt() {
+    const tone = getBotToneConfig();
+    const header = tone.enabled ? 'Mau pilih yang mana?' : 'Mau pilih yang mana, kak?';
+    return (
+      `${header}\n` +
+      '1) Hitung total biaya awal masuk (butir 1–4)\n' +
+      '2) Jelaskan skema potongan per gelombang'
+    );
+  }
+
   const TRAINING_STATE_CACHE_MS = (() => {
     const ms = parseInt(process.env.TRAINING_STATE_CACHE_MS || '5000', 10); // 5s default
     return Number.isFinite(ms) && ms > 0 ? ms : 5000;
@@ -2384,6 +2411,7 @@ module.exports = function (provider) {
 
   function buildNonMarketingMenuMessage(options) {
     const opts = (options && typeof options === 'object') ? options : {};
+    const tone = getBotToneConfig();
     const inferredSelection = (typeof opts.inferredSelection === 'number' && Number.isFinite(opts.inferredSelection))
       ? opts.inferredSelection
       : null;
@@ -2394,13 +2422,17 @@ module.exports = function (provider) {
       ? (
         (q ? `Pertanyaan: ${q}\n\n` : '') +
         `Ini termasuk ranah: ${label}.\n` +
-        'Kalau kamu mau, saya bisa arahkan ke kontak admin terkait (pilih 5).\n\n'
+        (tone.enabled
+          ? 'Kalau kamu mau, aku bisa arahkan ke kontak admin terkait (pilih 5).\n\n'
+          : 'Kalau kamu mau, saya bisa arahkan ke kontak admin terkait (pilih 5).\n\n')
       )
       : (q ? `Pertanyaan: ${q}\n\n` : '');
 
     return (
       header +
-      'Silakan pilih menu yang tersedia atau ketik pertanyaan kamu 😊\n\n' +
+      (tone.enabled
+        ? 'Pilih menu yang tersedia atau ketik pertanyaan kamu ya 😊\n\n'
+        : 'Silakan pilih menu yang tersedia atau ketik pertanyaan kamu 😊\n\n') +
       'Ketik angka menu berikut:\n\n' +
       '1) Akademik & Kemahasiswaan\n' +
       '2) Keuangan\n' +
@@ -2411,18 +2443,20 @@ module.exports = function (provider) {
   }
 
   function buildNonMarketingAdminContactsMessage() {
+    const tone = getBotToneConfig();
     // NOTE: Defaults are dummy. Configure real numbers via env vars.
     return (
-      'Berikut kontak admin:\n\n' +
+      (tone.enabled ? 'Ini kontak adminnya ya:\n\n' : 'Berikut kontak admin:\n\n') +
       `- Akademik & Kemahasiswaan: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[1] || '-'}\n` +
       `- Keuangan: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[2] || '-'}\n` +
       `- Program Internasional: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[3] || '-'}\n` +
       `- Kerjasama & Inkubator Bisnis: ${NON_MARKETING_DEPARTMENT_CONTACT_PHONES[4] || '-'}\n\n` +
-      'Silakan chat nomor yang sesuai ya.'
+      (tone.enabled ? 'Kalau perlu, tinggal chat nomor yang sesuai ya.' : 'Silakan chat nomor yang sesuai ya.')
     );
   }
 
   function buildNonMarketingDepartmentContactMessage(selection) {
+    const tone = getBotToneConfig();
     const n = parseInt(String(selection || ''), 10);
     if (!Number.isFinite(n) || n < 1 || n > 5) return buildNonMarketingAdminContactsMessage();
     if (n === 5) return buildNonMarketingAdminContactsMessage();
@@ -2432,13 +2466,14 @@ module.exports = function (provider) {
     if (!phone) return buildNonMarketingAdminContactsMessage();
 
     return (
-      `Kontak admin ${label} (dummy): ${phone}\n\n` +
-      'Silakan chat nomor ini ya.'
+      `Kontak admin ${label}: ${phone}\n\n` +
+      (tone.enabled ? 'Tinggal chat nomor ini ya.' : 'Silakan chat nomor ini ya.')
     );
   }
 
   function buildNonMarketingDepartmentOfferMessage(options) {
     const opts = (options && typeof options === 'object') ? options : {};
+    const tone = getBotToneConfig();
     const inferredSelection = (typeof opts.inferredSelection === 'number' && Number.isFinite(opts.inferredSelection))
       ? opts.inferredSelection
       : null;
@@ -2449,7 +2484,9 @@ module.exports = function (provider) {
     if (!label) {
       return (
         header +
-        'Kalau kamu mau, saya bisa arahkan ke kontak admin yang sesuai.\n' +
+        (tone.enabled
+          ? 'Kalau kamu mau, aku bisa arahkan ke kontak admin yang sesuai.\n'
+          : 'Kalau kamu mau, saya bisa arahkan ke kontak admin yang sesuai.\n') +
         'Balas: YA untuk minta kontak, atau TIDAK jika tidak.'
       );
     }
@@ -2457,7 +2494,9 @@ module.exports = function (provider) {
     return (
       header +
       `Ini termasuk ranah: ${label}.\n` +
-      `Kalau kamu mau, saya bisa arahkan ke kontak admin ${label}.\n` +
+      (tone.enabled
+        ? `Kalau kamu mau, aku bisa arahkan ke kontak admin ${label}.\n`
+        : `Kalau kamu mau, saya bisa arahkan ke kontak admin ${label}.\n`) +
       'Balas: YA untuk minta kontak, atau TIDAK jika tidak.'
     );
   }
@@ -4363,8 +4402,18 @@ module.exports = function (provider) {
     const replyTimeoutBehavior = (process.env.BOT_REPLY_TIMEOUT_BEHAVIOR || 'soft').toString().trim().toLowerCase();
     const replyTimeoutIsHard = replyTimeoutBehavior === 'hard';
 
-    const timeoutFallbackMessage = (process.env.BOT_REPLY_TIMEOUT_MESSAGE || '').toString().trim() ||
-      'Baik kak, saya cek dulu ya.';
+    const timeoutMessageEnv = (process.env.BOT_REPLY_TIMEOUT_MESSAGE || '').toString().trim();
+    const defaultFormalTimeoutA = 'Baik kak, saya cek dulu ya.';
+    const defaultFormalTimeoutB = 'Baik kak, saya cek dulu ya. Tidak perlu ketik ulang, jawaban menyusul sebentar.';
+    const tone = getBotToneConfig();
+
+    // If friendly tone is enabled AND the operator kept the shipped default message,
+    // automatically switch to a more natural assistant-style processing message.
+    const overrideEnvForTone = tone.enabled && timeoutMessageEnv && [defaultFormalTimeoutA, defaultFormalTimeoutB].includes(timeoutMessageEnv);
+
+    const timeoutFallbackMessage = (timeoutMessageEnv && !overrideEnvForTone)
+      ? timeoutMessageEnv
+      : (tone.enabled ? buildFriendlyProcessingMessage() : (timeoutMessageEnv || defaultFormalTimeoutA));
 
     // Trigger fallback at (or after) the configured timeout.
     // Firing early often caused an awkward double-message when the real answer
@@ -4963,7 +5012,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               update: { state: currentState, data: repromptData }
             });
 
-            await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
+            await sendBotMessage(chatId, buildTotalVsDiscountChoicePrompt());
             return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
           }
 
@@ -8573,7 +8622,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               } catch (e) {
                 logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice');
               }
-              await sendBotMessage(chatId, 'Mau pilih yang mana, kak?\n1) Hitung total biaya awal masuk (butir 1–4)\n2) Jelaskan skema potongan per gelombang');
+              await sendBotMessage(chatId, buildTotalVsDiscountChoicePrompt());
               return res.send({ ok: true, source: 'followup_disambiguate_total_vs_discount' });
             }
 

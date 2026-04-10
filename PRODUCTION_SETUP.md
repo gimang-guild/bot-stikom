@@ -91,6 +91,22 @@ ADMIN_PASSWORD_PLAIN="PasswordKuatKamu" node src/scripts/generateSecrets.js
 
 Copy output `JWT_SECRET="..."` dan `ADMIN_PASSWORD="..."` ke `.env.production.local`.
 
+### 2.3 (Opsional) Gaya bahasa Tiko (lebih natural)
+
+Kalau ingin Tiko terdengar seperti asisten virtual (lebih santai, pakai "aku/kamu", dan boleh emoji secukupnya), set di `.env.production.local`:
+
+```env
+BOT_TONE="casual"
+
+# Opsional (contoh yang kamu minta)
+BOT_FRIENDLY_OPENING="Siap! Aku bantu ya 👍"
+BOT_FRIENDLY_CLOSING="Kalau masih bingung, bilang aja—aku bantu lagi 😊"
+```
+
+Catatan:
+- Saat `BOT_TONE=casual` aktif, beberapa pesan template (menu & pesan cepat "cek dulu ya" saat proses lama) ikut menyesuaikan otomatis.
+- Kalau kamu set `BOT_REPLY_TIMEOUT_MESSAGE` custom, pesan timeout akan mengikuti custom itu.
+
 ---
 
 ## 3) Migrasi Database (production)
