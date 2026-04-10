@@ -84,6 +84,25 @@ const cors = require('cors');
 const crypto = require('crypto');
 const logger = require('./logger');
 
+// Optional: prefer IPv4 DNS resolution in environments with broken IPv6.
+// Supabase pooler endpoints can resolve to AAAA records; if your VPS has no working IPv6 route,
+// DB connections may fail and the app will look like it's "reset".
+// Set either:
+// - DNS_RESULT_ORDER=ipv4first (or ipv6first/verbatim)
+// - DNS_IPV4_FIRST=true
+try {
+  const dns = require('dns');
+  const order = String(process.env.DNS_RESULT_ORDER || '').trim();
+  const ipv4First = String(process.env.DNS_IPV4_FIRST || '').toLowerCase() === 'true';
+  const picked = order || (ipv4First ? 'ipv4first' : '');
+  if (picked && typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder(picked);
+    logger.info({ dnsResultOrder: picked }, '[Config] DNS result order configured');
+  }
+} catch (e) {
+  // ignore
+}
+
 // Quick config sanity log (helps verify production env files are actually loaded)
 try {
   logger.info({

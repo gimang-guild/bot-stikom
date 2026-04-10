@@ -29,14 +29,81 @@ require('dotenv').config({ path: envPath, quiet: true, override: true });
 const prisma = require('../src/db');
 
 function safeParseDbUrl(databaseUrl) {
-	if (!databaseUrl) return { host: null, database: null };
+	if (!databaseUrl) {
+		return {
+			protocol: null,
+			host: null,
+			hostname: null,
+			port: null,
+			database: null,
+			username: null,
+			sslmode: null,
+			hasHash: false,
+			isSupabasePooler: false
+		};
+	}
+
 	try {
 		const parsed = new URL(databaseUrl);
 		const database = (parsed.pathname || '').replace(/^\//, '') || null;
-		return { host: parsed.host || null, database };
+		const hostname = parsed.hostname || null;
+		const sslmode = parsed.searchParams.get('sslmode') || null;
+		const hasHash = Boolean(parsed.hash);
+		const isSupabasePooler = Boolean(hostname && /(?:^|\.)pooler\.supabase\.com$/i.test(hostname));
+
+		return {
+			protocol: parsed.protocol || null,
+			host: parsed.host || null,
+			hostname,
+			port: parsed.port || null,
+			database,
+			username: parsed.username || null,
+			sslmode,
+			hasHash,
+			isSupabasePooler
+		};
 	} catch {
-		return { host: null, database: null };
+		return {
+			protocol: null,
+			host: null,
+			hostname: null,
+			port: null,
+			database: null,
+			username: null,
+			sslmode: null,
+			hasHash: false,
+			isSupabasePooler: false
+		};
 	}
+}
+
+function buildHints({ target, errorMessage }) {
+	const hints = [];
+	const msg = String(errorMessage || '');
+
+	if (target?.isSupabasePooler && target?.username === 'postgres') {
+		hints.push(
+			"Supabase session pooler requires username like 'postgres.<project_ref>' (not just 'postgres'). Copy the Session pooler connection string from Supabase Dashboard → Connect."
+		);
+	}
+
+	if (target?.hasHash) {
+		hints.push(
+			'DATABASE_URL contains a URL fragment (#...). This often means your password has an unencoded #; URL-encode it as %23 or copy the connection string from Supabase dashboard.'
+		);
+	}
+
+	if (/circuit breaker open: too many authentication errors/i.test(msg)) {
+		hints.push(
+			'Supabase pooler circuit breaker is open due to repeated failed logins. Stop the app to avoid retries, fix DATABASE_URL credentials, then wait ~1–5 minutes before testing again.'
+		);
+	}
+
+	if (/password authentication failed/i.test(msg) || /authentication failed/i.test(msg)) {
+		hints.push('Credentials rejected: re-check DATABASE_URL username/password (and URL-encoding for special characters).');
+	}
+
+	return hints;
 }
 
 async function main() {
@@ -44,22 +111,25 @@ async function main() {
 		throw new Error(`DATABASE_URL is missing or invalid in ${envPath}`);
 	}
 
-	const { host, database } = safeParseDbUrl(process.env.DATABASE_URL);
+	const target = safeParseDbUrl(process.env.DATABASE_URL);
 
 	const rows = await prisma.$queryRawUnsafe(
 		"SELECT now() as now, current_database() as db, inet_server_addr() as server_addr, inet_server_port() as server_port"
 	);
 
-	console.log('DB_OK', { envPath, target: { host, database }, rows });
+	console.log('DB_OK', { envPath, target, rows });
 }
 
 main()
 	.catch((err) => {
-		const { host, database } = safeParseDbUrl(process.env.DATABASE_URL);
+		const target = safeParseDbUrl(process.env.DATABASE_URL);
+		const message = err?.message || String(err);
+		const hints = buildHints({ target, errorMessage: message });
 		console.error('DB_ERR', {
 			envPath,
-			target: { host, database },
-			message: err?.message || String(err)
+			target,
+			message,
+			hints: hints.length ? hints : undefined
 		});
 		process.exitCode = 1;
 	})
