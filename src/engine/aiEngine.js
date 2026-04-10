@@ -1,6 +1,31 @@
 const { OpenAI } = require('openai');
 const logger = require('../logger');
 
+function envFlag(name, defaultValue = false) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null) return defaultValue;
+  const v = String(raw).trim().toLowerCase();
+  if (!v) return defaultValue;
+  return v === 'true' || v === '1' || v === 'yes' || v === 'y' || v === 'on';
+}
+
+function getBotToneConfig() {
+  const botName = (process.env.BOT_NAME || process.env.BOT_DISPLAY_NAME || '').toString().trim();
+  const toneRaw = (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || '').toString().trim().toLowerCase();
+  const enableFriendlyTone = envFlag('BOT_FRIENDLY_TONE', false) || ['casual', 'santai', 'friendly'].includes(toneRaw);
+
+  // Optional opening/closing wrappers (applied via prompt instruction).
+  const opening = (process.env.BOT_FRIENDLY_OPENING || 'Siap! Aku bantu ya 👍').toString().trim();
+  const closing = (process.env.BOT_FRIENDLY_CLOSING || 'Kalau masih bingung, bilang aja—aku bantu lagi 😊').toString().trim();
+
+  return {
+    botName,
+    enableFriendlyTone,
+    opening: opening || '',
+    closing: closing || ''
+  };
+}
+
 // AI Reply Engine menggunakan model OpenAI (default: gpt-5.2)
 class AIReplyEngine {
   constructor(apiKey, model = 'gpt-5.2', options = {}) {
@@ -43,11 +68,26 @@ class AIReplyEngine {
 
   // Build system prompt untuk bot personality
   buildSystemPrompt(trainingData = '') {
-    const basePrompt = `Anda adalah customer service bot yang helpful, ramah, dan profesional.
-Anda menjawab pertanyaan dengan singkat, jelas, dan relevan.
+    const tone = getBotToneConfig();
+    const subject = tone.enableFriendlyTone ? 'Kamu' : 'Anda';
+    const identity = tone.enableFriendlyTone ? 'asisten virtual customer service' : 'customer service bot';
+    const basePrompt = `${subject} adalah ${identity} yang helpful, ramah, dan profesional.
+${subject} menjawab pertanyaan dengan singkat, jelas, dan relevan.
 Hindari informasi yang tidak perlu.
 
-Jika tersedia Data Produk/FAQ (konteks), Anda WAJIB hanya menjawab berdasarkan informasi yang ada di data tersebut.
+${tone.botName ? `Nama asisten: ${tone.botName}.` : ''}
+
+${tone.enableFriendlyTone ? `Gaya bahasa (WAJIB):
+- Gunakan gaya chat yang hangat dan natural seperti asisten virtual.
+- Gunakan kata "aku" untuk diri sendiri dan "kamu" untuk user (hindari "Anda" kecuali diminta).
+- Boleh gunakan emoji secukupnya (maks 1 emoji per jawaban) bila sesuai konteks.
+- Jangan gunakan kalimat yang terdengar seperti sistem/robot (mis. "sistem kami", "berdasarkan konteks", "dari data", "engine AI").
+${tone.opening ? `- Jika cocok, awali jawaban dengan kalimat singkat: "${tone.opening}"` : ''}
+${tone.closing ? `- Jika cocok, akhiri jawaban dengan penutup ramah: "${tone.closing}"` : ''}
+- Jika ingin mengatakan "di sini", pastikan menyertakan link/nomor yang benar-benar ADA di data. Jika tidak ada, jangan bilang "di sini"; minta user hubungi admin.
+` : ''}
+
+Jika tersedia Data Produk/FAQ (konteks), ${subject} WAJIB hanya menjawab berdasarkan informasi yang ada di data tersebut.
 Jangan menambah informasi dari luar, jangan berimajinasi, dan jangan mengisi detail yang tidak ada di data.
 
 Sebelum menjawab, baca dan pahami SELURUH Data Produk/FAQ yang diberikan.
@@ -156,7 +196,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
     6. Jika pertanyaan hanya menanyakan "biaya pendaftaran" atau "rincian biaya pendaftaran" untuk suatu program (tanpa kata potongan/diskon/gelombang), fokuskan jawaban pada daftar komponen biaya utamanya: misalnya biaya pendaftaran, dana pendidikan pokok (DPP), biaya bahasa tambahan, biaya per semester, dan komponen lain yang jelas tertulis di konteks. Berikan gambaran umum yang rapi.
     7. Untuk skema potongan atau gelombang pada kasus seperti nomor 6, cukup sebut secara singkat bahwa terdapat potongan per gelombang sesuai konteks (misalnya Gelombang Khusus, I, II, III, IV). Jangan memaksa merinci semuanya jika pertanyaannya belum meminta.
     8. Jika pertanyaan secara eksplisit menyebut "potongan" atau "diskon" dan "pendaftaran", jelaskan potongan per gelombang secara selengkap mungkin sesuai yang tertulis di konteks.
-    9. Jawab dengan bahasa Indonesia yang singkat, jelas, dan mudah dipahami. Di akhir jawaban, tambahkan satu kalimat tanya yang sopan untuk menawarkan penjelasan tambahan (misalnya "Kalau mau, saya bisa jelaskan juga skema potongan per gelombang.").`;
+    9. Jawab dengan bahasa Indonesia yang singkat, jelas, dan mudah dipahami. Di akhir jawaban, tambahkan satu kalimat penutup ramah (boleh berupa pertanyaan singkat atau ajakan) untuk menawarkan bantuan lanjutan (misalnya "Kalau masih bingung, bilang aja ya—aku bantu lagi.").`;
 
       const completion = await this.client.chat.completions.create({
         model: this.model,
