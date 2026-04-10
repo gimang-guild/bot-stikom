@@ -6,17 +6,70 @@ const dotenv = require('dotenv');
 const fs = require('fs');
 const path = require('path');
 const isProductionEnv = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
-const defaultProdEnvPath = (() => {
+const prodLocalEnvAbs = path.join(__dirname, '..', '.env.production.local');
+const prodEnvAbs = path.join(__dirname, '..', '.env.production');
+
+function fileExists(p) {
   try {
-    const prodLocal = path.join(__dirname, '..', '.env.production.local');
-    if (fs.existsSync(prodLocal)) return '.env.production.local';
-  } catch (e) {
-    // ignore
+    return Boolean(p) && fs.existsSync(p);
+  } catch {
+    return false;
   }
-  return '.env.production';
-})();
-const dotenvPath = process.env.DOTENV_CONFIG_PATH ||
-  (isProductionEnv ? defaultProdEnvPath : '.env');
+}
+
+function redactDatabaseUrl(raw) {
+  try {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const u = new URL(s);
+    const database = (u.pathname || '').replace(/^\//, '') || null;
+    const hasPassword = Boolean(u.password);
+    return {
+      protocol: u.protocol || null,
+      host: u.hostname || null,
+      port: u.port ? String(u.port) : null,
+      database,
+      usernamePresent: Boolean(u.username),
+      passwordPresent: hasPassword,
+      sslmode: u.searchParams ? (u.searchParams.get('sslmode') || null) : null,
+      // Useful when diagnosing pooler issues
+      connectTimeout: u.searchParams ? (u.searchParams.get('connect_timeout') || null) : null,
+    };
+  } catch {
+    return { invalid: true };
+  }
+}
+
+function resolveDotenvPath() {
+  const explicit = process.env.DOTENV_CONFIG_PATH ? String(process.env.DOTENV_CONFIG_PATH).trim() : '';
+  const hasProdLocal = fileExists(prodLocalEnvAbs);
+
+  if (!isProductionEnv) {
+    return { dotenvPath: explicit || '.env', explicit: explicit || null, usedProdLocalOverride: false };
+  }
+
+  // Production:
+  // - Default preference: .env.production.local (if present) over .env.production
+  // - Respect custom DOTENV_CONFIG_PATH (absolute path or a non-standard filename)
+  // - But if DOTENV_CONFIG_PATH is the default '.env.production' and local exists, prefer local
+  const normalizedExplicit = explicit.replace(/\\/g, '/');
+  const isDefaultProdExplicit = normalizedExplicit === '.env.production' || normalizedExplicit === '.env.production.local';
+  const isCustomExplicit = Boolean(explicit) && !isDefaultProdExplicit;
+
+  if (isCustomExplicit) {
+    return { dotenvPath: explicit, explicit, usedProdLocalOverride: false };
+  }
+
+  if (hasProdLocal) {
+    const usedOverride = Boolean(explicit) && normalizedExplicit === '.env.production';
+    return { dotenvPath: '.env.production.local', explicit: explicit || null, usedProdLocalOverride: usedOverride };
+  }
+
+  return { dotenvPath: explicit || '.env.production', explicit: explicit || null, usedProdLocalOverride: false };
+}
+
+const dotenvResolved = resolveDotenvPath();
+const dotenvPath = dotenvResolved.dotenvPath;
 dotenv.config({
   path: dotenvPath,
   // PM2 or shell exports can keep stale values around between restarts.
@@ -35,7 +88,12 @@ const logger = require('./logger');
 try {
   logger.info({
     dotenvPath,
+    dotenvExplicit: dotenvResolved.explicit,
+    dotenvUsedProdLocalOverride: dotenvResolved.usedProdLocalOverride,
+    dotenvProdLocalExists: fileExists(prodLocalEnvAbs),
+    dotenvProdExists: fileExists(prodEnvAbs),
     nodeEnv: process.env.NODE_ENV || null,
+    databaseTarget: redactDatabaseUrl(process.env.DATABASE_URL),
     botTone: (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || null),
     botFriendlyTone: process.env.BOT_FRIENDLY_TONE || null,
     botAutoTone: process.env.BOT_AUTO_TONE || null,

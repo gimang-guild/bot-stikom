@@ -1,6 +1,18 @@
 /* eslint-disable no-console */
 
-require('dotenv').config({ path: '.env.production' });
+const fs = require('fs');
+const dotenv = require('dotenv');
+
+function pickEnvPath() {
+	if (process.env.DOTENV_CONFIG_PATH) return process.env.DOTENV_CONFIG_PATH;
+	const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+	if (!isProd) return '.env';
+	if (fs.existsSync('.env.production.local')) return '.env.production.local';
+	return '.env.production';
+}
+
+const envPath = pickEnvPath();
+dotenv.config({ path: envPath });
 
 const prisma = require('../src/db');
 
@@ -25,6 +37,7 @@ function redactTokens(raw) {
 }
 
 async function main() {
+	console.log('ENV_PATH', envPath);
 	const total = await prisma.setting.count();
 	const sample = await prisma.setting.findMany({
 		select: { key: true },

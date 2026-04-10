@@ -1,11 +1,19 @@
 /* eslint-disable no-console */
 
+const fs = require('fs');
+
 const args = new Set(process.argv.slice(2));
 const forceProd = args.has('--prod');
 
-const envPath =
-	process.env.DOTENV_CONFIG_PATH ||
-	(forceProd ? '.env.production' : ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env'));
+function pickEnvPath() {
+	if (process.env.DOTENV_CONFIG_PATH) return process.env.DOTENV_CONFIG_PATH;
+	const isProd = forceProd || (String(process.env.NODE_ENV || '').toLowerCase() === 'production');
+	if (!isProd) return '.env';
+	if (fs.existsSync('.env.production.local')) return '.env.production.local';
+	return '.env.production';
+}
+
+const envPath = pickEnvPath();
 
 require('dotenv').config({ path: envPath, quiet: true });
 

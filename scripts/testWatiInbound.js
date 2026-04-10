@@ -1,6 +1,18 @@
 /* eslint-disable no-console */
 
-require('dotenv').config({ path: '.env.production' });
+const fs = require('fs');
+const dotenv = require('dotenv');
+
+function pickEnvPath() {
+	if (process.env.DOTENV_CONFIG_PATH) return process.env.DOTENV_CONFIG_PATH;
+	const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+	if (!isProd) return '.env';
+	if (fs.existsSync('.env.production.local')) return '.env.production.local';
+	return '.env.production';
+}
+
+const envPath = pickEnvPath();
+dotenv.config({ path: envPath });
 
 const axios = require('axios');
 
@@ -14,7 +26,7 @@ function mask(s, keep = 4) {
 async function main() {
 	const baseUrl = process.argv[2] || 'https://marketing-stikom.my.id';
 	const token = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
-	if (!token) throw new Error('WHATSAPP_WEBHOOK_VERIFY_TOKEN is empty in .env.production');
+	if (!token) throw new Error(`WHATSAPP_WEBHOOK_VERIFY_TOKEN is empty in ${envPath}`);
 
 	const url = `${baseUrl.replace(/\/$/, '')}/wati/webhook?token=${encodeURIComponent(token)}`;
 
@@ -32,6 +44,7 @@ async function main() {
 	console.log('WATI_POST_OK', {
 		status: resp.status,
 		baseUrl,
+		envPath,
 		tokenTail: mask(token),
 		responseBody: typeof resp.data === 'string' ? resp.data : resp.data
 	});
