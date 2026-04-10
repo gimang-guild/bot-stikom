@@ -62,7 +62,14 @@ Solusi aman (tanpa kehilangan secret):
 ```bash
 cd ~/bot-stikom
 test -f .env.production.local || cp .env.production .env.production.local
-git restore .env.production
+
+# Kembalikan template .env.production dari git (kalau file ini memang dikenal git)
+git restore .env.production 2>/dev/null || git checkout -- .env.production 2>/dev/null || true
+
+# Jika masih gagal (mis. "pathspec did not match" atau tetap menghalangi pull),
+# pindahkan file lokalnya. Konfigurasi production sebaiknya disimpan di .env.production.local.
+test -f .env.production && mv .env.production .env.production.serverbak.$(date +%F_%H%M%S)
+
 git pull
 ```
 
