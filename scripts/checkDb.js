@@ -24,7 +24,7 @@ function pickEnvPath() {
 
 const envPath = pickEnvPath();
 
-require('dotenv').config({ path: envPath, quiet: true });
+require('dotenv').config({ path: envPath, quiet: true, override: true });
 
 const prisma = require('../src/db');
 
