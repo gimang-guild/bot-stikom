@@ -27,20 +27,27 @@
 4. Tunggu ~2 menit sampai database selesai dibuat
 
 ### 3. Dapatkan Connection String
-1. Di dashboard Supabase, buka **Settings** (ikon gear di sidebar kiri)
-2. Pilih **Database**
-3. Scroll ke bagian **"Connection string"**
-4. Pilih mode **"URI"** 
-5. Copy connection string yang formatnya seperti:
-   ```
-   postgresql://postgres:[YOUR-PASSWORD]@db.xxxxxxxxxxxxx.supabase.co:5432/postgres
-   ```
-6. Ganti `[YOUR-PASSWORD]` dengan password database yang Anda buat tadi
+1. Di dashboard Supabase, klik tombol **Connect** (di bagian atas)
+2. Pilih metode koneksi sesuai lingkungan server Anda:
 
-**Contoh Connection String:**
+**A) Direct connection (untuk server persist; IPv6 by default)**
 ```
-postgresql://postgres:MySecurePassword123@db.abcdefghijklmn.supabase.co:6543/postgres
+postgresql://postgres:[YOUR-PASSWORD]@db.[PROJECT_REF].supabase.co:5432/postgres?sslmode=require
 ```
+
+**B) Pooler Session mode (recommended untuk server IPv4-only)**
+```
+postgresql://postgres.[PROJECT_REF]:[YOUR-PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres?sslmode=require
+```
+
+**C) Pooler Transaction mode (serverless/koneksi singkat; Prisma perlu pgbouncer=true)**
+```
+postgresql://postgres:[YOUR-PASSWORD]@db.[PROJECT_REF].supabase.co:6543/postgres?sslmode=require&pgbouncer=true&connection_limit=1
+```
+
+Catatan:
+- Jika server Anda tidak mendukung IPv6, Direct connection sering gagal → gunakan Pooler Session mode.
+- Untuk Pooler Session mode, username harus `postgres.[PROJECT_REF]`.
 
 ---
 
@@ -48,12 +55,16 @@ postgresql://postgres:MySecurePassword123@db.abcdefghijklmn.supabase.co:6543/pos
 
 ### 1. Update File `.env`
 
-Buka file `.env` di root project Anda dan update `DATABASE_URL`:
+Buka file `.env` di root project Anda dan isi `DATABASE_URL` sesuai metode koneksi yang Anda pilih.
 
+Contoh (Pooler Session mode untuk IPv4):
 ```bash
-# === DATABASE ===
-# Supabase PostgreSQL Connection
-DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@db.xxxxxxxxxxxxx.supabase.co:6543/postgres"
+DATABASE_URL="postgresql://postgres.YOUR_PROJECT_REF:YOUR_PASSWORD@aws-0-YOUR_REGION.pooler.supabase.com:5432/postgres?sslmode=require"
+```
+
+Contoh (Direct connection):
+```bash
+DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@db.YOUR_PROJECT_REF.supabase.co:5432/postgres?sslmode=require"
 ```
 
 **⚠️ PENTING:**
@@ -63,24 +74,21 @@ DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@db.xxxxxxxxxxxxx.supabase.co:6
 
 ### 2. Update File `.env.production` (Opsional)
 
-Jika Anda memiliki environment production terpisah:
+Jika Anda punya environment production terpisah, sebaiknya:
+- Simpan template aman di `.env.production` (tanpa secret), dan
+- Simpan secret asli di `.env.production.local` di server.
 
+Minimal:
 ```bash
-DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@db.xxxxxxxxxxxxx.supabase.co:6543/postgres"
 NODE_ENV="production"
 ```
 
-### 3. Connection Pooling (Opsional - Untuk Production)
+### 3. Pooler (Opsional - Untuk Production)
 
-Supabase menyediakan **connection pooler** untuk performa lebih baik:
+Jika server Anda IPv4-only, gunakan **Pooler Session mode** (host `aws-0-[REGION].pooler.supabase.com` port `5432`, user `postgres.[PROJECT_REF]`).
 
-1. Di Supabase Dashboard → **Database** → **Connection Pooling**
-2. Copy **Connection Pooling String** (port `6543` dengan `?pgbouncer=true`)
-3. Gunakan ini untuk production:
-
-```bash
-DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@db.xxxxxxxxxxxxx.supabase.co:6543/postgres?pgbouncer=true&connection_limit=1"
-```
+Jika Anda butuh **Transaction mode** (mis. banyak koneksi transient), gunakan port `6543`.
+Untuk Prisma, tambahkan `pgbouncer=true` karena prepared statements tidak didukung di transaction mode.
 
 **Update `schema.prisma` untuk pooling:**
 ```prisma

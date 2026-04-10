@@ -1,16 +1,25 @@
 /* eslint-disable no-console */
 
 const fs = require('fs');
+const path = require('path');
 
 const args = new Set(process.argv.slice(2));
 const forceProd = args.has('--prod');
 
+const projectRoot = path.resolve(__dirname, '..');
+
+function resolveFromProjectRoot(p) {
+	const s = String(p || '').trim();
+	if (!s) return s;
+	return path.isAbsolute(s) ? s : path.resolve(projectRoot, s);
+}
+
 function pickEnvPath() {
-	if (process.env.DOTENV_CONFIG_PATH) return process.env.DOTENV_CONFIG_PATH;
+	if (process.env.DOTENV_CONFIG_PATH) return resolveFromProjectRoot(process.env.DOTENV_CONFIG_PATH);
 	const isProd = forceProd || (String(process.env.NODE_ENV || '').toLowerCase() === 'production');
-	if (!isProd) return '.env';
-	if (fs.existsSync('.env.production.local')) return '.env.production.local';
-	return '.env.production';
+	if (!isProd) return resolveFromProjectRoot('.env');
+	if (fs.existsSync(resolveFromProjectRoot('.env.production.local'))) return resolveFromProjectRoot('.env.production.local');
+	return resolveFromProjectRoot('.env.production');
 }
 
 const envPath = pickEnvPath();
@@ -46,7 +55,12 @@ async function main() {
 
 main()
 	.catch((err) => {
-		console.error('DB_ERR', err?.message || err);
+		const { host, database } = safeParseDbUrl(process.env.DATABASE_URL);
+		console.error('DB_ERR', {
+			envPath,
+			target: { host, database },
+			message: err?.message || String(err)
+		});
 		process.exitCode = 1;
 	})
 	.finally(async () => {

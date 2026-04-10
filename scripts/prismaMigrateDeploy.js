@@ -1,13 +1,29 @@
 /* eslint-disable no-console */
 
 const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 
 const args = new Set(process.argv.slice(2));
 const forceProd = args.has('--prod');
 
-const envPath =
-  process.env.DOTENV_CONFIG_PATH ||
-  (forceProd ? '.env.production' : ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env'));
+const projectRoot = path.resolve(__dirname, '..');
+
+function resolveFromProjectRoot(p) {
+  const s = String(p || '').trim();
+  if (!s) return s;
+  return path.isAbsolute(s) ? s : path.resolve(projectRoot, s);
+}
+
+function pickEnvPath() {
+  if (process.env.DOTENV_CONFIG_PATH) return resolveFromProjectRoot(process.env.DOTENV_CONFIG_PATH);
+  const isProd = forceProd || (String(process.env.NODE_ENV || '').toLowerCase() === 'production');
+  if (!isProd) return resolveFromProjectRoot('.env');
+  if (fs.existsSync(resolveFromProjectRoot('.env.production.local'))) return resolveFromProjectRoot('.env.production.local');
+  return resolveFromProjectRoot('.env.production');
+}
+
+const envPath = pickEnvPath();
 
 require('dotenv').config({ path: envPath, quiet: true });
 

@@ -2,18 +2,27 @@
 // Usage: node scripts/testWatiSend.js <toChatId> [message]
 
 const fs = require('fs');
+const path = require('path');
 const dotenv = require('dotenv');
 
+const projectRoot = path.resolve(__dirname, '..');
+
+function resolveFromProjectRoot(p) {
+  const s = String(p || '').trim();
+  if (!s) return s;
+  return path.isAbsolute(s) ? s : path.resolve(projectRoot, s);
+}
+
 function pickEnvPath() {
-  if (process.env.DOTENV_CONFIG_PATH) return process.env.DOTENV_CONFIG_PATH;
+  if (process.env.DOTENV_CONFIG_PATH) return resolveFromProjectRoot(process.env.DOTENV_CONFIG_PATH);
   const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
-  if (!isProd) return '.env';
-  if (fs.existsSync('.env.production.local')) return '.env.production.local';
-  return '.env.production';
+  if (!isProd) return resolveFromProjectRoot('.env');
+  if (fs.existsSync(resolveFromProjectRoot('.env.production.local'))) return resolveFromProjectRoot('.env.production.local');
+  return resolveFromProjectRoot('.env.production');
 }
 
 const envPath = pickEnvPath();
-dotenv.config({ path: envPath });
+dotenv.config({ path: envPath, quiet: true });
 
 const { WhatsAppBusinessProvider } = require('../src/providers/whatsappBusinessProvider');
 
