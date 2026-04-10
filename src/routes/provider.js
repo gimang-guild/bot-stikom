@@ -1,5 +1,6 @@
 const express = require('express');
-const router = express.Router();
+// NOTE: Router must be created inside the factory export so multiple invocations
+// (e.g. in tests) don't share handlers/state unexpectedly.
 const prisma = require('../db');
 const logger = require('../logger');
 const { requireWebhookToken } = require('../middleware/webhookToken');
@@ -33,6 +34,7 @@ const HAS_BUNDLED_RAG_INDEX = (() => {
 
 // expecting body: { chatId, text }
 module.exports = function (provider) {
+  const router = express.Router();
   // provider is injected (adapter)
 
   function isHardSessionResetCommand(rawText) {
@@ -127,7 +129,7 @@ module.exports = function (provider) {
   }
 
   // Optional: bot identity / intro on the first message.
-  // - If BOT_INTRO_MESSAGE is set, it will be sent as a prefix to welcome_message.
+  // - If BOT_INTRO_MESSAGE is set, it will be sent as a SEPARATE first message once per session.
   // - If BOT_INTRO_MESSAGE is empty but BOT_NAME is set, a default intro will be generated.
   // - If neither is set, behavior remains unchanged.
   const BOT_DISPLAY_NAME = (process.env.BOT_NAME || process.env.BOT_DISPLAY_NAME || '').toString().trim();
@@ -135,26 +137,14 @@ module.exports = function (provider) {
     const raw = (process.env.BOT_INTRO_MESSAGE || '').toString().trim();
     if (raw) return raw;
     if (!BOT_DISPLAY_NAME) return '';
+    // Default intro copy (tone will be auto-adjusted by autoToneOutboundText when enabled).
     return `Halo, perkenalkan saya ${BOT_DISPLAY_NAME}, asisten dari ITB STIKOM Bali. Saya siap membantu kakak seputar PMB, biaya, prodi, jadwal, dan info kampus.`;
   })();
 
   function buildWelcomeMessageWithIntro(welcomeValue) {
-    const welcomeRaw = (welcomeValue === null || welcomeValue === undefined) ? '' : String(welcomeValue);
-    const welcomeTrimmed = welcomeRaw.trim();
-    const intro = String(BOT_INTRO_MESSAGE || '').trim();
-
-    if (!intro) return welcomeRaw;
-    if (!welcomeTrimmed) return intro;
-
-    // Avoid duplicating intro if the welcome message already introduces the bot.
-    const lower = welcomeTrimmed.toLowerCase();
-    const nameLower = BOT_DISPLAY_NAME ? BOT_DISPLAY_NAME.toLowerCase() : '';
-    const alreadyHasIntro =
-      /perkenalkan\s+saya/i.test(lower) ||
-      (nameLower && lower.includes(nameLower) && /(perkenalkan|asisten)/i.test(lower));
-
-    if (alreadyHasIntro) return welcomeTrimmed;
-    return `${intro}\n\n${welcomeTrimmed}`.trim();
+    // Kept for backward compatibility (historically: prefixed BOT_INTRO_MESSAGE).
+    // Intro is now sent as a separate message once per session.
+    return (welcomeValue === null || welcomeValue === undefined) ? '' : String(welcomeValue);
   }
 
   // Optional: friendly tone for deterministic/template messages (menus, timeout, etc.)
@@ -4652,6 +4642,55 @@ module.exports = function (provider) {
       }
 
       return res.send({ ok: true, info: 'In human mode' });
+    }
+
+    // BOT mode confirmed: optionally send intro once per session.
+    // Must run BEFORE reply deadline starts, so timeout/progress messages never appear before the intro.
+    const introText = String(BOT_INTRO_MESSAGE || '').trim();
+    if (introText) {
+      try {
+        const thresholdHoursRaw = parseInt(process.env.WELCOME_THRESHOLD_HOURS || '24', 10);
+        const thresholdHours = (Number.isFinite(thresholdHoursRaw) && thresholdHoursRaw > 0) ? thresholdHoursRaw : 24;
+        const msPerHour = 1000 * 60 * 60;
+
+        const lastSeenAt = (existingChat && existingChat.lastSeenAt) ? new Date(existingChat.lastSeenAt) : null;
+        const lastSeenValid = lastSeenAt && !Number.isNaN(lastSeenAt.getTime());
+        const hoursSinceLastSeen = lastSeenValid ? ((now - lastSeenAt) / msPerHour) : null;
+
+        const introSentAtRaw = (sessionData && sessionData.introSentAt) ? String(sessionData.introSentAt) : '';
+        const introSentAt = introSentAtRaw ? new Date(introSentAtRaw) : null;
+        const introSentValid = introSentAt && !Number.isNaN(introSentAt.getTime());
+        const hoursSinceIntro = introSentValid ? ((now - introSentAt) / msPerHour) : null;
+
+        const staleByLastSeen = !lastSeenValid || (hoursSinceLastSeen !== null && hoursSinceLastSeen > thresholdHours);
+        const staleByIntro = !introSentValid || (hoursSinceIntro !== null && hoursSinceIntro > thresholdHours);
+        const shouldSendIntro = (!existingChat) || staleByLastSeen || staleByIntro;
+
+        if (shouldSendIntro) {
+          // Reserve intro flag BEFORE sending to reduce duplicates on quick retries.
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = { ...(sessionData || {}) };
+            newData.introSent = true;
+            newData.introSentAt = now.toISOString();
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+
+            // Keep local view in sync for this request.
+            sessionData.introSent = true;
+            sessionData.introSentAt = newData.introSentAt;
+          } catch (e) {
+            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to persist intro flag');
+          }
+
+          await sendBotMessageOriginal(chatId, introText);
+        }
+      } catch (e) {
+        logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Intro send failed');
+      }
     }
 
     // BOT mode confirmed: enforce reply deadline from this point.

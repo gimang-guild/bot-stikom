@@ -54,6 +54,11 @@ describe('Provider webhook', () => {
     jest.resetModules();
     jest.clearAllMocks();
 
+    // Ensure intro-related env flags don't leak between tests.
+    delete process.env.BOT_INTRO_MESSAGE;
+    delete process.env.BOT_NAME;
+    delete process.env.BOT_DISPLAY_NAME;
+
     // Simple stateful stores so multi-request follow-ups behave like production.
     sessionStore = new Map(); // chatId -> { chatId, state, data }
     chatStore = new Map(); // chatId -> [{ direction, message, at }]
@@ -103,6 +108,68 @@ describe('Provider webhook', () => {
     app = express();
     app.use(express.json());
     app.use('/provider', providerRouterFactory(provider));
+  });
+
+  test('with BOT_INTRO_MESSAGE enabled: greeting-only sends intro first, then welcome', async () => {
+    process.env.BOT_INTRO_MESSAGE = 'INTRO_TIKO';
+
+    // Build a fresh app AFTER setting env so the route captures the updated intro.
+    const app2 = express();
+    app2.use(express.json());
+    app2.use('/provider', providerRouterFactory(provider));
+
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null); // fallback_message
+
+    const res = await request(app2)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Halo' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('welcome_only');
+
+    expect(provider.sendMessage).toHaveBeenCalledTimes(2);
+    expect(provider.sendMessage.mock.calls[0]).toEqual(['user1', 'INTRO_TIKO']);
+    expect(provider.sendMessage.mock.calls[1]).toEqual(['user1', 'WELCOME_MENU']);
+
+    const persisted = sessionStore.get('user1');
+    expect(persisted).toBeTruthy();
+    expect(persisted.data && persisted.data.introSent).toBe(true);
+    expect(persisted.data && typeof persisted.data.introSentAt).toBe('string');
+  });
+
+  test('with BOT_INTRO_MESSAGE enabled: intro is not re-sent within threshold when already sent', async () => {
+    process.env.BOT_INTRO_MESSAGE = 'INTRO_TIKO';
+
+    // Build a fresh app AFTER setting env so the route captures the updated intro.
+    const app2 = express();
+    app2.use(express.json());
+    app2.use('/provider', providerRouterFactory(provider));
+
+    const now = new Date();
+    prisma.chat.findUnique.mockResolvedValueOnce({ chatId: 'user1', lastSeenAt: now.toISOString(), status: 'BOT' });
+    sessionStore.set('user1', {
+      chatId: 'user1',
+      state: 'root',
+      data: { introSent: true, introSentAt: now.toISOString(), welcomeSent: true, welcomeSentAt: now.toISOString() }
+    });
+
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null);
+
+    const res = await request(app2)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Halo' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('welcome_restart');
+
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
   });
 
   test('unhandled errors are caught and bot replies with a safe apology (not silent)', async () => {
