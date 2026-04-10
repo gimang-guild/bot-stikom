@@ -1,13 +1,36 @@
 // Debug helper: inspect Chat + Session state for a specific chatId
 // Usage: node scripts/debugChatStatus.js <chatId>
 
-require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+const args = new Set(process.argv.slice(2));
+const forceProd = args.has('--prod');
+
+const projectRoot = path.resolve(__dirname, '..');
+
+function resolveFromProjectRoot(p) {
+  const s = String(p || '').trim();
+  if (!s) return s;
+  return path.isAbsolute(s) ? s : path.resolve(projectRoot, s);
+}
+
+function pickEnvPath() {
+  if (process.env.DOTENV_CONFIG_PATH) return resolveFromProjectRoot(process.env.DOTENV_CONFIG_PATH);
+  const isProd = forceProd || (String(process.env.NODE_ENV || '').toLowerCase() === 'production');
+  if (!isProd) return resolveFromProjectRoot('.env');
+  if (fs.existsSync(resolveFromProjectRoot('.env.production.local'))) return resolveFromProjectRoot('.env.production.local');
+  return resolveFromProjectRoot('.env.production');
+}
+
+const envPath = pickEnvPath();
+require('dotenv').config({ path: envPath, quiet: true });
 const prisma = require('../src/db');
 
 async function main() {
-  const chatId = process.argv[2] ? String(process.argv[2]).trim() : null;
+  const positional = process.argv.slice(2).find((a) => a && !String(a).startsWith('--'));
+  const chatId = positional ? String(positional).trim() : null;
   if (!chatId) {
-    console.error('Usage: node scripts/debugChatStatus.js <chatId>');
+    console.error('Usage: node scripts/debugChatStatus.js <chatId> [--prod]');
     process.exitCode = 2;
     return;
   }
@@ -24,6 +47,7 @@ async function main() {
   console.log(
     JSON.stringify(
       {
+        envPath,
         chatId,
         chat: chat
           ? {
