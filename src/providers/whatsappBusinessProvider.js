@@ -725,6 +725,9 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
    */
   async makeRequest(method, url, data = null, retryCount = 0, headersOverride = {}) {
     try {
+      const timeoutRaw = parseInt(process.env.WHATSAPP_API_TIMEOUT_MS || process.env.WATI_API_TIMEOUT_MS || '15000', 10);
+      const timeoutMs = (Number.isFinite(timeoutRaw) && timeoutRaw > 0) ? timeoutRaw : 15000;
+
       const options = {
         method,
         headers: {
@@ -738,7 +741,23 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         options.body = JSON.stringify(data);
       }
 
-      const response = await fetch(url, options);
+      // Avoid hanging forever on network/provider issues.
+      // Node >= 20 supports AbortSignal.timeout().
+      let response;
+      try {
+        const signal = (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
+          ? AbortSignal.timeout(timeoutMs)
+          : undefined;
+        response = await fetch(url, { ...options, ...(signal ? { signal } : {}) });
+      } catch (err) {
+        const name = err && err.name ? String(err.name) : '';
+        const msg = err && err.message ? String(err.message) : '';
+        const looksLikeTimeout = name === 'AbortError' || /aborted|timeout/i.test(msg);
+        if (looksLikeTimeout) {
+          throw new Error(`HTTP request timed out after ${timeoutMs}ms`);
+        }
+        throw err;
+      }
       
       if (response.status === 429) {
         // Rate limited - retry dengan backoff

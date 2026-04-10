@@ -128,12 +128,18 @@ function parseEnvAdminUsers() {
 function withTimeout(promise, ms, timeoutMessage = 'Operation timed out') {
   const timeoutMs = Number(ms);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
-    })
-  ]);
+
+  let timeoutId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+    if (timeoutId && typeof timeoutId.unref === 'function') timeoutId.unref();
+  });
+
+  const guarded = Promise.resolve(promise).finally(() => {
+    if (timeoutId) clearTimeout(timeoutId);
+  });
+
+  return Promise.race([guarded, timeoutPromise]);
 }
 
 // Helper: generate JWT token dengan expiration yang tepat

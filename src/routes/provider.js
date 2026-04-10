@@ -4150,6 +4150,47 @@ module.exports = function (provider) {
     }
   }
 
+  function withTimeout(promise, ms, timeoutMessage = 'Operation timed out') {
+    const timeoutMs = Number(ms);
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+
+    let timeoutId = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+      // Don't keep the process alive because of timeout bookkeeping.
+      if (timeoutId && typeof timeoutId.unref === 'function') timeoutId.unref();
+    });
+
+    const guarded = Promise.resolve(promise).finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+    });
+
+    return Promise.race([guarded, timeoutPromise]);
+  }
+
+  const PROVIDER_DB_TIMEOUT_MS = (() => {
+    const raw = parseInt(process.env.PROVIDER_DB_LOOKUP_TIMEOUT_MS || process.env.AUTH_DB_LOOKUP_TIMEOUT_MS || '1500', 10);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  })();
+
+  async function appendChatMessageBestEffort(chatId, direction, message, opts = {}) {
+    const label = (opts && opts.label) ? String(opts.label) : 'appendChatMessage';
+    try {
+      await withTimeout(
+        appendChatMessage(chatId, direction, message),
+        PROVIDER_DB_TIMEOUT_MS,
+        `${label} timed out`
+      );
+      return true;
+    } catch (err) {
+      logger.warn(
+        { err: err && err.message ? err.message : String(err), chatId },
+        `[ProviderRoute] ${label} failed`
+      );
+      return false;
+    }
+  }
+
   async function sendBotMessageRaw(chatId, text) {
     const rawText = String(text || '');
 
@@ -4285,42 +4326,42 @@ module.exports = function (provider) {
 
     try {
       await provider.sendMessage(chatId, outboundText);
-      await appendChatMessage(chatId, 'bot', outboundText);
     } catch (err) {
       logger.error({ err }, '[ProviderRoute] sendBotMessage failed');
-      // Record attempt in chat log so operator can see the bot tried to reply
+
+      let reason = '';
       try {
-        let reason = '';
-        try {
-          const msg = err && err.message ? String(err.message) : '';
-          // If upstream throws JSON stringified errors, extract the most useful bits.
-          let parsed = null;
-          try { parsed = msg ? JSON.parse(msg) : null; } catch { parsed = null; }
+        const msg = err && err.message ? String(err.message) : '';
+        // If upstream throws JSON stringified errors, extract the most useful bits.
+        let parsed = null;
+        try { parsed = msg ? JSON.parse(msg) : null; } catch { parsed = null; }
 
-          if (parsed && typeof parsed === 'object') {
-            const status = parsed.status ? String(parsed.status) : '';
-            const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : null;
-            const bodyErr = body && (body.error || body.message) ? String(body.error || body.message) : '';
-            reason = [status && `HTTP ${status}`, bodyErr].filter(Boolean).join(' - ');
-          }
-
-          if (!reason && msg) reason = msg;
-        } catch {
-          reason = '';
+        if (parsed && typeof parsed === 'object') {
+          const status = parsed.status ? String(parsed.status) : '';
+          const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : null;
+          const bodyErr = body && (body.error || body.message) ? String(body.error || body.message) : '';
+          reason = [status && `HTTP ${status}`, bodyErr].filter(Boolean).join(' - ');
         }
 
-        // Keep it compact to avoid bloating Session.data.messages
-        if (reason && reason.length > 220) reason = reason.slice(0, 220) + '…';
-
-        await appendChatMessage(
-          chatId,
-          'bot',
-          `(failed to send${reason ? `: ${reason}` : ''}): ${outboundText}`
-        );
-      } catch (e) {
-        logger.warn({ err: e.message }, '[ProviderRoute] Failed to append failed-send log');
+        if (!reason && msg) reason = msg;
+      } catch {
+        reason = '';
       }
+
+      // Keep it compact to avoid bloating Session.data.messages
+      if (reason && reason.length > 220) reason = reason.slice(0, 220) + '…';
+
+      await appendChatMessageBestEffort(
+        chatId,
+        'bot',
+        `(failed to send${reason ? `: ${reason}` : ''}): ${outboundText}`,
+        { label: 'append failed-send log' }
+      );
+      return;
     }
+
+    // Best-effort: don't block delivery if DB is slow/down.
+    await appendChatMessageBestEffort(chatId, 'bot', outboundText, { label: 'append outbound bot message' });
   }
 
   async function sendBotImageRaw(chatId, imageUrl, caption = '') {
@@ -4352,49 +4393,58 @@ module.exports = function (provider) {
         const fallbackText = [outboundCaption, outboundUrl].filter(Boolean).join('\n');
         await provider.sendMessage(chatId, fallbackText);
       }
-
-      await appendChatMessage(chatId, 'bot', logText);
     } catch (err) {
       logger.error({ err }, '[ProviderRoute] sendBotImage failed');
-      // Record attempt in chat log so operator can see the bot tried to reply
+
+      let reason = '';
       try {
-        let reason = '';
-        try {
-          const msg = err && err.message ? String(err.message) : '';
-          // If upstream throws JSON stringified errors, extract the most useful bits.
-          let parsed = null;
-          try { parsed = msg ? JSON.parse(msg) : null; } catch { parsed = null; }
+        const msg = err && err.message ? String(err.message) : '';
+        // If upstream throws JSON stringified errors, extract the most useful bits.
+        let parsed = null;
+        try { parsed = msg ? JSON.parse(msg) : null; } catch { parsed = null; }
 
-          if (parsed && typeof parsed === 'object') {
-            const status = parsed.status ? String(parsed.status) : '';
-            const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : null;
-            const bodyErr = body && (body.error || body.message) ? String(body.error || body.message) : '';
-            reason = [status && `HTTP ${status}`, bodyErr].filter(Boolean).join(' - ');
-          }
-
-          if (!reason && msg) reason = msg;
-        } catch {
-          reason = '';
+        if (parsed && typeof parsed === 'object') {
+          const status = parsed.status ? String(parsed.status) : '';
+          const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : null;
+          const bodyErr = body && (body.error || body.message) ? String(body.error || body.message) : '';
+          reason = [status && `HTTP ${status}`, bodyErr].filter(Boolean).join(' - ');
         }
 
-        // Keep it compact to avoid bloating Session.data.messages
-        if (reason && reason.length > 220) reason = reason.slice(0, 220) + '…';
-
-        await appendChatMessage(
-          chatId,
-          'bot',
-          `(failed to send image${reason ? `: ${reason}` : ''}): ${logText}`
-        );
-      } catch (e) {
-        logger.warn({ err: e.message }, '[ProviderRoute] Failed to append failed-send image log');
+        if (!reason && msg) reason = msg;
+      } catch {
+        reason = '';
       }
+
+      // Keep it compact to avoid bloating Session.data.messages
+      if (reason && reason.length > 220) reason = reason.slice(0, 220) + '…';
+
+      await appendChatMessageBestEffort(
+        chatId,
+        'bot',
+        `(failed to send image${reason ? `: ${reason}` : ''}): ${logText}`,
+        { label: 'append failed-send image log' }
+      );
+      return;
     }
+
+    await appendChatMessageBestEffort(chatId, 'bot', logText, { label: 'append outbound bot image log' });
   }
 
   // Optional hardening: require token on provider webhook.
   // Enable by setting `PROVIDER_WEBHOOK_TOKEN` (and pass it in `x-webhook-token`, `Authorization: Bearer`, or `?token=`).
   const providerWebhookToken = (process.env.PROVIDER_WEBHOOK_TOKEN || '').toString().trim();
-  const providerWebhookAuth = requireWebhookToken(providerWebhookToken);
+  const providerWebhookAuth = requireWebhookToken(providerWebhookToken, {
+    onReject: ({ path: rawPath, hasProvidedToken, providedTokenLength, expectedTokenLength, source }) => {
+      const p = (typeof rawPath === 'string') ? rawPath : '';
+      const safePath = p
+        .replace(/([?&]token=)[^&]+/ig, '$1<redacted>')
+        .replace(/([?&]verify_token=)[^&]+/ig, '$1<redacted>');
+      logger.warn(
+        { path: safePath, source, hasProvidedToken, providedTokenLength, expectedTokenLength },
+        '[ProviderRoute] rejected webhook (invalid/missing token)'
+      );
+    }
+  });
 
   router.post('/webhook', providerWebhookAuth, async (req, res) => {
     const chatId = req.body.chatId;
@@ -4584,15 +4634,23 @@ module.exports = function (provider) {
     try {
 
     // Log incoming user message into session history
-    await appendChatMessage(chatId, 'user', text);
+    await appendChatMessageBestEffort(chatId, 'user', text, { label: 'append inbound user message' });
 
     // Reload session AFTER appending chat log so Session.data is up-to-date.
     // (appendChatMessage mutates Session.data.messages + question rollups)
-    const session = await prisma.session.findUnique({ where: { chatId } });
+    const session = await withTimeout(
+      prisma.session.findUnique({ where: { chatId } }),
+      PROVIDER_DB_TIMEOUT_MS,
+      'Session lookup timed out'
+    );
     const sessionData = (session && session.data) ? session.data : {};
 
     // Ambil data chat SEBELUM di-update untuk menentukan welcome & human-mode
-    const existingChat = await prisma.chat.findUnique({ where: { chatId } });
+    const existingChat = await withTimeout(
+      prisma.chat.findUnique({ where: { chatId } }),
+      PROVIDER_DB_TIMEOUT_MS,
+      'Chat lookup timed out'
+    );
 
     // Human-mode check (do not auto-reply)
     if (existingChat && existingChat.status === 'HUMAN') {

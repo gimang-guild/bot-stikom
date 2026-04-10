@@ -271,10 +271,18 @@ if (requireWatiToken) {
   router.post('/webhook', requireWebhookToken(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN, {
     onReject: ({ path, hasProvidedToken, providedTokenLength, expectedTokenLength, source }) => {
       const now = new Date().toISOString();
+      const safePath = redactWebhookUrl(path);
+
+      // Always log to server output so rejections remain visible even if DB is down.
+      logger.warn(
+        { path: safePath, source, hasProvidedToken, providedTokenLength, expectedTokenLength },
+        '[WATI Webhook] rejected (invalid/missing token)'
+      );
+
       void upsertSetting(DIAG_KEYS.rejectedAt, now);
       void upsertSetting(DIAG_KEYS.rejectedMeta, truncateString(JSON.stringify({
         at: now,
-        path,
+        path: safePath,
         source,
         hasProvidedToken,
         providedTokenLength,
