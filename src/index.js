@@ -38,6 +38,7 @@ try {
     nodeEnv: process.env.NODE_ENV || null,
     botTone: (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || null),
     botFriendlyTone: process.env.BOT_FRIENDLY_TONE || null,
+    botAutoTone: process.env.BOT_AUTO_TONE || null,
     botFriendlyOpening: process.env.BOT_FRIENDLY_OPENING || null,
     botFriendlyClosing: process.env.BOT_FRIENDLY_CLOSING || null,
   }, '[Config] Bot tone loaded');

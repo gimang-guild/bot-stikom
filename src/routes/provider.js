@@ -167,6 +167,60 @@ module.exports = function (provider) {
     return { enabled, opening: opening || '', closing: closing || '' };
   }
 
+  // Auto-tone: automatically rephrase outbound template texts into a more casual style.
+  // Useful when admin stored formal messages in DB (welcome/fallback/menu/keyword) but
+  // you still want the overall UX to feel consistent.
+  // - Defaults to ON when BOT_TONE/BOT_FRIENDLY_TONE is enabled.
+  // - Set BOT_AUTO_TONE=false to disable this layer.
+  function isAutoToneEnabled() {
+    const tone = getBotToneConfig();
+    if (!tone.enabled) return false;
+    // Default ON for casual deployments; can be disabled explicitly.
+    return envFlag('BOT_AUTO_TONE', true);
+  }
+
+  function autoToneOutboundText(input) {
+    const raw = String(input || '');
+    if (!raw.trim()) return raw;
+    if (!isAutoToneEnabled()) return raw;
+
+    let out = raw.replace(/\r\n/g, '\n');
+
+    // Phrase-level replacements (keep conservative)
+    try {
+      // Standard handover offer block (replace with our tone-aware message)
+      const handoverOfferRe =
+        /Apakah\s+(?:Anda|kamu)\s+ingin\s+dihubungkan\s+ke\s+admin\/human\s+agent\?\s*\n\s*Balas\s+(?:dengan\s+)?YA\/ADMIN\s+jika\s+setuju,\s*atau\s*TIDAK\s+jika\s+ingin\s+tetap\s+dengan\s+bot\.?/i;
+      out = out.replace(handoverOfferRe, buildHandoverOfferMessage());
+
+      // Default processing/timeout messages (formal) -> friendly processing
+      const formalTimeoutA = /^\s*Baik\s+kak,\s*saya\s+cek\s+dulu\s+ya\.?\s*$/i;
+      const formalTimeoutB = /^\s*Baik\s+kak,\s*saya\s+cek\s+dulu\s+ya\.\s*Tidak\s+perlu\s+ketik\s+ulang,\s*jawaban\s+menyusul\s+sebentar\.?\s*$/i;
+      if (formalTimeoutA.test(out) || formalTimeoutB.test(out)) {
+        out = buildFriendlyProcessingMessage();
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    const replaceWordCase = (re, lower, upperFirst) => out.replace(re, (m) => {
+      const s = String(m || '');
+      if (!s) return s;
+      const first = s.charAt(0);
+      const isUpper = first && first === first.toUpperCase() && first !== first.toLowerCase();
+      return isUpper ? upperFirst : lower;
+    });
+
+    // Word-level soft casualization
+    out = replaceWordCase(/\bAnda\b/gi, 'kamu', 'Kamu');
+    out = replaceWordCase(/\bSaya\b/gi, 'aku', 'Aku');
+    out = replaceWordCase(/\bJika\b/gi, 'kalau', 'Kalau');
+    out = replaceWordCase(/\bApabila\b/gi, 'kalau', 'Kalau');
+    out = replaceWordCase(/\bMohon\b/gi, 'tolong', 'Tolong');
+
+    return out;
+  }
+
   function buildFriendlyProcessingMessage() {
     const tone = getBotToneConfig();
     const open = tone.opening || 'Siap! Aku bantu ya 👍';
@@ -4220,11 +4274,11 @@ module.exports = function (provider) {
     const extracted = extractOutboundImagesFromText(rawText);
     if (extracted && Array.isArray(extracted.images) && extracted.images.length) {
       for (const img of extracted.images.slice(0, MAX_OUTBOUND_IMAGES)) {
-        await sendBotImageRaw(chatId, img.url, img.caption || '');
+        await sendBotImageRaw(chatId, img.url, autoToneOutboundText(img.caption || ''));
       }
     }
 
-    const outboundText = sanitizeWhatsappText(extracted ? extracted.cleanedText : rawText);
+    const outboundText = sanitizeWhatsappText(autoToneOutboundText(extracted ? extracted.cleanedText : rawText));
     if (!String(outboundText || '').trim()) return;
     if (OUTBOUND_TEXT_WINDOW_MS > 0) {
       const nowMs = Date.now();
@@ -4281,7 +4335,7 @@ module.exports = function (provider) {
 
   async function sendBotImageRaw(chatId, imageUrl, caption = '') {
     const outboundUrl = String(imageUrl || '').trim();
-    const outboundCaption = sanitizeWhatsappText(caption || '');
+    const outboundCaption = sanitizeWhatsappText(autoToneOutboundText(caption || ''));
     if (!outboundUrl) return;
 
     if (OUTBOUND_TEXT_WINDOW_MS > 0) {
