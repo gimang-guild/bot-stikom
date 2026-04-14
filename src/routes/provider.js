@@ -1664,7 +1664,7 @@ module.exports = function (provider) {
         }
 
         if (tableDualIntl.biayaPendidikan) {
-          lines.push(`- ${tableDualIntl.biayaPendidikanLabel || 'Biaya Pendidikan'}: ${formatRupiah(tableDualIntl.biayaPendidikan)}`);
+          lines.push(`- Biaya pendidikan per semester (UKT): ${formatRupiah(tableDualIntl.biayaPendidikan)}`);
         }
 
         lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');
@@ -2053,8 +2053,8 @@ module.exports = function (provider) {
     const t = String(text || '').toLowerCase();
 
     // Cases like: "tidak looping tapi ada 2 pesan yang sama"
-    if (/(looping|loop\b|dobel|double|duplicate)/i.test(t)) return true;
-    if (/(\b2\s*pesan\b|\bdua\s+pesan\b|pesan\s+(yang\s+)?sama|terkirim\s*2|kirim\s*2)/i.test(t)) return true;
+    if (/(looping|loop\\b|dobel|duplicate|double\\s+(?:pesan|message|messages|notif|notifikasi))/i.test(t)) return true;
+    if (/\\b(2\\s*pesan|dua\\s+pesan|pesan\\s+(yang\\s+)?sama|terkirim\\s*2|kirim\\s*2)\\b/i.test(t)) return true;
 
     // Technical/system keywords (only treat as out-of-scope if it's about bot/WA system)
     const hasTech = /(webhook|ngrok|server|endpoint|api|token|credential|docker|prisma|supabase|error|bug|logs?)/i.test(t);
@@ -3069,6 +3069,38 @@ module.exports = function (provider) {
     const asksAvailability = /(tersedia|ada|buka|dibuka|apakah\s+ada|apakah\s+tersedia)/i.test(t);
     const mentionsProdi = /(program\s+studi|prodi|jurusan)/i.test(t);
     return asksAvailability || mentionsProdi;
+  }
+
+  function isDoubleDegreeProcessQuestion(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    const t = raw.toLowerCase();
+
+    const asksProcess = /\b(bagaimana|gimana|cara|proses)\b/i.test(raw) && /\b(belajar|perkuliahan|kuliah|metode|sistem)\b/i.test(t);
+    if (!asksProcess) return false;
+
+    const hasPartner = /\b(help(\s+university)?|dnui|dalian\s+neusoft)\b/i.test(raw);
+    const hasDoubleDegree = /\bdouble\s*degree\b/i.test(raw);
+
+    return hasPartner || hasDoubleDegree;
+  }
+
+  function buildDoubleDegreeProcessAnswerMessage(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+    const t = raw.toLowerCase();
+
+    if (/dnui|dalian\s+neusoft/i.test(raw)) {
+      return (
+        'Perkuliahan DNUI dilakukan 1-2 tahun di Bali, lalu tahun ke-3 perkuliahan online, dan tahun ke-4 di Cina.'
+      );
+    }
+
+    if (/help(\s+university)?/i.test(raw)) {
+      return 'Perkuliahan setiap hari Senin sampai Jumat.';
+    }
+
+    return null;
   }
 
   function isStudyModeQuestion(text) {
@@ -8049,6 +8081,15 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           'Kakak mau tanya info yang mana? (biaya / jadwal PMB / syarat & dokumen / kontak PMB)'
       );
       return res.send({ ok: true, source: 'dkv_available' });
+    }
+
+    // Dual Degree process questions: HELP and DNUI have deterministic answers.
+    if (isDoubleDegreeProcessQuestion(text)) {
+      const answer = buildDoubleDegreeProcessAnswerMessage(text);
+      if (answer) {
+        await sendBotMessage(chatId, answer);
+        return res.send({ ok: true, source: 'double_degree_process' });
+      }
     }
 
     // Study mode (offline/online/hybrid) info: answer directly.

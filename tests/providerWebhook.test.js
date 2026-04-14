@@ -2209,6 +2209,49 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('DNUI breakdown answer does not use Ujian/Subject label in detailed fee list', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'dnui-breakdown-detail';
+
+    const res1 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya ukt DNUI?' });
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.ok).toBe(true);
+    expect(res1.body.source).toBe('fast_fee');
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const first = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(first).toMatch(/biaya\s+pendidikan\s+per\s+semester|ukt/i);
+    expect(first).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
+
+    const session = sessionStore.get(chatId);
+    expect(session && session.data && session.data.pendingFeeBreakdownOffer).toBeTruthy();
+
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    const res2 = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'YA' });
+
+    expect(res2.status).toBe(200);
+    expect(res2.body.ok).toBe(true);
+    expect(res2.body.source).toBe('fee_breakdown_offer_answer_fast');
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const second = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(second).toMatch(/Rincian\s+biaya/i);
+    expect(second).toMatch(/Biaya pendidikan per semester/i);
+    expect(second).not.toMatch(/Ujian\/Subject/i);
+  });
+
   test('breakdown offer: pendaftaran without prodi -> YA -> pick TI -> returns full breakdown (fast)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValueOnce(1);
@@ -2759,6 +2802,35 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/selamat\s+pagi|halo/i);
     expect(sentText).toMatch(/tanya|tanyakan|pertanyaan/i);
+  });
+
+  test('double degree HELP process question returns daily Monday-Friday class answer', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'bagaimana proses perkuliahan double degree help' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('double_degree_process');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('Senin sampai Jumat');
+    expect(sentText.toLowerCase()).toContain('perkuliahan');
+  });
+
+  test('double degree DNUI process question returns Bali-online-China study path', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'bagaimana proses perkuliahan double degree DNUI' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('double_degree_process');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('1-2 tahun di Bali');
+    expect(sentText).toContain('tahun ke-3');
+    expect(sentText).toContain('tahun ke-4');
   });
 
   test('follow-up "boleh, coba hitung" sums butir 1-4 deterministically (no RPL/SKS clarifier)', async () => {
