@@ -2769,6 +2769,44 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
   });
 
+  test('follow-up compute ignores per-semester line when initial entry is only butir 1-3', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatLog = require('../src/engine/chatLog');
+    chatLog.getChatMessages.mockResolvedValue([
+      {
+        direction: 'bot',
+        message:
+          'Program Studi Dual Degree DNUI. Komponen biayanya adalah:\n\n' +
+          '- Pendaftaran: Rp3.000.000\n' +
+          '- Dana Pendidikan Pokok (DPP): Rp20.000.000\n' +
+          '- Bahasa Mandarin: Rp5.000.000\n' +
+          '- Biaya Pendidikan Per Semester: Rp16.000.000\n\n' +
+          'Mau saya bantu hitungkan total biaya awal masuk (butir 1–4) untuk DNUI?',
+        at: new Date(Date.now() - 10000).toISOString()
+      },
+      { direction: 'user', message: 'boleh, coba hitung', at: new Date(Date.now() - 1000).toISOString() }
+    ]);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'boleh, coba hitung' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('followup_compute_total');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain('Total biaya awal masuk: Rp 28.000.000');
+    expect(sentText).not.toContain('Rp 44.000.000');
+    expect(sentText).not.toContain('Biaya Pendidikan Per Semester');
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
   test('follow-up "ya boleh" after dual offer (total awal masuk vs potongan gelombang) asks 1/2 choice', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);

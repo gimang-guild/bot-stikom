@@ -3556,14 +3556,18 @@ module.exports = function (provider) {
     const discountMentions = first4.reduce((n, b) => n + (/\b(potongan|diskon)\b/i.test(b) ? 1 : 0), 0);
     if (waveMentions >= 2 || discountMentions >= 2) return null;
 
+    const isSemesterBullet = (b) => /\b(ukt|per\s*semester|biaya\s*pendidikan\s*(?:per\s*semester|&\s*ujian\/subject)?|ujian\/subject)\b/i.test(b);
+    const entryBullets = first4.filter((b) => !isSemesterBullet(b));
+    if (entryBullets.length < 3) return null;
+
     // Require strong signals of the real cost components (butir 1–4).
-    const hasPendaftaran = first4.some((b) => /\bpendaftaran\b/i.test(b));
-    const hasDpp = first4.some((b) => /\b(dpp|dana\s+pendidikan\s+pokok|dana\s+pengembangan\s+pendidikan)\b/i.test(b));
+    const hasPendaftaran = entryBullets.some((b) => /\bpendaftaran\b/i.test(b));
+    const hasDpp = entryBullets.some((b) => /\b(dpp|dana\s+pendidikan\s+pokok|dana\s+pengembangan\s+pendidikan)\b/i.test(b));
     if (!hasPendaftaran || !hasDpp) return null;
 
     const items = [];
     let total = 0;
-    for (const b of first4) {
+    for (const b of entryBullets) {
       const amt = parseRupiahFromText(b);
       if (amt === null) return null;
       total += amt;
@@ -5147,7 +5151,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (choice === 'total') {
           const ctx = await getConversationContext(chatId);
           const computed = computeInitialEntryTotalFromBotCostBullets(ctx.lastBot);
-          if (computed && computed.items && computed.items.length === 4) {
+          if (computed && computed.items && computed.items.length >= 3) {
             const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser);
             const header = program
               ? `Baik, saya hitungkan total biaya awal masuk (butir 1–4) untuk ${program}:`
@@ -8769,7 +8773,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (isUltraShort && isShortComputeRequest(trimmed)) {
             const ctx = await getConversationContext(chatId);
             const computed = computeInitialEntryTotalFromLastBot(ctx.lastBot);
-            if (computed && computed.items && computed.items.length === 4) {
+            if (computed && computed.items && computed.items.length >= 3) {
               const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
               const header = program
                 ? `Baik, saya hitungkan total biaya awal masuk (butir 1–4) untuk ${program}:`
