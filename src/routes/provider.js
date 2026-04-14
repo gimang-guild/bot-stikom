@@ -498,6 +498,7 @@ module.exports = function (provider) {
      const endsWithHelp = /\bhelp\b\s*[.!?]*$/i.test(t);
      const hasFeeOrProgramContext = /\b(biaya|rincian|detail|lengkap|dpp|semester|ukt|pendaftaran|registrasi|kuliah|pendidikan|prodi|program)\b/i.test(t);
      const hasDualDegreeContext = /\b(dual\s*degree|international\s+class|kelas\s+internasional|internasional|program\s+internasional)\b/i.test(t);
+     const hasHelpPartnerPhrase = /\b(?:untuk|di|ke|dengan)\s+help\b/i.test(raw);
 
     // Accept ultra-short partner picks (the bot sometimes asks users to reply with UTB/DNUI/HELP).
     if (t === 'utb') return 'Dual Degree UTB (Bisnis Digital)';
@@ -512,8 +513,8 @@ module.exports = function (provider) {
     if (hasDnui) return 'Dual Degree DNUI (Bisnis Digital)';
     if (hasHelpUni) return 'Dual Degree HELP University (Sistem Informasi)';
 
-    // Fee/program questions ending with the short code "help" should be treated as the HELP partner.
-    if (hasHelpToken && (hasDualDegreeContext || (endsWithHelp && hasFeeOrProgramContext))) {
+    // Fee/program questions mentioning HELP in the context of a program should be treated as the HELP partner.
+    if (hasHelpToken && (hasDualDegreeContext || hasHelpPartnerPhrase || (endsWithHelp && hasFeeOrProgramContext))) {
       return 'Dual Degree HELP University (Sistem Informasi)';
     }
 

@@ -556,6 +556,27 @@ describe('Provider webhook', () => {
     expect(sentText).not.toMatch(/ranah\s*:\s*Bantuan/i);
   });
 
+  test('HELP partner code in a per-semester fee question is recognized directly', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'fee-help-semester', text: 'berapa biaya per semester untuk HELP berapa ya?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).not.toBe('tuition_fee_need_program');
+    expect(res.body.source).not.toBe('pending_program_selection');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/HELP\s+University/i);
+    expect(sentText).toMatch(/per\s*semester|UKT/i);
+  });
+
   test('explicit "HELP" fee breakdown does not fall back to previous S1 prodi (session lastProgramHint)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
