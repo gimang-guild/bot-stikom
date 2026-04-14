@@ -1611,7 +1611,7 @@ module.exports = function (provider) {
     } else if (choice === 'semester') {
       const amt = pick('semester') || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan);
       if (!amt) return null;
-      const label = (tableDualIntl && tableDualIntl.biayaPendidikanLabel) ? tableDualIntl.biayaPendidikanLabel : 'Biaya pendidikan per semester (UKT)';
+      const label = 'Biaya pendidikan per semester (UKT)';
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(amt)}.`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, ${label}: ${formatRupiah(amt)}.`);
       else lines.push(`${label}: ${formatRupiah(amt)}.`);

@@ -2187,6 +2187,28 @@ describe('Provider webhook', () => {
     expect(persisted && persisted.data && persisted.data.lastProgramHint).toBe('Sistem Komputer');
   });
 
+  test('semester fee answer for DNUI uses per semester label, not Ujian/Subject', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValueOnce(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const chatId = 'dnui-semester-fee';
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'berapa biaya per semester untuk DNUI berapa ya?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Biaya pendidikan per semester/i);
+    expect(sent).not.toMatch(/Ujian\/Subject/i);
+    expect(sent).toMatch(/Rp\s*16\.000\.000/i);
+    expect(rag.query).not.toHaveBeenCalled();
+  });
+
   test('breakdown offer: pendaftaran without prodi -> YA -> pick TI -> returns full breakdown (fast)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValueOnce(1);
