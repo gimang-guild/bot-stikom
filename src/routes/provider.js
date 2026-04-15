@@ -1268,8 +1268,9 @@ module.exports = function (provider) {
     ], { min: 100_000, max: 50_000_000 });
 
     const dpp = grab([
-      /\b2\s*\.\s*(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i,
-      /(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i
+      /\b2\s*[\.\)]\s*(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
+      /(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
+      /Dana\s*Pendidikan[^0-9]{0,40}([0-9][0-9.]{0,20})/i
     ], { min: 100_000, max: 250_000_000 });
 
     const bahasa = grab([
