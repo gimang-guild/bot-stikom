@@ -1279,8 +1279,9 @@ module.exports = function (provider) {
 
     // HELP table uses "Biaya Pendidikan & Ujian/Subject", DNUI uses "Biaya Pendidikan Per Semester".
     const biayaPendidikan = grab([
-      /Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/i,
       /Biaya\s*Pendidikan\s*&\s*Ujian\/Subject[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
+      /\b4\s*\.\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/i,
+      /(?:^|\n)\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/im,
       /Biaya\s*Pendidikan[^0-9]{0,40}([0-9][0-9.]{0,20})/i
     ], { min: 100_000, max: 250_000_000 });
 
@@ -1309,11 +1310,19 @@ module.exports = function (provider) {
       const norm = getBundledIndexCorpus();
       if (!norm || norm.length < 1000) return null;
 
-      const takeAround = (markerRe, window = 120000) => {
+      const takeAround = (markerRe, window = 120000, stopAfterRe = null) => {
         const m = markerRe.exec(norm);
         if (!m) return null;
         const start = Math.max(0, m.index);
-        return norm.slice(start, Math.min(norm.length, start + window));
+        let end = Math.min(norm.length, start + window);
+        if (stopAfterRe) {
+          const tail = norm.slice(start + m[0].length);
+          const stopM = stopAfterRe.exec(tail);
+          if (stopM && stopM.index >= 0) {
+            end = Math.min(end, start + m[0].length + stopM.index);
+          }
+        }
+        return norm.slice(start, end);
       };
 
       // S1 regular combined table (Sistem Informasi, Teknologi Informasi, Bisnis Digital)
@@ -1342,16 +1351,16 @@ module.exports = function (provider) {
 
       // Dual Degree UTB (National Class) — similar component structure to S1.
       const utbMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:UNIVERSITAS\s*TEKNOLOGI\s*BANDUNG|\bUTB\b)/i;
-      const utbSection = takeAround(utbMarker, 160000);
+      const utbSection = takeAround(utbMarker, 160000, /DUAL\s*DEGREE/i);
       const utb = utbSection ? extractFeeBasicsFromSection(utbSection) : null;
 
       // Dual Degree DNUI / HELP (International Class)
       const dnuiMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:DALIAN\s+NEUSOFT[\s\S]{0,1200}\bDNUI\b|\bDNUI\b)/i;
-      const dnuiSection = takeAround(dnuiMarker, 200000);
+      const dnuiSection = takeAround(dnuiMarker, 200000, /DUAL\s*DEGREE/i);
       const dnui = dnuiSection ? extractDualDegreeIntlFeeBasicsFromSection(dnuiSection, { language: 'mandarin' }) : null;
 
       const helpMarker = /DUAL\s*DEGREE[\s\S]{0,1200}HELP\s+UNIVERSITY/i;
-      const helpSection = takeAround(helpMarker, 200000);
+      const helpSection = takeAround(helpMarker, 200000, /DUAL\s*DEGREE/i);
       const help = helpSection ? extractDualDegreeIntlFeeBasicsFromSection(helpSection, { language: 'inggris' }) : null;
 
       cachedFeeBasics = (s1 || sk || d3 || s2 || utb || dnui || help)
@@ -1612,7 +1621,9 @@ module.exports = function (provider) {
     } else if (choice === 'semester') {
       const amt = pick('semester') || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan);
       if (!amt) return null;
-      const label = 'Biaya pendidikan per semester (UKT)';
+      const label = tableDualIntl && tableDualIntl.biayaPendidikanLabel
+        ? tableDualIntl.biayaPendidikanLabel
+        : 'Biaya pendidikan per semester (UKT)';
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(amt)}.`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, ${label}: ${formatRupiah(amt)}.`);
       else lines.push(`${label}: ${formatRupiah(amt)}.`);
@@ -1665,7 +1676,8 @@ module.exports = function (provider) {
         }
 
         if (tableDualIntl.biayaPendidikan) {
-          lines.push(`- Biaya pendidikan per semester (UKT): ${formatRupiah(tableDualIntl.biayaPendidikan)}`);
+          const feeLabel = tableDualIntl.biayaPendidikanLabel || 'Biaya pendidikan per semester (UKT)';
+          lines.push(`- ${feeLabel}: ${formatRupiah(tableDualIntl.biayaPendidikan)}`);
         }
 
         lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');

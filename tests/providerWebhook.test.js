@@ -574,7 +574,33 @@ describe('Provider webhook', () => {
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/HELP\s+University/i);
-    expect(sentText).toMatch(/per\s*semester|UKT/i);
+    expect(sentText).toMatch(/Biaya\s+Pendidikan\s+&\s+Ujian\/Subject/i);
+    expect(sentText).not.toMatch(/UKT/i);
+    expect(sentText).toMatch(/Rp\s*3\.000\.000/);
+  });
+
+  test('HELP per-semester fee answer uses the correct HELP fee label', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'help-semester-label', text: 'berapa biaya per semester untuk HELP berapa ya?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).not.toBe('tuition_fee_need_program');
+    expect(res.body.source).not.toBe('pending_program_selection');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/HELP\s+University/i);
+    expect(sentText).toMatch(/Biaya\s+Pendidikan\s+&\s+Ujian\/Subject/i);
+    expect(sentText).toMatch(/Rp\s*3\.000\.000/);
+    expect(sentText).not.toMatch(/UKT/i);
+    expect(rag.query).not.toHaveBeenCalled();
   });
 
   test('explicit "HELP" fee breakdown does not fall back to previous S1 prodi (session lastProgramHint)', async () => {
