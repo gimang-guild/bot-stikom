@@ -1169,10 +1169,23 @@ module.exports = function (provider) {
 
     const grab = (res, parseOpts = null) => {
       for (const re of res) {
-        const m = re.exec(section);
-        if (m && m[1]) {
-          const n = parseCompactRupiahNumber(m[1], parseOpts);
-          if (n) return n;
+        try {
+          const baseFlags = (re.flags || '');
+          const flags = baseFlags.includes('g') ? baseFlags : baseFlags + 'g';
+          const r2 = new RegExp(re.source, flags);
+          for (const m of section.matchAll(r2)) {
+            if (m && m[1]) {
+              const n = parseCompactRupiahNumber(m[1], parseOpts);
+              if (n) return n;
+            }
+          }
+        } catch (e) {
+          // fallback to single-match exec if matchAll/regexp construction fails
+          const m = re.exec(section);
+          if (m && m[1]) {
+            const n = parseCompactRupiahNumber(m[1], parseOpts);
+            if (n) return n;
+          }
         }
       }
       return null;
@@ -1268,9 +1281,9 @@ module.exports = function (provider) {
     ], { min: 100_000, max: 50_000_000 });
 
     const dpp = grab([
-      /\b2\s*[\.\)]\s*(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
-      /(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
-      /Dana\s*Pendidikan[^0-9]{0,40}([0-9][0-9.]{0,20})/i
+      /\b2\s*[\.\)]\s*(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?[^0-9]{0,200}([0-9][0-9.\s]{0,60})/i,
+      /(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)[^0-9]{0,200}([0-9][0-9.\s]{0,60})/i,
+      /Dana\s*Pendidikan[^0-9]{0,200}([0-9][0-9.\s]{0,60})/i
     ], { min: 100_000, max: 250_000_000 });
 
     const bahasa = grab([
