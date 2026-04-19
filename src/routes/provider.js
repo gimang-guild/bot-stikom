@@ -1266,10 +1266,23 @@ module.exports = function (provider) {
 
     const grab = (res, parseOpts = null) => {
       for (const re of res) {
-        const m = re.exec(section);
-        if (m && m[1]) {
-          const n = parseCompactRupiahNumber(m[1], parseOpts);
-          if (n) return n;
+        try {
+          const baseFlags = (re.flags || '');
+          const flags = baseFlags.includes('g') ? baseFlags : baseFlags + 'g';
+          const r2 = new RegExp(re.source, flags);
+          for (const m of section.matchAll(r2)) {
+            if (m && m[1]) {
+              const n = parseCompactRupiahNumber(m[1], parseOpts);
+              if (n) return n;
+            }
+          }
+        } catch (e) {
+          // fallback to single-match exec if matchAll/regexp construction fails
+          const m = re.exec(section);
+          if (m && m[1]) {
+            const n = parseCompactRupiahNumber(m[1], parseOpts);
+            if (n) return n;
+          }
         }
       }
       return null;
@@ -1291,7 +1304,8 @@ module.exports = function (provider) {
       /\bBahasa\s+(?:Inggris|Mandarin)\s*([0-9][0-9.]{0,20})/i
     ], { min: 100_000, max: 100_000_000 });
 
-    // HELP table uses "Biaya Pendidikan & Ujian/Subject", DNUI uses "Biaya Pendidikan Per Semester".
+    // HELP table uses "Biaya Pendidikan & Ujian/Subject" in the source.
+    // For user-facing output, we normalize it to "Biaya Pendidikan per semester".
     const biayaPendidikan = grab([
       /Biaya\s*Pendidikan\s*&\s*Ujian\/Subject[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
       /\b4\s*\.\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/i,
@@ -1299,9 +1313,7 @@ module.exports = function (provider) {
       /Biaya\s*Pendidikan[^0-9]{0,40}([0-9][0-9.]{0,20})/i
     ], { min: 100_000, max: 250_000_000 });
 
-    const biayaPendidikanLabel = /Ujian\/Subject/i.test(section)
-      ? 'Biaya Pendidikan & Ujian/Subject'
-      : 'Biaya Pendidikan Per Semester';
+    const biayaPendidikanLabel = 'Biaya Pendidikan per semester';
 
     if (!pendaftaran && !dpp && !biayaPendidikan && !bahasa) return null;
     return {

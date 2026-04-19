@@ -2181,6 +2181,9 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     out = out.replace(/DanaPendidikanPokok\s*\(\s*DPP\s*\)/gi, 'Dana Pendidikan Pokok (DPP)');
     out = out.replace(/DanaPendidikanPokok/gi, 'Dana Pendidikan Pokok');
     out = out.replace(/BiayaPendidikanPerSemester/gi, 'Biaya Pendidikan Per Semester');
+    // Normalize HELP fee row label to the user-facing wording.
+    // OCR sometimes drops the leading "Biaya" token, so accept both variants.
+    out = out.replace(/(?:Biaya\s*)?Pendidikan\s*&\s*Ujian\s*\/\s*Subject/gi, 'Biaya Pendidikan per semester');
     out = out.replace(/BiayaPengalamanIndustri/gi, 'Biaya Pengalaman Industri');
     out = out.replace(/Biaya\s*Pengalaman\s*Industri/gi, 'Biaya Pengalaman Industri');
     out = out.replace(/Jas\s*Alamater/gi, 'Jas Almamater');

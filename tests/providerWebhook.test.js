@@ -552,6 +552,10 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/HELP\s+University/i);
     expect(sentText).toMatch(/Rincian\s+biaya/i);
+    expect(sentText).toMatch(/Dana\s+Pendidikan\s+Pokok/i);
+    expect(sentText).toMatch(/Rp\s*20\.000\.000/i);
+    expect(sentText).toMatch(/Biaya\s+Pendidikan\s+per\s+semester/i);
+    expect(sentText).not.toMatch(/Ujian\/Subject/i);
     expect(sentText).toMatch(/Rp\s*3\.000\.000/);
     expect(sentText).not.toMatch(/ranah\s*:\s*Bantuan/i);
   });
@@ -574,7 +578,8 @@ describe('Provider webhook', () => {
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/HELP\s+University/i);
-    expect(sentText).toMatch(/Biaya\s+Pendidikan\s+&\s+Ujian\/Subject/i);
+    expect(sentText).toMatch(/Biaya\s+Pendidikan\s+per\s+semester/i);
+    expect(sentText).not.toMatch(/Ujian\/Subject/i);
     expect(sentText).not.toMatch(/UKT/i);
     expect(sentText).toMatch(/Rp\s*3\.000\.000/);
   });
@@ -597,7 +602,8 @@ describe('Provider webhook', () => {
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/HELP\s+University/i);
-    expect(sentText).toMatch(/Biaya\s+Pendidikan\s+&\s+Ujian\/Subject/i);
+    expect(sentText).toMatch(/Biaya\s+Pendidikan\s+per\s+semester/i);
+    expect(sentText).not.toMatch(/Ujian\/Subject/i);
     expect(sentText).toMatch(/Rp\s*3\.000\.000/);
     expect(sentText).not.toMatch(/UKT/i);
     expect(rag.query).not.toHaveBeenCalled();

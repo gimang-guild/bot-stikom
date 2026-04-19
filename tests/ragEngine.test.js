@@ -323,7 +323,8 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).toMatch(/Rp\s*20\.000\.000/i);
     expect(answer).toMatch(/Bahasa\s+Inggris/i);
     expect(answer).toMatch(/Rp\s*5\.000\.000/i);
-    expect(answer).toMatch(/Ujian\/Subject/i);
+    expect(answer).toMatch(/Biaya\s+Pendidikan\s+per\s+semester/i);
+    expect(answer).not.toMatch(/Ujian\/Subject/i);
 
     // Avoid duplicated "Pendaftaran" bullets.
     const pCount = (answer.match(/-\s*Pendaftaran\s*:/gi) || []).length;
