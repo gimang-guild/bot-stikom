@@ -1393,165 +1393,165 @@ module.exports = function (provider) {
 
       cachedFeeBasics = (s1 || sk || d3 || s2 || utb || dnui || help)
         ? { s1, sk, d3, s2, utb, dnui, help }
-
-        function extractPendaftaranDiscountsFromBundledIndex(programKey = 's1') {
-          try {
-            if (!HAS_BUNDLED_RAG_INDEX) return null;
-
-            const key = String(programKey || 's1').toLowerCase().trim() || 's1';
-
-            const p = path.join(__dirname, '..', 'data', 'rag_index.json');
-            const st = fs.statSync(p);
-            const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
-
-            if (!cachedPendaftaranDiscountsByProgram || cachedPendaftaranDiscountsByProgramMtimeMs !== mtimeMs) {
-              cachedPendaftaranDiscountsByProgram = {};
-              cachedPendaftaranDiscountsByProgramMtimeMs = mtimeMs;
-            }
-
-            if (cachedPendaftaranDiscountsByProgram && Object.prototype.hasOwnProperty.call(cachedPendaftaranDiscountsByProgram, key)) {
-              return cachedPendaftaranDiscountsByProgram[key];
-            }
-
-            const norm = getBundledIndexCorpus();
-            if (!norm || norm.length < 1000) {
-              cachedPendaftaranDiscountsByProgram[key] = null;
-              return null;
-            }
-
-            const takeAround = (markerRe, window = 240000, stopAfterRe = null) => {
-              const m = markerRe.exec(norm);
-              if (!m) return null;
-              const start = Math.max(0, m.index);
-              let end = Math.min(norm.length, start + window);
-              if (stopAfterRe) {
-                const tail = norm.slice(start + m[0].length);
-                const stopM = stopAfterRe.exec(tail);
-                if (stopM && stopM.index >= 0) {
-                  end = Math.min(end, start + m[0].length + stopM.index);
-                }
-              }
-              return norm.slice(start, end);
-            };
-
-            const s1Marker =
-              /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI)/i;
-            const skMarker =
-              /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAMSTUDISISTEMKOMPUTER)/i;
-            const d3Marker =
-              /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,2000}(?:PROGRAM\s*STUDI\s*MANAJEMEN\s*INFORMATIKA|MANAGEMENT\s*INFORMATIKA|INFORMATIC\s*DIPLOMA)/i;
-            const s2Marker = /BIAYA\s*PENDIDIKAN\s*MAHASISWA\s*BARU\s*PASCASARJANA/i;
-            const utbMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:UNIVERSITAS\s*TEKNOLOGI\s*BANDUNG|\bUTB\b)/i;
-            const dnuiMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:DALIAN\s+NEUSOFT[\s\S]{0,1200}\bDNUI\b|\bDNUI\b)/i;
-            const helpMarker = /DUAL\s*DEGREE[\s\S]{0,1200}HELP\s+UNIVERSITY/i;
-
-            let markerRe = s1Marker;
-            let window = 240000;
-            let stopAfterRe = null;
-
-            if (key === 'sk') {
-              markerRe = skMarker;
-              window = 240000;
-            } else if (key === 'd3') {
-              markerRe = d3Marker;
-              window = 160000;
-            } else if (key === 's2') {
-              markerRe = s2Marker;
-              window = 160000;
-            } else if (key === 'utb') {
-              markerRe = utbMarker;
-              window = 160000;
-              stopAfterRe = /DUAL\s*DEGREE/i;
-            } else if (key === 'dnui') {
-              markerRe = dnuiMarker;
-              window = 200000;
-              stopAfterRe = /DUAL\s*DEGREE/i;
-            } else if (key === 'help') {
-              markerRe = helpMarker;
-              window = 200000;
-              stopAfterRe = /DUAL\s*DEGREE/i;
-            }
-
-            const section = takeAround(markerRe, window, stopAfterRe);
-            if (!section) {
-              cachedPendaftaranDiscountsByProgram[key] = null;
-              return null;
-            }
-
-            const potIdx = section.search(/Potongan\s*Biaya\s*Pendaftaran/i);
-            if (potIdx < 0) {
-              cachedPendaftaranDiscountsByProgram[key] = null;
-              return null;
-            }
-
-            let potSection = section.slice(potIdx, Math.min(section.length, potIdx + 50000));
-
-            // Cut off at the next section header if present.
-            const endM = /(Beasiswa|Dana\s*Pendidikan\s*Pokok|\bDPP\b|Bahasa\s+(?:Inggris|Mandarin)|Biaya\s*Pendidikan)/i.exec(potSection);
-            if (endM && endM.index > 0) potSection = potSection.slice(0, endM.index);
-
-            const byWave = {};
-            const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
-
-            const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
-            let match;
-            while ((match = regex.exec(potSection)) !== null) {
-              const amountRaw = match[1] ? String(match[1]).trim() : '';
-              if (!amountRaw) continue;
-
-              const slice = potSection.slice(match.index, match.index + 220);
-              const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(slice);
-              if (!waveMatch || !waveMatch[1]) continue;
-
-              let wave = String(waveMatch[1]).trim();
-              if (/khusus/i.test(wave)) {
-                wave = 'Khusus';
-              } else {
-                wave = wave.toUpperCase();
-                if (wave === '1') wave = 'I';
-                else if (wave === '2') wave = 'II';
-                else if (wave === '3') wave = 'III';
-                else if (wave === '4') wave = 'IV';
-              }
-
-              if (!allowedWaves.includes(wave)) continue;
-              if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
-
-              const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
-              if (!amt) continue;
-              byWave[wave] = amt;
-            }
-
-            let alumniExtra = null;
-            const alumniHint = /Alumni\s*SMK/i.test(potSection) || /SMK\s*Pandawa/i.test(potSection) || /SMK\s*TI/i.test(potSection);
-            if (alumniHint) {
-              const am = /Ditambah\s*Rp\.?\,?\s*([0-9][0-9.]{0,20})/i.exec(potSection);
-              if (am && am[1]) {
-                const n = parseCompactRupiahNumber(am[1], { min: 10_000, max: 10_000_000 });
-                if (n) alumniExtra = n;
-              }
-            }
-
-            const out = (Object.keys(byWave).length > 0 || alumniExtra)
-              ? { byWave, alumniExtra }
-              : null;
-
-            cachedPendaftaranDiscountsByProgram[key] = out;
-            return out;
-          } catch (e) {
-            return null;
-          }
-        }
         : null;
       cachedFeeBasicsMtimeMs = mtimeMs;
-          return extractPendaftaranDiscountsFromBundledIndex('s1');
+      return cachedFeeBasics;
+    } catch (e) {
+      return null;
+    }
+  }
 
-      cachedS1PendaftaranDiscounts = out;
-      cachedS1PendaftaranDiscountsMtimeMs = mtimeMs;
+  function extractPendaftaranDiscountsFromBundledIndex(programKey = 's1') {
+    try {
+      if (!HAS_BUNDLED_RAG_INDEX) return null;
+
+      const key = String(programKey || 's1').toLowerCase().trim() || 's1';
+
+      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+      const st = fs.statSync(p);
+      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+
+      if (!cachedPendaftaranDiscountsByProgram || cachedPendaftaranDiscountsByProgramMtimeMs !== mtimeMs) {
+        cachedPendaftaranDiscountsByProgram = {};
+        cachedPendaftaranDiscountsByProgramMtimeMs = mtimeMs;
+      }
+
+      if (cachedPendaftaranDiscountsByProgram && Object.prototype.hasOwnProperty.call(cachedPendaftaranDiscountsByProgram, key)) {
+        return cachedPendaftaranDiscountsByProgram[key];
+      }
+
+      const norm = getBundledIndexCorpus();
+      if (!norm || norm.length < 1000) {
+        cachedPendaftaranDiscountsByProgram[key] = null;
+        return null;
+      }
+
+      const takeAround = (markerRe, window = 240000, stopAfterRe = null) => {
+        const m = markerRe.exec(norm);
+        if (!m) return null;
+        const start = Math.max(0, m.index);
+        let end = Math.min(norm.length, start + window);
+        if (stopAfterRe) {
+          const tail = norm.slice(start + m[0].length);
+          const stopM = stopAfterRe.exec(tail);
+          if (stopM && stopM.index >= 0) {
+            end = Math.min(end, start + m[0].length + stopM.index);
+          }
+        }
+        return norm.slice(start, end);
+      };
+
+      const s1Marker =
+        /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI)/i;
+      const skMarker =
+        /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAMSTUDISISTEMKOMPUTER)/i;
+      const d3Marker =
+        /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,2000}(?:PROGRAM\s*STUDI\s*MANAJEMEN\s*INFORMATIKA|MANAGEMENT\s*INFORMATIKA|INFORMATIC\s*DIPLOMA)/i;
+      const s2Marker = /BIAYA\s*PENDIDIKAN\s*MAHASISWA\s*BARU\s*PASCASARJANA/i;
+      const utbMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:UNIVERSITAS\s*TEKNOLOGI\s*BANDUNG|\bUTB\b)/i;
+      const dnuiMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:DALIAN\s+NEUSOFT[\s\S]{0,1200}\bDNUI\b|\bDNUI\b)/i;
+      const helpMarker = /DUAL\s*DEGREE[\s\S]{0,1200}HELP\s+UNIVERSITY/i;
+
+      let markerRe = s1Marker;
+      let window = 240000;
+      let stopAfterRe = null;
+
+      if (key === 'sk') {
+        markerRe = skMarker;
+        window = 240000;
+      } else if (key === 'd3') {
+        markerRe = d3Marker;
+        window = 160000;
+      } else if (key === 's2') {
+        markerRe = s2Marker;
+        window = 160000;
+      } else if (key === 'utb') {
+        markerRe = utbMarker;
+        window = 160000;
+        stopAfterRe = /DUAL\s*DEGREE/i;
+      } else if (key === 'dnui') {
+        markerRe = dnuiMarker;
+        window = 200000;
+        stopAfterRe = /DUAL\s*DEGREE/i;
+      } else if (key === 'help') {
+        markerRe = helpMarker;
+        window = 200000;
+        stopAfterRe = /DUAL\s*DEGREE/i;
+      }
+
+      const section = takeAround(markerRe, window, stopAfterRe);
+      if (!section) {
+        cachedPendaftaranDiscountsByProgram[key] = null;
+        return null;
+      }
+
+      const potIdx = section.search(/Potongan\s*Biaya\s*Pendaftaran/i);
+      if (potIdx < 0) {
+        cachedPendaftaranDiscountsByProgram[key] = null;
+        return null;
+      }
+
+      let potSection = section.slice(potIdx, Math.min(section.length, potIdx + 50000));
+
+      // Cut off at the next section header if present.
+      const endM = /(Beasiswa|Dana\s*Pendidikan\s*Pokok|\bDPP\b|Bahasa\s+(?:Inggris|Mandarin)|Biaya\s*Pendidikan)/i.exec(potSection);
+      if (endM && endM.index > 0) potSection = potSection.slice(0, endM.index);
+
+      const byWave = {};
+      const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+
+      const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
+      let match;
+      while ((match = regex.exec(potSection)) !== null) {
+        const amountRaw = match[1] ? String(match[1]).trim() : '';
+        if (!amountRaw) continue;
+
+        const slice = potSection.slice(match.index, match.index + 220);
+        const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(slice);
+        if (!waveMatch || !waveMatch[1]) continue;
+
+        let wave = String(waveMatch[1]).trim();
+        if (/khusus/i.test(wave)) {
+          wave = 'Khusus';
+        } else {
+          wave = wave.toUpperCase();
+          if (wave === '1') wave = 'I';
+          else if (wave === '2') wave = 'II';
+          else if (wave === '3') wave = 'III';
+          else if (wave === '4') wave = 'IV';
+        }
+
+        if (!allowedWaves.includes(wave)) continue;
+        if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
+
+        const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
+        if (!amt) continue;
+        byWave[wave] = amt;
+      }
+
+      let alumniExtra = null;
+      const alumniHint = /Alumni\s*SMK/i.test(potSection) || /SMK\s*Pandawa/i.test(potSection) || /SMK\s*TI/i.test(potSection);
+      if (alumniHint) {
+        const am = /Ditambah\s*Rp\.?\,?\s*([0-9][0-9.]{0,20})/i.exec(potSection);
+        if (am && am[1]) {
+          const n = parseCompactRupiahNumber(am[1], { min: 10_000, max: 10_000_000 });
+          if (n) alumniExtra = n;
+        }
+      }
+
+      const out = (Object.keys(byWave).length > 0 || alumniExtra)
+        ? { byWave, alumniExtra }
+        : null;
+
+      cachedPendaftaranDiscountsByProgram[key] = out;
       return out;
     } catch (e) {
       return null;
     }
+  }
+
+  function extractS1PendaftaranDiscountsFromBundledIndex() {
+    return extractPendaftaranDiscountsFromBundledIndex('s1');
   }
 
   function looksLikeMustPayTotalQuestion(text) {
