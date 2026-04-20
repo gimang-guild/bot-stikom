@@ -786,6 +786,8 @@ module.exports = function (provider) {
   let cachedFeeBasicsMtimeMs = 0;
   let cachedS1PendaftaranDiscounts = null;
   let cachedS1PendaftaranDiscountsMtimeMs = 0;
+  let cachedPendaftaranDiscountsByProgram = null;
+  let cachedPendaftaranDiscountsByProgramMtimeMs = 0;
   let cachedBundledIndexCorpus = null;
   let cachedBundledIndexCorpusMtimeMs = 0;
   let cachedCampusLocations = null;
@@ -1391,110 +1393,158 @@ module.exports = function (provider) {
 
       cachedFeeBasics = (s1 || sk || d3 || s2 || utb || dnui || help)
         ? { s1, sk, d3, s2, utb, dnui, help }
+
+        function extractPendaftaranDiscountsFromBundledIndex(programKey = 's1') {
+          try {
+            if (!HAS_BUNDLED_RAG_INDEX) return null;
+
+            const key = String(programKey || 's1').toLowerCase().trim() || 's1';
+
+            const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+            const st = fs.statSync(p);
+            const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+
+            if (!cachedPendaftaranDiscountsByProgram || cachedPendaftaranDiscountsByProgramMtimeMs !== mtimeMs) {
+              cachedPendaftaranDiscountsByProgram = {};
+              cachedPendaftaranDiscountsByProgramMtimeMs = mtimeMs;
+            }
+
+            if (cachedPendaftaranDiscountsByProgram && Object.prototype.hasOwnProperty.call(cachedPendaftaranDiscountsByProgram, key)) {
+              return cachedPendaftaranDiscountsByProgram[key];
+            }
+
+            const norm = getBundledIndexCorpus();
+            if (!norm || norm.length < 1000) {
+              cachedPendaftaranDiscountsByProgram[key] = null;
+              return null;
+            }
+
+            const takeAround = (markerRe, window = 240000, stopAfterRe = null) => {
+              const m = markerRe.exec(norm);
+              if (!m) return null;
+              const start = Math.max(0, m.index);
+              let end = Math.min(norm.length, start + window);
+              if (stopAfterRe) {
+                const tail = norm.slice(start + m[0].length);
+                const stopM = stopAfterRe.exec(tail);
+                if (stopM && stopM.index >= 0) {
+                  end = Math.min(end, start + m[0].length + stopM.index);
+                }
+              }
+              return norm.slice(start, end);
+            };
+
+            const s1Marker =
+              /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI)/i;
+            const skMarker =
+              /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAMSTUDISISTEMKOMPUTER)/i;
+            const d3Marker =
+              /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,2000}(?:PROGRAM\s*STUDI\s*MANAJEMEN\s*INFORMATIKA|MANAGEMENT\s*INFORMATIKA|INFORMATIC\s*DIPLOMA)/i;
+            const s2Marker = /BIAYA\s*PENDIDIKAN\s*MAHASISWA\s*BARU\s*PASCASARJANA/i;
+            const utbMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:UNIVERSITAS\s*TEKNOLOGI\s*BANDUNG|\bUTB\b)/i;
+            const dnuiMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:DALIAN\s+NEUSOFT[\s\S]{0,1200}\bDNUI\b|\bDNUI\b)/i;
+            const helpMarker = /DUAL\s*DEGREE[\s\S]{0,1200}HELP\s+UNIVERSITY/i;
+
+            let markerRe = s1Marker;
+            let window = 240000;
+            let stopAfterRe = null;
+
+            if (key === 'sk') {
+              markerRe = skMarker;
+              window = 240000;
+            } else if (key === 'd3') {
+              markerRe = d3Marker;
+              window = 160000;
+            } else if (key === 's2') {
+              markerRe = s2Marker;
+              window = 160000;
+            } else if (key === 'utb') {
+              markerRe = utbMarker;
+              window = 160000;
+              stopAfterRe = /DUAL\s*DEGREE/i;
+            } else if (key === 'dnui') {
+              markerRe = dnuiMarker;
+              window = 200000;
+              stopAfterRe = /DUAL\s*DEGREE/i;
+            } else if (key === 'help') {
+              markerRe = helpMarker;
+              window = 200000;
+              stopAfterRe = /DUAL\s*DEGREE/i;
+            }
+
+            const section = takeAround(markerRe, window, stopAfterRe);
+            if (!section) {
+              cachedPendaftaranDiscountsByProgram[key] = null;
+              return null;
+            }
+
+            const potIdx = section.search(/Potongan\s*Biaya\s*Pendaftaran/i);
+            if (potIdx < 0) {
+              cachedPendaftaranDiscountsByProgram[key] = null;
+              return null;
+            }
+
+            let potSection = section.slice(potIdx, Math.min(section.length, potIdx + 50000));
+
+            // Cut off at the next section header if present.
+            const endM = /(Beasiswa|Dana\s*Pendidikan\s*Pokok|\bDPP\b|Bahasa\s+(?:Inggris|Mandarin)|Biaya\s*Pendidikan)/i.exec(potSection);
+            if (endM && endM.index > 0) potSection = potSection.slice(0, endM.index);
+
+            const byWave = {};
+            const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+
+            const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
+            let match;
+            while ((match = regex.exec(potSection)) !== null) {
+              const amountRaw = match[1] ? String(match[1]).trim() : '';
+              if (!amountRaw) continue;
+
+              const slice = potSection.slice(match.index, match.index + 220);
+              const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(slice);
+              if (!waveMatch || !waveMatch[1]) continue;
+
+              let wave = String(waveMatch[1]).trim();
+              if (/khusus/i.test(wave)) {
+                wave = 'Khusus';
+              } else {
+                wave = wave.toUpperCase();
+                if (wave === '1') wave = 'I';
+                else if (wave === '2') wave = 'II';
+                else if (wave === '3') wave = 'III';
+                else if (wave === '4') wave = 'IV';
+              }
+
+              if (!allowedWaves.includes(wave)) continue;
+              if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
+
+              const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
+              if (!amt) continue;
+              byWave[wave] = amt;
+            }
+
+            let alumniExtra = null;
+            const alumniHint = /Alumni\s*SMK/i.test(potSection) || /SMK\s*Pandawa/i.test(potSection) || /SMK\s*TI/i.test(potSection);
+            if (alumniHint) {
+              const am = /Ditambah\s*Rp\.?\,?\s*([0-9][0-9.]{0,20})/i.exec(potSection);
+              if (am && am[1]) {
+                const n = parseCompactRupiahNumber(am[1], { min: 10_000, max: 10_000_000 });
+                if (n) alumniExtra = n;
+              }
+            }
+
+            const out = (Object.keys(byWave).length > 0 || alumniExtra)
+              ? { byWave, alumniExtra }
+              : null;
+
+            cachedPendaftaranDiscountsByProgram[key] = out;
+            return out;
+          } catch (e) {
+            return null;
+          }
+        }
         : null;
       cachedFeeBasicsMtimeMs = mtimeMs;
-      return cachedFeeBasics;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function extractS1PendaftaranDiscountsFromBundledIndex() {
-    try {
-      const p = path.join(__dirname, '..', 'data', 'rag_index.json');
-      const st = fs.statSync(p);
-      const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
-      if (cachedS1PendaftaranDiscounts && cachedS1PendaftaranDiscountsMtimeMs === mtimeMs) return cachedS1PendaftaranDiscounts;
-
-      const raw = fs.readFileSync(p, 'utf-8');
-      if (!raw || raw.length < 1000) return null;
-
-      // Prefer parsing JSON so we can search across chunk boundaries without being
-      // interrupted by the large `embedding` arrays.
-      let corpus = null;
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          corpus = parsed
-            .map((x) => (x && typeof x.chunk === 'string') ? x.chunk : '')
-            .filter(Boolean)
-            .join('\n\n');
-        }
-      } catch (e) {
-        corpus = null;
-      }
-
-      // Fallback: scan the raw JSON string (best-effort).
-      const norm = corpus || raw.replace(/\\n/g, '\n').replace(/\\r/g, '\n');
-
-      // Anchor to the S1 reguler fee table to avoid picking discount tables from other programs.
-      const s1Marker =
-        /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI)/i;
-      const m = s1Marker.exec(norm);
-      if (!m) return null;
-
-      const start = Math.max(0, m.index);
-      const section = norm.slice(start, Math.min(norm.length, start + 240000));
-
-      const potIdx = section.search(/Potongan\s*Biaya\s*Pendaftaran/i);
-      if (potIdx < 0) return null;
-
-      let potSection = section.slice(potIdx, Math.min(section.length, potIdx + 50000));
-
-      // Cut off at the next section header if present.
-      const endM = /(Beasiswa|Dana\s*Pendidikan\s*Pokok|\bDPP\b|\n\s*3\s*\.)/i.exec(potSection);
-      if (endM && endM.index > 0) potSection = potSection.slice(0, endM.index);
-
-      const byWave = {};
-      const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
-
-      // Parse patterns like:
-      // "Rp. 300.000,- Jika Mendaftar pada Gelombang Khusus"
-      // (OCR may remove spaces, so allow zero spaces)
-      const regex = /Rp\.?\,?\s*([0-9][0-9.]{0,20})/gi;
-      let match;
-      while ((match = regex.exec(potSection)) !== null) {
-        const amountRaw = match[1] ? String(match[1]).trim() : '';
-        if (!amountRaw) continue;
-
-        const slice = potSection.slice(match.index, match.index + 170);
-        const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(slice);
-        if (!waveMatch || !waveMatch[1]) continue;
-
-        let wave = String(waveMatch[1]).trim();
-        if (/khusus/i.test(wave)) {
-          wave = 'Khusus';
-        } else {
-          wave = wave.toUpperCase().replace(/[^0-9IVX]/g, '');
-          if (wave === '1') wave = 'I';
-          else if (wave === '2') wave = 'II';
-          else if (wave === '3') wave = 'III';
-          else if (wave === '4') wave = 'IV';
-        }
-
-        if (!allowedWaves.includes(wave)) continue;
-        if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
-
-        const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 10_000_000 });
-        if (!amt) continue;
-        byWave[wave] = amt;
-      }
-
-      // Alumni extra discount (if present) usually appears as:
-      // "Ditambah Rp. 50.000,- Jika Alumni SMK TI ..."
-      let alumniExtra = null;
-      const alumniHint = /Alumni\s*SMK/i.test(potSection) || /SMK\s*Pandawa/i.test(potSection) || /SMK\s*TI/i.test(potSection);
-      if (alumniHint) {
-        const am = /Ditambah\s*Rp\.?\,?\s*([0-9][0-9.]{0,20})/i.exec(potSection);
-        if (am && am[1]) {
-          const n = parseCompactRupiahNumber(am[1], { min: 10_000, max: 10_000_000 });
-          if (n) alumniExtra = n;
-        }
-      }
-
-      const out = (Object.keys(byWave).length > 0 || alumniExtra)
-        ? { byWave, alumniExtra }
-        : null;
+          return extractPendaftaranDiscountsFromBundledIndex('s1');
 
       cachedS1PendaftaranDiscounts = out;
       cachedS1PendaftaranDiscountsMtimeMs = mtimeMs;
@@ -1507,10 +1557,10 @@ module.exports = function (provider) {
   function looksLikeMustPayTotalQuestion(text) {
     const t = String(text || '').trim().toLowerCase();
     if (!t) return false;
-    if (t.length > 220) return false;
+    if (t.length > 360) return false;
     return (
       /\bberapa\s+(?:yang\s+)?harus\s+di?bayar\b/i.test(t) ||
-      /\b(berapa|jadi)\b[\s\S]{0,18}\b(harus|perlu)\b[\s\S]{0,18}\b(bayar|dibayar)\b/i.test(t)
+      /\b(berapa|jadi)\b[\s\S]{0,80}\b(harus|perlu|butuh|diperlukan)\b[\s\S]{0,80}\b(bayar|dibayar|pembayaran)\b/i.test(t)
     );
   }
 
@@ -1518,20 +1568,88 @@ module.exports = function (provider) {
     const trimmed = String(rawText || '').trim();
     if (!trimmed) return null;
     if (!HAS_BUNDLED_RAG_INDEX) return null;
-    if (!looksLikeMustPayTotalQuestion(trimmed)) return null;
 
     const normalizedPick = normalizeProgramSelectionText(trimmed);
-    const s1Program = parseS1ProgramChoice(normalizedPick) || parseS1ProgramChoice(trimmed);
+    const programPick =
+      extractNonS1ProgramHint(normalizedPick) ||
+      extractNonS1ProgramHint(trimmed) ||
+      extractDualDegreeHint(normalizedPick) ||
+      extractDualDegreeHint(trimmed) ||
+      parseS1ProgramChoice(normalizedPick) ||
+      parseS1ProgramChoice(trimmed) ||
+      extractProgramHint(normalizedPick) ||
+      extractProgramHint(trimmed);
+
     const gel = parseGelombang(trimmed);
-    if (!s1Program || !gel) return null;
+    if (!programPick || !gel) return null;
+    if (/^Program\s+Dual\s+Degree$/i.test(String(programPick).trim())) return null;
 
     const feeBasics = extractFeeBasicsFromBundledIndex();
-    const isSk = /sistem\s+komputer/i.test(String(s1Program));
-    const table = feeBasics ? (isSk ? feeBasics.sk : feeBasics.s1) : null;
-    const baseTotal = table && typeof table.totalAwalMasuk === 'number' ? table.totalAwalMasuk : null;
+    if (!feeBasics) return null;
+
+    const p = String(programPick || '').trim();
+    const isDualDegree = p ? (/\bdual\s*degree\b/i.test(p) || /\b(utb|dnui)\b/i.test(p) || /help\s+university/i.test(p)) : false;
+    const isS2 = p ? /\b(s2|pascasarjana|pasca\s*sarjana|magister|master)\b/i.test(p) : false;
+    const isD3 = p ? (/\b(d3|diploma)\b/i.test(p) || /manajemen\s+informatika/i.test(p)) : false;
+    const isS1Group = p ? /sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital/i.test(p) : false;
+    const isSk = p ? /sistem\s+komputer/i.test(p) : false;
+
+    const isUtb = isDualDegree && /\bUTB\b/i.test(p);
+    const isDnui = isDualDegree && /\bDNUI\b/i.test(p);
+    const isHelp = isDualDegree && /help\s+university/i.test(p);
+
+    let discountKey = null;
+    let baseTotal = null;
+    let table = null;
+    let butirLabel = null;
+    const lines = [];
+
+    if (isDnui) {
+      discountKey = 'dnui';
+      table = feeBasics.dnui;
+      if (!table || !table.pendaftaran || !table.dpp || !table.bahasa) return null;
+      baseTotal = table.pendaftaran + table.dpp + table.bahasa;
+      butirLabel = 'butir 1–3';
+    } else if (isHelp) {
+      discountKey = 'help';
+      table = feeBasics.help;
+      if (!table || !table.pendaftaran || !table.dpp || !table.bahasa) return null;
+      baseTotal = table.pendaftaran + table.dpp + table.bahasa;
+      butirLabel = 'butir 1–3';
+    } else if (isUtb) {
+      discountKey = 'utb';
+      table = feeBasics.utb;
+      baseTotal = table && typeof table.totalAwalMasuk === 'number' ? table.totalAwalMasuk : null;
+      butirLabel = 'butir 1–4';
+    } else if (isD3) {
+      discountKey = 'd3';
+      table = feeBasics.d3;
+      if (table && table.pendaftaran && table.registrasi) {
+        baseTotal = table.pendaftaran + table.registrasi;
+      }
+      butirLabel = 'butir 1–2';
+    } else if (isS2) {
+      discountKey = 's2';
+      table = feeBasics.s2;
+      baseTotal = table && typeof table.pendaftaran === 'number' ? table.pendaftaran : null;
+      butirLabel = 'pendaftaran';
+    } else if (isSk) {
+      discountKey = 'sk';
+      table = feeBasics.sk;
+      baseTotal = table && typeof table.totalAwalMasuk === 'number' ? table.totalAwalMasuk : null;
+      butirLabel = 'butir 1–4';
+    } else if (isS1Group) {
+      discountKey = 's1';
+      table = feeBasics.s1;
+      baseTotal = table && typeof table.totalAwalMasuk === 'number' ? table.totalAwalMasuk : null;
+      butirLabel = 'butir 1–4';
+    } else {
+      return null;
+    }
+
     if (!table || !baseTotal) return null;
 
-    const discountTable = extractS1PendaftaranDiscountsFromBundledIndex();
+    const discountTable = discountKey ? extractPendaftaranDiscountsFromBundledIndex(discountKey) : null;
     const baseDiscount = discountTable && discountTable.byWave && Object.prototype.hasOwnProperty.call(discountTable.byWave, gel)
       ? discountTable.byWave[gel]
       : null;
@@ -1544,16 +1662,28 @@ module.exports = function (provider) {
     if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) totalAfter = Math.max(0, totalAfter - alumniExtra);
 
     const waveLabel = gel === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${gel}`;
+    const headerPrefix = (discountKey === 's1' || discountKey === 'sk') ? 'Prodi' : 'Program';
+    const headerButir = butirLabel === 'pendaftaran' ? 'pendaftaran' : `${butirLabel}`;
+    lines.push(`Baik, kak. Perhitungan total biaya awal masuk (${headerButir}) untuk ${headerPrefix} ${p} (${waveLabel}):`);
+    lines.push('');
 
-    const lines = [
-      `Baik, kak. Perhitungan total biaya awal masuk (butir 1–4) untuk Prodi ${s1Program} (${waveLabel}):`,
-      '',
-      `- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`,
-      `- DPP: ${table.dpp ? formatRupiah(table.dpp) : '(tidak tercantum)'}`,
-      `- Jas almamater & topi: ${table.atribut1 ? formatRupiah(table.atribut1) : '(tidak tercantum)'}`,
-      `- Kaos, tas, GMTI: ${table.atribut2 ? formatRupiah(table.atribut2) : '(tidak tercantum)'}`,
-      `Subtotal awal masuk: ${formatRupiah(baseTotal)}`
-    ];
+    if (discountKey === 'dnui' || discountKey === 'help') {
+      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
+      lines.push(`- Dana Pendidikan Pokok (DPP): ${table.dpp ? formatRupiah(table.dpp) : '(tidak tercantum)'}`);
+      lines.push(`- ${table.bahasaLabel || 'Bahasa'}: ${table.bahasa ? formatRupiah(table.bahasa) : '(tidak tercantum)'}`);
+    } else if (discountKey === 'd3') {
+      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
+      lines.push(`- Biaya registrasi (Jas, Topi, GMTI): ${table.registrasi ? formatRupiah(table.registrasi) : '(tidak tercantum)'}`);
+    } else if (discountKey === 's2') {
+      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
+    } else {
+      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
+      lines.push(`- DPP: ${table.dpp ? formatRupiah(table.dpp) : '(tidak tercantum)'}`);
+      lines.push(`- Jas almamater & topi: ${table.atribut1 ? formatRupiah(table.atribut1) : '(tidak tercantum)'}`);
+      lines.push(`- Kaos, tas, GMTI: ${table.atribut2 ? formatRupiah(table.atribut2) : '(tidak tercantum)'}`);
+    }
+
+    lines.push(`Subtotal awal masuk: ${formatRupiah(baseTotal)}`);
 
     if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) {
       lines.push(`- Potongan biaya pendaftaran (${waveLabel}): -${formatRupiah(baseDiscount)}`);
@@ -1565,12 +1695,34 @@ module.exports = function (provider) {
       lines.push(`Total awal masuk setelah potongan: ${formatRupiah(totalAfter)}`);
     }
 
-    if (table.semester) {
-      lines.push('', `Catatan: biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}.`);
+    // Add per-semester notes when available.
+    if (discountKey === 'dnui' || discountKey === 'help') {
+      if (table.biayaPendidikan) {
+        const feeLabel = table.biayaPendidikanLabel || 'Biaya pendidikan per semester (UKT)';
+        lines.push('', `Catatan: ${feeLabel}: ${formatRupiah(table.biayaPendidikan)}.`);
+      }
+      lines.push('Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');
+    } else if (discountKey === 'd3') {
+      if (table.semester) {
+        lines.push('', `Catatan: biaya pendidikan per semester: ${formatRupiah(table.semester)}.`);
+      }
+      lines.push('Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');
+    } else if (discountKey === 's2') {
+      if (table.semester) {
+        lines.push('', `Catatan: biaya pendidikan per semester: ${formatRupiah(table.semester)}.`);
+      }
+      if (table.lunas2Tahun) {
+        lines.push(`Catatan: opsi pembayaran lunas 2 tahun (umum): ${formatRupiah(table.lunas2Tahun)}.`);
+      }
+      lines.push('Catatan: total awal masuk di sini = komponen sekali bayar yang tercantum (pendaftaran).');
+    } else {
+      if (table.semester) {
+        lines.push('', `Catatan: biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}.`);
+      }
+      lines.push('Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
     }
-    lines.push('Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
 
-    return { program: s1Program, gelombang: gel, message: lines.join('\n').trim() };
+    return { program: p, gelombang: gel, message: lines.join('\n').trim() };
   }
 
   function isAlumniSmkTiClaim(text) {
@@ -3813,6 +3965,16 @@ module.exports = function (provider) {
 
     // Common phrasing: "jadi berapa saya harus bayar?" (often means total payable).
     if (looksLikeMustPayTotalQuestion(t)) return true;
+
+    // Natural phrasing without the word "total": "biaya yang diperlukan untuk bayar".
+    const hasNeedToPayPhrase =
+      /\b(biaya|uang)\b[\s\S]{0,80}\b(diperlukan|perlu|harus|butuh)\b[\s\S]{0,80}\b(bayar|dibayar|pembayaran)\b/i.test(t);
+    if (hasNeedToPayPhrase) return true;
+
+    // Also treat "biaya awal masuk" questions as a total request.
+    const mentionsEntryFee = /\bbiaya\s+(?:awal\s+)?masuk\b/i.test(t);
+    const hasHowMuch = /\bberapa\b/i.test(t) || /\b(total(nya)?|jumlah\s+total)\b/i.test(t);
+    if (mentionsEntryFee && hasHowMuch) return true;
 
     // Keep conservative to avoid hijacking ordinary cost questions.
     // We want explicit intent like: "hitungkan total", "total yang perlu saya bayar", "perhitungannya".
@@ -9037,8 +9199,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // Final safety net: if the current user message itself contains a program hint (e.g. "... biaya pendaftaran SI"),
         // make sure we keep it anchored even if follow-up heuristics rewrote ragQuestion back to the trimmed text.
         const programHintFromText = extractSpecificProgramHint(text);
-        if (programHintFromText && looksLikeProgramSpecificQuestion(text) && !/^Program Studi:/i.test(ragQuestion)) {
-          ragQuestion = `Program Studi: ${programHintFromText}\n${ragQuestion}`;
+        if (programHintFromText && looksLikeProgramSpecificQuestion(text)) {
+          const rq = String(ragQuestion || '').trim();
+          const firstLine = rq.split('\n')[0] || '';
+          const m = /^Program Studi:\s*(.+)\s*$/i.exec(firstLine);
+          if (m && m[1]) {
+            const anchoredProgram = String(m[1]).trim();
+            if (anchoredProgram && anchoredProgram.toLowerCase() !== String(programHintFromText).trim().toLowerCase()) {
+              const rest = rq.split('\n').slice(1).join('\n');
+              ragQuestion = (`Program Studi: ${programHintFromText}\n${rest}`).trim();
+            }
+          } else {
+            ragQuestion = `Program Studi: ${programHintFromText}\n${rq}`.trim();
+          }
         }
 
         // UX: schedule shorthand like "jadwal lengkapnya 2 a" often omits the word "gelombang".
