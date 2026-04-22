@@ -107,6 +107,18 @@ Catatan:
 - Saat `BOT_TONE=casual` aktif, beberapa pesan template (menu & pesan cepat "cek dulu ya" saat proses lama) ikut menyesuaikan otomatis.
 - Kalau kamu set `BOT_REPLY_TIMEOUT_MESSAGE` custom, pesan timeout akan mengikuti custom itu.
 
+### 2.4 (Opsional) Alias greeting (anggap salam versi friendly)
+
+Kalau kamu ingin pesan tertentu dianggap sebagai **greeting-only** (mis. "Mas bro"), set:
+
+```env
+WELCOME_GREETING_ALIASES="mas bro, bro, sis"
+```
+
+Catatan:
+- Pemisah bisa koma, titik-koma, atau baris baru.
+- Tetap konservatif: hanya berlaku untuk pesan greeting saja (tidak mengambil alih pesan panjang seperti "mas bro mau tanya biaya").
+
 ---
 
 ## 3) Migrasi Database (production)

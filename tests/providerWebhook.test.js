@@ -59,6 +59,9 @@ describe('Provider webhook', () => {
     delete process.env.BOT_NAME;
     delete process.env.BOT_DISPLAY_NAME;
 
+    // Ensure greeting alias config doesn't leak between tests.
+    delete process.env.WELCOME_GREETING_ALIASES;
+
     // Simple stateful stores so multi-request follow-ups behave like production.
     sessionStore = new Map(); // chatId -> { chatId, state, data }
     chatStore = new Map(); // chatId -> [{ direction, message, at }]
@@ -2668,6 +2671,24 @@ describe('Provider webhook', () => {
     expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
   });
 
+  test('treats custom greeting alias as greeting-only and sends welcome only', async () => {
+    process.env.WELCOME_GREETING_ALIASES = 'mas bro, bro';
+
+    prisma.setting.findUnique
+      .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
+      .mockResolvedValueOnce(null);
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Mas bro' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('welcome_only');
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(provider.sendMessage).toHaveBeenCalledWith('user1', 'WELCOME_MENU');
+  });
+
   test('treats "selamat sang" as greeting (typo for siang) and sends welcome only', async () => {
     prisma.setting.findUnique
       .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
@@ -2854,6 +2875,28 @@ describe('Provider webhook', () => {
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/selamat\s+pagi|halo/i);
+    expect(sentText).toMatch(/tanya|tanyakan|pertanyaan/i);
+  });
+
+  test('custom greeting alias (no welcome setting) is answered with a prompt (no RAG)', async () => {
+    process.env.WELCOME_GREETING_ALIASES = 'mas bro';
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Mas bro' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('greeting');
+    expect(rag.query).not.toHaveBeenCalled();
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/halo/i);
     expect(sentText).toMatch(/tanya|tanyakan|pertanyaan/i);
   });
 

@@ -236,6 +236,7 @@ describe('Message examples (real WA phrasing)', () => {
 
   test.each([
     'ada jurusan apa aja?',
+    'stikom ada jurusan apa?',
     'prodi nya apa aja min?',
     'apa saja prodi yang ada di stikom?'
   ])('program list question "%s" -> welcome + deterministic program list', async (msg) => {

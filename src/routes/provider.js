@@ -719,7 +719,10 @@ module.exports = function (provider) {
   function isProgramListQuestion(rawText) {
     const t = String(rawText || '').trim().toLowerCase();
     if (!t) return false;
-    const asksList = /(apa\s+aja|apa\s+saja|yang\s+ada|tersedia|ada\s+apa)/.test(t);
+    const asksList =
+      /(apa\s+aja|apa\s+saja|yang\s+ada|tersedia|ada\s+apa)/.test(t) ||
+      // Cover queries like: "stikom ada jurusan apa?" / "ada prodi apa?" / "ada program studi apa?"
+      /\bada\s+(?:jurusan|prodi|program(?:\s+studi)?)\s+apa\b/.test(t);
     if (!asksList) return false;
     // Avoid hijacking scholarship/discount questions.
     if (/(beasiswa|potongan|diskon)/.test(t)) return false;
@@ -2936,12 +2939,46 @@ module.exports = function (provider) {
     return false;
   }
 
-  function isSimpleGreeting(text) {
-    const t = String(text || '')
+  function normalizeGreetingText(value) {
+    return String(value || '')
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s{2,}/g, ' ')
       .trim()
       .toLowerCase();
+  }
+
+  const getWelcomeGreetingAliases = (() => {
+    let cachedRaw = null;
+    let cached = [];
+
+    return () => {
+      const raw = String(process.env.WELCOME_GREETING_ALIASES || '').trim();
+      if (raw === cachedRaw) return cached;
+
+      cachedRaw = raw;
+      if (!raw) {
+        cached = [];
+        return cached;
+      }
+
+      const parts = raw
+        .split(/[\n,;]/g)
+        .map((s) => normalizeGreetingText(s))
+        .filter(Boolean);
+
+      const seen = new Set();
+      cached = parts.filter((p) => {
+        if (seen.has(p)) return false;
+        seen.add(p);
+        return true;
+      });
+
+      return cached;
+    };
+  })();
+
+  function isSimpleGreeting(text) {
+    const t = normalizeGreetingText(text);
     if (!t) return false;
 
     // Keep it intentionally conservative: only short greetings.
@@ -2958,6 +2995,9 @@ module.exports = function (provider) {
     ];
 
     if (greetings.includes(t)) return true;
+
+    const extraGreetings = getWelcomeGreetingAliases();
+    if (extraGreetings.length && extraGreetings.includes(t)) return true;
 
     const parts = t.split(' ').filter(Boolean);
 
@@ -3032,11 +3072,7 @@ module.exports = function (provider) {
   }
 
   function isPureGreetingRestart(text) {
-    const t = String(text || '')
-      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-      .replace(/\s{2,}/g, ' ')
-      .trim()
-      .toLowerCase();
+    const t = normalizeGreetingText(text);
     if (!t) return false;
 
     // Strict greeting-only messages that should be treated as "start over".
@@ -3055,7 +3091,10 @@ module.exports = function (provider) {
       'assalamualaikum', 'salam'
     ];
 
-    if (baseGreetings.includes(t)) return true;
+    const extraGreetings = getWelcomeGreetingAliases();
+    const allGreetings = extraGreetings.length ? baseGreetings.concat(extraGreetings) : baseGreetings;
+
+    if (allGreetings.includes(t)) return true;
 
     // Allow one addressee word: "halo kak", "pagi min", "assalamualaikum kak".
     const allowTail = new Set([
@@ -3067,7 +3106,7 @@ module.exports = function (provider) {
       // Common alternative spelling
       'bng'
     ]);
-    for (const g of baseGreetings) {
+    for (const g of allGreetings) {
       if (t.startsWith(g + ' ')) {
         const tail = t.slice(g.length).trim();
         if (tail && tail.split(' ').length === 1 && allowTail.has(tail)) return true;
