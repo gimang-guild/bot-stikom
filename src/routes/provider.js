@@ -4915,11 +4915,27 @@ module.exports = function (provider) {
         return res.send({ ok: true, info: 'Returned to bot mode' });
       }
 
-      // Friendly notice (send at most once) so users don't think the bot is down.
-      if (!sessionData || sessionData.humanModeNoticeSent !== true) {
+      // Friendly notice so users don't think the bot is down.
+      // Re-send after a TTL in case HUMAN mode persists for a long time.
+      let shouldSendHumanModeNotice = !sessionData || sessionData.humanModeNoticeSent !== true;
+      try {
+        const ttlHoursRaw = parseInt(process.env.HUMAN_MODE_NOTICE_TTL_HOURS || '24', 10);
+        const ttlHours = (Number.isFinite(ttlHoursRaw) && ttlHoursRaw > 0) ? ttlHoursRaw : 24;
+        const ttlMs = ttlHours * 60 * 60 * 1000;
+
+        const lastNoticeRaw = sessionData && sessionData.humanModeNoticeSentAt ? String(sessionData.humanModeNoticeSentAt) : '';
+        const lastNoticeAt = lastNoticeRaw ? new Date(lastNoticeRaw) : null;
+        const lastNoticeValid = lastNoticeAt && !Number.isNaN(lastNoticeAt.getTime());
+        if (lastNoticeValid && (now - lastNoticeAt) > ttlMs) shouldSendHumanModeNotice = true;
+        if (!lastNoticeValid && sessionData && sessionData.humanModeNoticeSent === true) shouldSendHumanModeNotice = true;
+      } catch (e) {
+        // ignore; fall back to once-per-session behavior
+      }
+
+      if (shouldSendHumanModeNotice) {
         try {
           const currentState = session ? session.state : 'root';
-          const newData = { ...sessionData, humanModeNoticeSent: true };
+          const newData = { ...sessionData, humanModeNoticeSent: true, humanModeNoticeSentAt: now.toISOString() };
           await prisma.session.upsert({
             where: { chatId },
             create: { chatId, state: currentState, data: newData },
