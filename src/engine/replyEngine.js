@@ -84,10 +84,11 @@ function compileRulesForFastMatch(rules) {
     const mt = String(rule.matchType || '').toLowerCase();
     if (!Object.prototype.hasOwnProperty.call(compiled, mt)) continue;
 
-        const keyword = String(rule.keyword || '');
-        const keywordLower = keyword.trim().toLowerCase();
-        const keywordNorm = normalizeForKeywordMatch(keyword);
-        const keywordNormLoose = normalizeForKeywordMatchLoose(keyword);
+    const keyword = String(rule.keyword || '');
+    const keywordLower = keyword.trim().toLowerCase();
+    const keywordNorm = normalizeForKeywordMatch(keyword);
+    const keywordNormLoose = normalizeForKeywordMatchLoose(keyword);
+
 
     if (mt === 'regex') {
       if (!keyword) continue;
@@ -137,7 +138,7 @@ async function getCompiledActiveRules() {
 
 async function findReplyByRules(text, options) {
   const includeFallback = !!(options && options.includeFallback);
-    const lowered = String(text || '').trim().toLowerCase();
+  const lowered = String(text || '').trim().toLowerCase();
   const normalized = normalizeForKeywordMatch(text);
   const normalizedLoose = normalizeForKeywordMatchLoose(text);
 
@@ -151,8 +152,9 @@ async function findReplyByRules(text, options) {
     return null;
   }
 
-    // Precedence is intentional: exact > starts_with > contains > regex
-    for (const rule of compiled.exact) {
+    
+  // Precedence is intentional: exact > starts_with > contains > regex
+  for (const rule of compiled.exact) {
     if (
       (rule.keywordLower && rule.keywordLower === lowered) ||
       (rule.keywordNorm && rule.keywordNorm === normalized) ||
