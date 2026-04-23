@@ -3,6 +3,35 @@ const bcrypt = require('bcrypt');
 const logger = require('../logger');
 const prisma = require('../db');
 
+// Read super-admin usernames from env (comma/semicolon separated)
+function getSuperAdminUsernames() {
+  const raw = String(process.env.SUPERADMIN_USERS || process.env.SUPERADMIN_USERNAMES || '') || '';
+  return raw
+    .split(/[;,\s]+/)
+    .map(s => String(s || '').trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function isSuperAdminUsername(username) {
+  if (!username) return false;
+  const list = getSuperAdminUsernames();
+  return list.includes(String(username).toLowerCase());
+}
+
+function getSuperAdminDisplayNames() {
+  const raw = String(process.env.SUPERADMIN_DISPLAYNAMES || process.env.SUPERADMIN_NAMES || '') || '';
+  return raw
+    .split(/[;,]+/)
+    .map(s => String(s || '').trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function isSuperAdminDisplayName(displayName) {
+  if (!displayName) return false;
+  const list = getSuperAdminDisplayNames();
+  return list.includes(String(displayName).toLowerCase());
+}
+
 // ===== SECURITY CHECK =====
 // Warn jika masih menggunakan default credentials
 const defaultUsername = 'admin';
@@ -271,6 +300,11 @@ function createAuthRoute() {
               role: envUser.role || 'admin'
             };
 
+            // Allow overriding certain usernames to superadmin via env
+            if (isSuperAdminUsername(identity.username) || isSuperAdminDisplayName(identity.displayName)) {
+              identity.role = 'superadmin';
+            }
+
             const token = generateToken({ ...identity, type: 'access' });
             const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
 
@@ -321,6 +355,11 @@ function createAuthRoute() {
           role: dbUser.role
         };
 
+        // Override role to superadmin for configured usernames
+        if (isSuperAdminUsername(identity.username) || isSuperAdminDisplayName(identity.displayName)) {
+          identity.role = 'superadmin';
+        }
+
         const token = generateToken({ ...identity, type: 'access' });
         const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
 
@@ -366,6 +405,10 @@ function createAuthRoute() {
               displayName: envUser.displayName || null,
               role: envUser.role || 'admin'
             };
+
+            if (isSuperAdminUsername(identity.username) || isSuperAdminDisplayName(identity.displayName)) {
+              identity.role = 'superadmin';
+            }
 
             const token = generateToken({ ...identity, type: 'access' });
             const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
@@ -419,6 +462,10 @@ function createAuthRoute() {
         role: 'admin'
       };
 
+      if (isSuperAdminUsername(identity.username) || isSuperAdminDisplayName(identity.displayName)) {
+        identity.role = 'superadmin';
+      }
+
       const token = generateToken({ ...identity, type: 'access' });
       const refreshToken = generateRefreshToken({ ...identity, type: 'refresh' });
 
@@ -458,11 +505,14 @@ function createAuthRoute() {
         }
 
         // Generate access token baru
+        let newRole = decoded.role;
+        if (isSuperAdminUsername(decoded.username) || isSuperAdminDisplayName(decoded.displayName)) newRole = 'superadmin';
+
         const newToken = generateToken({
           adminId: decoded.adminId || null,
           username: decoded.username,
           displayName: decoded.displayName || null,
-          role: decoded.role,
+          role: newRole,
           type: 'access'
         });
 

@@ -63,7 +63,8 @@ module.exports = function (provider) {
 
   function isAdminRole(role) {
     const r = String(role || '').toLowerCase();
-    return r === 'admin' || r === 'superadmin';
+    // Treat only 'superadmin' as full admin for server-side RBAC
+    return r === 'superadmin';
   }
 
   function isSuperAdminRole(role) {
