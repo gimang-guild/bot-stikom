@@ -95,7 +95,7 @@ export function Sidebar() {
   const visibleNavItems = useMemo(() => {
     if (!role) return navItems
     if (isAdminRole(role)) return navItems
-    return navItems.filter((it) => it.href === '/dashboard' || it.href === '/training-data' || it.href === '/history')
+    return navItems.filter((it) => it.href === '/dashboard' || it.href === '/training-data' || it.href === '/live-chat')
   }, [role])
 
   return (
