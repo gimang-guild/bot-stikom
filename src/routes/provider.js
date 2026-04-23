@@ -2248,12 +2248,15 @@ module.exports = function (provider) {
     return true;
   }
 
+  // ...existing code...
   function isOutOfScopeTechnicalQuestion(text) {
     const t = String(text || '').toLowerCase();
 
     // Cases like: "tidak looping tapi ada 2 pesan yang sama"
-    if (/(looping|loop\\b|dobel|duplicate|double\\s+(?:pesan|message|messages|notif|notifikasi))/i.test(t)) return true;
-    if (/\\b(2\\s*pesan|dua\\s+pesan|pesan\\s+(yang\\s+)?sama|terkirim\\s*2|kirim\\s*2)\\b/i.test(t)) return true;
+    // NOTE: jangan gunakan double-escape (\\b, \\s) di regex literal,
+    // karena itu akan mencocokkan karakter "\" secara literal (bukan word-boundary/whitespace).
+    if (/(?:\b(?:looping|loop)\b|\bdobel\b|\bduplicate\b|\bdouble\s+(?:pesan|message|messages|notif|notifikasi)\b)/i.test(t)) return true;
+    if (/\b(?:2\s*pesan|dua\s+pesan|pesan\s+(?:yang\s+)?sama|terkirim\s*2|kirim\s*2)\b/i.test(t)) return true;
 
     // Technical/system keywords (only treat as out-of-scope if it's about bot/WA system)
     const hasTech = /(webhook|ngrok|server|endpoint|api|token|credential|docker|prisma|supabase|error|bug|logs?)/i.test(t);
@@ -2262,6 +2265,7 @@ module.exports = function (provider) {
 
     return false;
   }
+// ...existing code...
 
   function isOutOfScopeNonStikomQuestion(text, sessionData) {
     const enabled = String(process.env.ENABLE_SCOPE_GUARD || 'false').toLowerCase() === 'true';
