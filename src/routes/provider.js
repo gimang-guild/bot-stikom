@@ -637,8 +637,13 @@ module.exports = function (provider) {
   }
 
   function parseFeeDetailChoice(rawText) {
-    const t = String(rawText || '').trim().toLowerCase();
-    if (!t) return null;
+    const tRaw = String(rawText || '').trim().toLowerCase();
+    if (!tRaw) return null;
+
+    // Normalize tiny common variants so fee intent can be detected reliably.
+    // Examples:
+    // - "biaya mendaftar" -> treat as "biaya daftar/pendaftaran"
+    const t = tRaw.replace(/\bmendaftar\b/g, 'daftar');
 
     // Avoid misclassifying academic/admin topics as fee detail choices.
     // Example: "daftar ulang" / "registrasi ulang" is not the same as "biaya pendaftaran".
@@ -2913,12 +2918,12 @@ module.exports = function (provider) {
 
   function looksLikeMissingInfoOrMismatchAnswer(questionText, answerText) {
     const q = String(questionText || '')
-      .replace(/[^ -\p{L}\p{N}\s]/gu, ' ')
+      .replace(/[^-\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s{2,}/g, ' ')
       .trim()
       .toLowerCase();
     const a = String(answerText || '')
-      .replace(/[^ -\p{L}\p{N}\s]/gu, ' ')
+      .replace(/[^-\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s{2,}/g, ' ')
       .trim()
       .toLowerCase();
