@@ -1521,7 +1521,7 @@ function buildExtendedContextForQuestion(question, top) {
 }
 
 function tryStructuredScholarshipAnswer(question, contextText) {
-  if (!question || !contextText) return null;
+  if (!question) return null;
   const q = String(question).toLowerCase();
   const qTrim = q.replace(/\s+/g, ' ').trim();
   const asksSchoolCertainMeaning = /(sekolah\s+tertentu|sesuai\s+daftar\s+sekolah|masuk\s+daftar\s+sekolah)/i.test(q);
@@ -1576,7 +1576,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
     };
   }
 
-  const text = String(contextText);
+  const text = String(contextText || '');
 
   // If user asks "sekolah apa saja yang ada di daftar/lampiran", don't return a short partial list
   // that looks like the full list. The lampiran list is typically long.
@@ -2690,6 +2690,24 @@ async function query(question, topK = 3, options = null) {
         contexts: [],
         debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback }
       };
+    }
+
+    // Deterministic rule: scholarship menu follow-ups like "ranking" should not depend on
+    // embedding retrieval / minScore / strict coverage guards.
+    // These follow-ups are often very short, and can wrongly return "no match" even though
+    // the index contains the ranking scholarship rules.
+    try {
+      const scholarshipEarly = tryStructuredScholarshipAnswer(question, ' ');
+      if (scholarshipEarly && scholarshipEarly.answer) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(scholarshipEarly.answer),
+          source: scholarshipEarly.source || 'rag-scholarship-rule',
+          contexts: []
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Scholarship early rule failed');
     }
 
     const qEmb = await computeEmbedding(question);
