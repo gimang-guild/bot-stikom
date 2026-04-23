@@ -102,6 +102,11 @@ export function isAdminRole(role: string | null | undefined) {
   return r === 'admin' || r === 'superadmin'
 }
 
+export function isSuperAdminRole(role: string | null | undefined) {
+  const r = String(role || '').toLowerCase().trim()
+  return r === 'superadmin'
+}
+
 export function initialsFromName(name: string | null | undefined) {
   const n = String(name || '').trim()
   if (!n) return 'U'

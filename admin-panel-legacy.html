@@ -1918,7 +1918,8 @@
 
     function isAdminRole(role) {
       const r = String(role || '').toLowerCase();
-      return r === 'admin' || r === 'superadmin';
+      // Legacy helper: treat only 'superadmin' as full admin for UI visibility.
+      return r === 'superadmin';
     }
 
     function setCurrentUserFromToken(jwtToken) {
@@ -1958,7 +1959,7 @@
 
     function applyRoleUiRestrictions() {
       const allowedTabs = (currentUser && !isAdminRole(currentUser.role))
-        ? new Set(['analytics', 'training', 'livechat'])
+        ? new Set(['analytics', 'training', 'livechat', 'history'])
         : null; // null means allow all
 
       const tabButtons = document.querySelectorAll('.tab-btn[data-tab]');
@@ -2095,9 +2096,9 @@
         console.log('[Tab] Switching to:', tabName);
 
         if (currentUser && !isAdminRole(currentUser.role)) {
-          const allowed = tabName === 'analytics' || tabName === 'training' || tabName === 'livechat';
+          const allowed = tabName === 'analytics' || tabName === 'training' || tabName === 'livechat' || tabName === 'history';
           if (!allowed) {
-            showAlert('⛔ Akses dibatasi. Role Anda hanya bisa melihat Dashboard, Training Data, dan Live Chat.', 'error');
+            showAlert('⛔ Akses dibatasi. Role Anda hanya bisa melihat Dashboard, Training Data, Live Chat, dan History.', 'error');
             return;
           }
         }

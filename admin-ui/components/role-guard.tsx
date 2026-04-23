@@ -2,9 +2,9 @@
 
 import { useEffect } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
-import { getAdminIdentity, isAdminRole, isLimitedAdminUsername } from '@/lib/adminIdentity'
+import { getAdminIdentity, isSuperAdminRole } from '@/lib/adminIdentity'
 
-const ALLOWED_NON_ADMIN_PATHS = new Set<string>(['/dashboard', '/training-data', '/live-chat'])
+const ALLOWED_NON_ADMIN_PATHS = new Set<string>(['/dashboard', '/training-data', '/live-chat', '/history'])
 
 function normalizePath(pathname: string) {
   let p = String(pathname || '')
@@ -23,10 +23,11 @@ export function RoleGuard() {
 
     const ident = getAdminIdentity()
     const role = ident && ident.role ? String(ident.role) : null
+    // username available if needed for additional per-user checks
     const username = ident && ident.username ? String(ident.username) : null
     if (!role) return
 
-    const isFullAdmin = isAdminRole(role) && !isLimitedAdminUsername(username)
+    const isFullAdmin = isSuperAdminRole(role)
     if (!isFullAdmin) {
       if (!ALLOWED_NON_ADMIN_PATHS.has(p)) {
         router.replace('/dashboard')
