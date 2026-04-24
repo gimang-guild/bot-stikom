@@ -483,6 +483,22 @@ export default function TrainingDataPage() {
         setIsReviewAssetLoading(true)
         const res = await adminFetchRaw(`/admin/training/${encodeURIComponent(String(review.id))}/raw`, { method: 'GET' })
         if (cancelled) return
+
+        // Only treat binary responses as inline preview when Content-Type is image/* or PDF.
+        const contentType = String(res.headers.get('content-type') || '').toLowerCase()
+        if (!/(image\/|application\/pdf)/i.test(contentType)) {
+          // Not an inline asset (server returned text fallback). Try to use text as preview if available.
+          try {
+            const txt = await res.text()
+            if (!cancelled && txt) {
+              setReview((prev) => (prev ? { ...prev, preview: String(txt).slice(0, 20000), length: String(txt || '').length } : prev))
+            }
+          } catch {
+            // ignore text parse errors
+          }
+          return
+        }
+
         const blob = await res.blob()
         if (cancelled) return
         objectUrl = URL.createObjectURL(blob)
