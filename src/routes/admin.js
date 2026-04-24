@@ -2143,6 +2143,114 @@ router.get('/training/:id/download', async (req, res, next) => {
   }
 });
 
+// Serve original stored file inline (for previewing images/docs) or fallback to parsed text
+router.get('/training/:id/raw', async (req, res, next) => {
+  try {
+    const trainingId = req.params.id;
+    let training;
+    try {
+      training = await prisma.trainingData.findUnique({
+        where: { id: trainingId },
+        select: { id: true, filename: true, content: true, source: true, createdAt: true }
+      });
+    } catch (e) {
+      const msg = (e && e.message) ? String(e.message) : '';
+      if (msg.includes('Unknown field')) {
+        training = await prisma.trainingData.findUnique({ where: { id: trainingId }, select: { id: true, filename: true, content: true } });
+      } else {
+        throw e;
+      }
+    }
+
+    if (!training) {
+      return res.status(404).send({ error: 'Training data not found' });
+    }
+
+    // Require authenticated admin (any role) to view preview
+    if (!req.user || !req.user.username) {
+      return res.status(403).send({ error: 'Forbidden' });
+    }
+
+    const origFilename = String(training.filename || '');
+    const ext = path.extname(origFilename || '').toLowerCase();
+    const base = path.basename(origFilename || '', ext).toLowerCase();
+
+    const projectRoot = path.join(__dirname, '..', '..');
+    const searchDirs = [
+      path.join(projectRoot, 'uploads', 'validation'),
+      path.join(projectRoot, 'uploads', 'public-media'),
+      path.join(projectRoot, 'uploads')
+    ];
+
+    const candidates = [];
+    for (const d of searchDirs) {
+      try {
+        const names = await fs.readdir(d);
+        for (const n of names) {
+          const lower = String(n || '').toLowerCase();
+          if (!lower) continue;
+          if (ext && lower.endsWith(ext) && (lower.startsWith(base + '-') || lower.startsWith(base + '_') || lower === (base + ext))) {
+            candidates.push({ dir: d, name: n });
+            continue;
+          }
+          if (base && lower.includes(base) && (!ext || lower.endsWith(ext))) {
+            candidates.push({ dir: d, name: n });
+          }
+        }
+      } catch (e) {
+        // ignore missing dirs
+      }
+    }
+
+    if (candidates.length > 0) {
+      let best = null;
+      for (const c of candidates) {
+        try {
+          const st = await fs.stat(path.join(c.dir, c.name));
+          c.mtime = st.mtimeMs || 0;
+        } catch {
+          c.mtime = 0;
+        }
+        if (!best || c.mtime > best.mtime) best = c;
+      }
+
+      if (best) {
+        const absPath = path.join(best.dir, best.name);
+        const contentTypeMap = {
+          '.pdf': 'application/pdf',
+          '.png': 'image/png',
+          '.jpg': 'image/jpeg',
+          '.jpeg': 'image/jpeg',
+          '.webp': 'image/webp',
+          '.gif': 'image/gif',
+          '.svg': 'image/svg+xml',
+          '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          '.xls': 'application/vnd.ms-excel',
+          '.csv': 'text/csv',
+          '.txt': 'text/plain; charset=utf-8'
+        };
+        const ctype = contentTypeMap[path.extname(best.name).toLowerCase()] || 'application/octet-stream';
+        res.setHeader('Content-Type', ctype);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        return res.sendFile(absPath, (err) => {
+          if (err) return next(err);
+        });
+      }
+    }
+
+    // Fallback: send parsed text content
+    if (training.content) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      return res.send(training.content);
+    }
+
+    return res.status(404).send({ error: 'Original file not found' });
+  } catch (err) {
+    console.error('[GET /admin/training/:id/raw] Error:', err && err.message ? err.message : String(err));
+    next(err);
+  }
+});
+
 // Delete training data
 router.delete('/training/:id', async (req, res, next) => {
   try {

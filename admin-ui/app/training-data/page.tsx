@@ -269,6 +269,8 @@ export default function TrainingDataPage() {
   const [reviewError, setReviewError] = useState<string | null>(null)
   const [isReviewLoading, setIsReviewLoading] = useState(false)
   const [isReviewFull, setIsReviewFull] = useState(false)
+  const [reviewImageUrl, setReviewImageUrl] = useState<string | null>(null)
+  const [isReviewAssetLoading, setIsReviewAssetLoading] = useState(false)
   const [deactivatingId, setDeactivatingId] = useState<string | null>(null)
   const [downloadingTrainingId, setDownloadingTrainingId] = useState<string | null>(null)
 
@@ -465,6 +467,44 @@ export default function TrainingDataPage() {
       setIsReviewLoading(false)
     }
   }
+
+  // When review is an image/pdf, fetch binary via adminFetchRaw and keep object URL for inline preview
+  useEffect(() => {
+    let cancelled = false
+    let objectUrl: string | null = null
+
+    async function fetchAsset() {
+      try {
+        if (!review || !review.filename) return
+        const fn = String(review.filename || '').toLowerCase()
+        const isInline = /\.(jpe?g|png|gif|webp|svg|pdf)$/i.test(fn)
+        if (!isInline) return
+
+        setIsReviewAssetLoading(true)
+        const res = await adminFetchRaw(`/admin/training/${encodeURIComponent(String(review.id))}/raw`, { method: 'GET' })
+        if (cancelled) return
+        const blob = await res.blob()
+        if (cancelled) return
+        objectUrl = URL.createObjectURL(blob)
+        setReviewImageUrl(objectUrl)
+      } catch (e) {
+        setReviewImageUrl(null)
+      } finally {
+        if (!cancelled) setIsReviewAssetLoading(false)
+      }
+    }
+
+    void fetchAsset()
+
+    return () => {
+      cancelled = true
+      try {
+        if (objectUrl) URL.revokeObjectURL(objectUrl)
+      } catch {}
+      setReviewImageUrl(null)
+      setIsReviewAssetLoading(false)
+    }
+  }, [review && review.id, review && review.filename])
 
   async function deactivateDataset(trainingId: string) {
     const id = String(trainingId || '').trim()
@@ -1231,9 +1271,42 @@ export default function TrainingDataPage() {
               </div>
 
               <div className="mt-3">
-                <ScrollArea className="h-72">
-                  <pre className="text-sm whitespace-pre-wrap">{String(review.preview || '')}</pre>
-                </ScrollArea>
+                {(() => {
+                  const fn = String(review.filename || '').toLowerCase()
+                  const inlineable = /\.(jpe?g|png|gif|webp|svg|pdf)$/i.test(fn)
+                  if (inlineable) {
+                    if (isReviewAssetLoading) {
+                      return (
+                        <div className="h-72 flex items-center justify-center"><p className="text-sm text-muted-foreground">Loading preview…</p></div>
+                      )
+                    }
+                    if (!reviewImageUrl) {
+                      return (
+                        <div className="h-72 flex items-center justify-center"><p className="text-sm text-muted-foreground">Preview not available</p></div>
+                      )
+                    }
+
+                    if (/\.pdf$/i.test(fn)) {
+                      return (
+                        <div className="h-72">
+                          <iframe src={reviewImageUrl as string} title={review.filename || 'preview'} className="w-full h-full border" />
+                        </div>
+                      )
+                    }
+
+                    return (
+                      <div className="flex items-center justify-center h-72">
+                        <img src={reviewImageUrl as string} alt={review.filename || 'preview'} className="max-h-72 object-contain" />
+                      </div>
+                    )
+                  }
+
+                  return (
+                    <ScrollArea className="h-72">
+                      <pre className="text-sm whitespace-pre-wrap">{String(review.preview || '')}</pre>
+                    </ScrollArea>
+                  )
+                })()}
               </div>
 
               {typeof review.length === 'number' ? (
