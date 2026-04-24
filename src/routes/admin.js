@@ -2021,6 +2021,64 @@ router.get('/training/:id/preview', async (req, res, next) => {
   }
 });
 
+// Download training data content as a text file (superadmin only)
+router.get('/training/:id/download', async (req, res, next) => {
+  try {
+    const trainingId = req.params.id;
+    let training;
+    try {
+      training = await prisma.trainingData.findUnique({
+        where: { id: trainingId },
+        select: {
+          id: true,
+          filename: true,
+          content: true,
+          source: true,
+          divisionKey: true,
+          createdAt: true,
+          uploadedById: true,
+          uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
+        }
+      });
+    } catch (e) {
+      const msg = (e && e.message) ? String(e.message) : '';
+      if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+        training = await prisma.trainingData.findUnique({
+          where: { id: trainingId },
+          select: { id: true, filename: true, content: true, source: true, createdAt: true }
+        });
+      } else {
+        throw e;
+      }
+    }
+
+    if (!training) {
+      return res.status(404).send({ error: 'Training data not found' });
+    }
+
+    // Only superadmin may download raw dataset content
+    const role = req.user && req.user.role;
+    if (!isSuperAdminRole(role)) {
+      return res.status(403).send({ error: 'Forbidden: only superadmin can download dataset files' });
+    }
+
+    const rawContent = training.content || '';
+
+    // Build a safe download filename based on stored filename or id
+    const base = (training.filename && String(training.filename).trim()) ? String(training.filename).trim() : `training-${training.id}`;
+    const parsedBase = require('path').parse(base).name || `training-${training.id}`;
+    const safeBase = sanitizeDownloadName(parsedBase) || `training-${training.id}`;
+    const downloadName = `${safeBase}.txt`;
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    return res.send(rawContent);
+  } catch (err) {
+    console.error('[GET /admin/training/:id/download] Error:', err && err.message ? err.message : String(err));
+    next(err);
+  }
+});
+
 // Delete training data
 router.delete('/training/:id', async (req, res, next) => {
   try {
