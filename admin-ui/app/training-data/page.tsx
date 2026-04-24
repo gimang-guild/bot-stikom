@@ -270,6 +270,7 @@ export default function TrainingDataPage() {
   const [isReviewLoading, setIsReviewLoading] = useState(false)
   const [isReviewFull, setIsReviewFull] = useState(false)
   const [deactivatingId, setDeactivatingId] = useState<string | null>(null)
+  const [downloadingTrainingId, setDownloadingTrainingId] = useState<string | null>(null)
 
   const PAGE_SIZE = 5
 
@@ -484,6 +485,47 @@ export default function TrainingDataPage() {
       setReviewError(formatApiErrorText(msg))
     } finally {
       setDeactivatingId(null)
+    }
+  }
+
+  async function downloadTrainingData(trainingId: string) {
+    const id = String(trainingId || '').trim()
+    if (!id) return
+
+    setDownloadingTrainingId(id)
+    try {
+      const url = `/admin/training/${encodeURIComponent(id)}/download`
+      const res = await adminFetchRaw(url, { method: 'GET' })
+      const blob = await res.blob()
+
+      // Try to infer filename from Content-Disposition if present
+      let filename = `training-${id}.txt`
+      try {
+        const cd = res.headers.get('content-disposition') || ''
+        const m = cd.match(/filename\*=(?:UTF-8'')?([^;\n]+)/i) || cd.match(/filename="?([^";]+)"?/i)
+        if (m && m[1]) filename = decodeURIComponent(String(m[1]).replace(/\"/g, ''))
+      } catch {
+        // ignore
+      }
+
+      const objectUrl = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = objectUrl
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+
+      try {
+        URL.revokeObjectURL(objectUrl)
+      } catch {
+        // ignore
+      }
+    } catch (e: any) {
+      const msg = e && e.bodyText ? String(e.bodyText) : (e && e.message ? String(e.message) : 'Download failed')
+      setItemsError(formatApiErrorText(msg))
+    } finally {
+      setDownloadingTrainingId(null)
     }
   }
 
@@ -1292,6 +1334,16 @@ export default function TrainingDataPage() {
                         >
                           Review
                         </Button>
+                        {isSuperAdmin ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void downloadTrainingData(data.id)}
+                            disabled={downloadingTrainingId === data.id}
+                          >
+                            {downloadingTrainingId === data.id ? 'Downloading...' : 'Download'}
+                          </Button>
+                        ) : null}
                         <Button
                           variant="outline"
                           size="sm"
