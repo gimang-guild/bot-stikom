@@ -1011,7 +1011,8 @@ router.post(
         uploadedPath,
         req.uploadInfo.originalname,
         uploaderId,
-        divisionKey
+        divisionKey,
+        req.uploadInfo.filename
       );
       
       if (!result.success) {
@@ -1392,7 +1393,8 @@ router.post(
           uploadedPath,
           info.originalname,
           uploaderId,
-          divisionKey
+          divisionKey,
+          info.filename
         );
 
         if (!parsed.success) {
@@ -2032,6 +2034,7 @@ router.get('/training/:id/download', async (req, res, next) => {
         select: {
           id: true,
           filename: true,
+          storedFilename: true,
           content: true,
           source: true,
           divisionKey: true,
@@ -2045,7 +2048,7 @@ router.get('/training/:id/download', async (req, res, next) => {
       if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
         training = await prisma.trainingData.findUnique({
           where: { id: trainingId },
-          select: { id: true, filename: true, content: true, source: true, createdAt: true }
+          select: { id: true, filename: true, storedFilename: true, content: true, source: true, createdAt: true }
         });
       } else {
         throw e;
@@ -2063,6 +2066,32 @@ router.get('/training/:id/download', async (req, res, next) => {
     }
 
     const rawContent = training.content || '';
+
+      // If we have a storedFilename, try to stream that exact file first
+      try {
+        const sf = training.storedFilename ? String(training.storedFilename) : '';
+        if (sf && isSafeStoredFilename(sf)) {
+          const projectRoot = path.join(__dirname, '..', '..');
+          const candidates = [
+            path.join(projectRoot, 'uploads', 'validation', sf),
+            path.join(projectRoot, 'uploads', 'public-media', sf),
+            path.join(projectRoot, 'uploads', sf),
+          ];
+          for (const p of candidates) {
+            try {
+              await fs.stat(p);
+              const downloadName = sanitizeDownloadName(training.filename) || sf;
+              res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+              return res.sendFile(p, (err) => { if (err) return next(err); });
+            } catch {
+              // not found, try next
+            }
+          }
+        }
+      } catch (e) {
+        // ignore and fallthrough to heuristic/text fallback
+        console.warn('[GET /admin/training/:id/download] storedFilename lookup failed:', e && e.message ? e.message : String(e));
+      }
 
     // Try to locate original stored file on disk. Multer stores files under
     // uploads/ with name: <sanitized-base>-<timestamp><ext>
@@ -2171,7 +2200,7 @@ router.get('/training/:id/raw', async (req, res, next) => {
       return res.status(403).send({ error: 'Forbidden' });
     }
 
-    const origFilename = String(training.filename || '');
+      const origFilename = String(training.filename || '');
     const ext = path.extname(origFilename || '').toLowerCase();
     const base = path.basename(origFilename || '', ext).toLowerCase();
 
@@ -2181,6 +2210,41 @@ router.get('/training/:id/raw', async (req, res, next) => {
       path.join(projectRoot, 'uploads', 'public-media'),
       path.join(projectRoot, 'uploads')
     ];
+
+    // Prefer storedFilename if available
+    try {
+      const sf = training.storedFilename ? String(training.storedFilename) : '';
+      if (sf && isSafeStoredFilename(sf)) {
+        const projectRoot = path.join(__dirname, '..', '..');
+        const possible = [
+          path.join(projectRoot, 'uploads', 'validation', sf),
+          path.join(projectRoot, 'uploads', 'public-media', sf),
+          path.join(projectRoot, 'uploads', sf)
+        ];
+        for (const p of possible) {
+          try {
+            await fs.stat(p);
+            const ctypeMap = {
+              '.pdf': 'application/pdf',
+              '.png': 'image/png',
+              '.jpg': 'image/jpeg',
+              '.jpeg': 'image/jpeg',
+              '.webp': 'image/webp',
+              '.gif': 'image/gif',
+              '.svg': 'image/svg+xml',
+            };
+            const ctype = ctypeMap[path.extname(sf).toLowerCase()] || 'application/octet-stream';
+            res.setHeader('Content-Type', ctype);
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            return res.sendFile(p, (err) => { if (err) return next(err); });
+          } catch {
+            // try next
+          }
+        }
+      }
+    } catch (e) {
+      // ignore and fall through to heuristic search
+    }
 
     const candidates = [];
     for (const d of searchDirs) {

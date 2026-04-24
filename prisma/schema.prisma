@@ -76,6 +76,7 @@ model BroadcastLog {
 model TrainingData {
   id        String   @id @default(uuid())
   filename  String
+  storedFilename String?
   content   String   // extracted text content
   source    String   // "upload", "url", "manual"
   divisionKey String?

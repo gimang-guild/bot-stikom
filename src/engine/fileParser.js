@@ -259,7 +259,7 @@ class FileParser {
   }
 
   // Parse file berdasarkan extension dan simpan ke database
-  static async parseAndStoreFile(filePath, originalFilename, uploadedById = null, divisionKey = null) {
+  static async parseAndStoreFile(filePath, originalFilename, uploadedById = null, divisionKey = null, storedFilename = null) {
     try {
       // Check file size first (prevent large files from causing memory issues)
       const stats = fs.statSync(filePath);
@@ -329,6 +329,7 @@ class FileParser {
         training = await prisma.trainingData.create({
           data: {
             filename: safeFilename,
+            storedFilename: storedFilename || null,
             content: contentToStore,
             source: 'upload',
             active: true,
@@ -354,6 +355,7 @@ class FileParser {
           training = await prisma.trainingData.create({
             data: {
               filename: safeFilename,
+              storedFilename: storedFilename || null,
               content: contentToStore,
               source: 'upload',
               active: true,
@@ -376,9 +378,11 @@ class FileParser {
 
         if (missingOptionalFields) {
           logger.warn({ err: 'optional fields not available; creating training without metadata' }, '[FileParser] DB/schema fallback');
+          logger.warn({ err: 'optional fields not available; creating training without metadata' }, '[FileParser] DB/schema fallback');
           training = await prisma.trainingData.create({
             data: {
               filename: safeFilename,
+              storedFilename: storedFilename || null,
               content: contentToStore,
               source: 'upload',
               active: true,
