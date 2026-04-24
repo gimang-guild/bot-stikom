@@ -2064,9 +2064,73 @@ router.get('/training/:id/download', async (req, res, next) => {
 
     const rawContent = training.content || '';
 
-    // Build a safe download filename based on stored filename or id
-    const base = (training.filename && String(training.filename).trim()) ? String(training.filename).trim() : `training-${training.id}`;
-    const parsedBase = require('path').parse(base).name || `training-${training.id}`;
+    // Try to locate original stored file on disk. Multer stores files under
+    // uploads/ with name: <sanitized-base>-<timestamp><ext>
+    try {
+      const projectRoot = path.join(__dirname, '..', '..');
+      const searchDirs = [
+        path.join(projectRoot, 'uploads', 'validation'),
+        path.join(projectRoot, 'uploads', 'public-media'),
+        path.join(projectRoot, 'uploads'),
+      ];
+
+      const origFilename = training.filename || '';
+      const ext = path.extname(origFilename || '').toLowerCase();
+      const base = path.basename(origFilename || '', ext).toLowerCase();
+
+      const candidates = [];
+      for (const d of searchDirs) {
+        try {
+          const names = await fs.readdir(d);
+          for (const n of names) {
+            const lower = String(n || '').toLowerCase();
+            if (!lower) continue;
+
+            // Common stored pattern: <base>-<timestamp><ext>
+            if (ext && lower.endsWith(ext) && (lower.startsWith(base + '-') || lower.startsWith(base + '_') || lower === (base + ext))) {
+              candidates.push({ dir: d, name: n });
+              continue;
+            }
+
+            // Fallback: file contains base and has same extension (loose match)
+            if (base && lower.includes(base) && (!ext || lower.endsWith(ext))) {
+              candidates.push({ dir: d, name: n });
+            }
+          }
+        } catch (e) {
+          // ignore missing dirs
+        }
+      }
+
+      if (candidates.length > 0) {
+        // Pick most recently modified candidate
+        let best = null;
+        for (const c of candidates) {
+          try {
+            const st = await fs.stat(path.join(c.dir, c.name));
+            c.mtime = st.mtimeMs || 0;
+          } catch {
+            c.mtime = 0;
+          }
+          if (!best || c.mtime > best.mtime) best = c;
+        }
+
+        if (best) {
+          const absPath = path.join(best.dir, best.name);
+          const downloadName = sanitizeDownloadName(training.filename) || `training-${training.id}${ext || ''}`;
+          res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+          return res.sendFile(absPath, (err) => {
+            if (err) return next(err);
+          });
+        }
+      }
+    } catch (e) {
+      // ignore file-system lookup errors and fallthrough to text download
+      console.warn('[GET /admin/training/:id/download] file lookup failed:', e && e.message ? e.message : String(e));
+    }
+
+    // Fallback: return parsed text content as .txt
+    const parsedBase = path.parse(String(training.filename || `training-${training.id}`)).name || `training-${training.id}`;
     const safeBase = sanitizeDownloadName(parsedBase) || `training-${training.id}`;
     const downloadName = `${safeBase}.txt`;
 
