@@ -23,6 +23,9 @@ class FileParser {
     // Remove NUL + control chars, keep printable.
     let name = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s{2,}/g, ' ').trim();
 
+    // Common user mistake: whitespace before extension (e.g. "file .docx").
+    name = name.replace(/\s+(\.[A-Za-z0-9]{1,10})$/g, '$1');
+
     // Defensive: strip surrogate code units to avoid driver/query escaping issues.
     // (Some extracted/odd filenames can include unpaired surrogates.)
     name = name.replace(/[\uD800-\uDFFF]/g, ' ');

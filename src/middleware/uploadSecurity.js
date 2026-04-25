@@ -53,13 +53,23 @@ const MIME_TYPES = {
 
 // Sanitize filename untuk prevent directory traversal
 function sanitizeFilename(filename) {
+  const raw = String(filename || '');
+
   // Remove path separators dan dangerous characters
-  return filename
-    .replace(/\\/g, '')        // Remove backslashes
-    .replace(/\//g, '')        // Remove forward slashes
-    .replace(/\.\./g, '')      // Remove double dots (directory traversal)
-    .replace(/[<>:"|?*\x00-\x1f]/g, '') // Remove invalid characters
-    .substring(0, 255);        // Max filename length
+  let cleaned = raw
+    .replace(/\\/g, '') // Remove backslashes
+    .replace(/\//g, '') // Remove forward slashes
+    .replace(/\.\./g, '') // Remove double dots (directory traversal)
+    .replace(/[<>:"|?*\x00-\x1f]/g, ''); // Remove invalid characters
+
+  // Normalize whitespace (avoid trailing spaces that can cause odd stored filenames)
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+
+  // Common user mistake: whitespace before extension (e.g. "file .docx")
+  cleaned = cleaned.replace(/\s+(\.[A-Za-z0-9]{1,10})$/g, '$1');
+
+  // Cap length
+  return cleaned.substring(0, 255);
 }
 
 // Get file extension dengan safe
