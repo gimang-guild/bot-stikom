@@ -117,10 +117,18 @@ function formatApiErrorText(input: unknown): string {
       const suggestions = Array.isArray(parsed && parsed.suggestions)
         ? parsed.suggestions.map((s: any) => String(s)).filter(Boolean)
         : []
+      const errorCode = parsed && parsed.errorCode ? String(parsed.errorCode) : ''
+      const prismaCode = parsed && parsed.prismaCode ? String(parsed.prismaCode) : ''
       const requestId = parsed && parsed.requestId ? String(parsed.requestId) : ''
       const parts: string[] = [msg]
       if (suggestions.length) {
         parts.push('', 'Saran:', ...suggestions.map((s) => `- ${s}`))
+      }
+      if (errorCode) {
+        parts.push('', `ErrorCode: ${errorCode}`)
+      }
+      if (prismaCode) {
+        parts.push(`PrismaCode: ${prismaCode}`)
       }
       if (requestId) {
         parts.push('', `RequestId: ${requestId}`)
