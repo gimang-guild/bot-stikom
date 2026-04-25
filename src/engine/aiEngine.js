@@ -1,6 +1,18 @@
 const { OpenAI } = require('openai');
 const logger = require('../logger');
 
+// Phrases that indicate the model could not find an answer in provided data
+const NOT_FOUND_PHRASES = [
+  'belum tersedia',
+  'belum ada',
+  'tidak tersedia',
+  'tidak ada di',
+  'informasinya belum',
+  'tidak dapat menemukan',
+  'tidak ditemukan',
+  'tidak tersedia saat ini'
+];
+
 function envFlag(name, defaultValue = false) {
   const raw = process.env[name];
   if (raw === undefined || raw === null) return defaultValue;
@@ -27,6 +39,55 @@ function getBotToneConfig() {
     opening: opening || '',
     closing: closing || ''
   };
+}
+
+// Map pertanyaan ke bagian/departemen yang relevan (simple heuristics)
+function mapQuestionToDepartment(question) {
+  const q = (question || '').toLowerCase();
+  if (/\b(jadwal|perkuliahan|kuliah|pertemuan|semester|awal perkuliahan|mulai kuliah)\b/.test(q)) return 'Akademik';
+  if (/\b(biaya|pembayaran|dpp|biaya pendaftaran|uang kuliah|skema potongan|diskon)\b/.test(q)) return 'Keuangan';
+  if (/\b(daftar|pendaftaran|registrasi|registrasi ulang|pmb|pendaftaran ulang|gelombang)\b/.test(q)) return 'Pendaftaran';
+  if (/\b(ijazah|transkrip|surat keterangan|administrasi|dokumen)\b/.test(q)) return 'Administrasi';
+  if (/\b(kontak|hubungi|alamat|lokasi|jam kerja|helpdesk|bantuan|informasi umum|layanan)\b/.test(q)) return 'Umum';
+  return 'Umum';
+}
+
+// Build a deterministic fallback message when answer is not present in training data
+function buildFallbackMessage(question, department, tone) {
+  const q = (question || '').trim();
+  const dept = department || 'Akademik';
+
+  // load contacts mapping (env override possible)
+  const contactsRaw = process.env.BOT_FALLBACK_CONTACTS;
+  let contacts = {};
+  if (contactsRaw) {
+    try {
+      const parsed = JSON.parse(contactsRaw);
+      if (parsed && typeof parsed === 'object') contacts = parsed;
+    } catch (err) {
+      logger.warn({ err: err.message }, '[Fallback] Invalid BOT_FALLBACK_CONTACTS JSON');
+    }
+  }
+
+  const defaultContacts = {
+    Akademik: 'akademik@domain.example / +62-21-0000',
+    Keuangan: 'keuangan@domain.example / +62-21-0001',
+    Pendaftaran: 'pendaftaran@domain.example / +62-21-0002',
+    Administrasi: 'admin@domain.example / +62-21-0003',
+    IT: 'helpdesk@domain.example / +62-21-0004',
+    Humas: 'humas@domain.example / +62-21-0005',
+    Beasiswa: 'beasiswa@domain.example / +62-21-0006',
+    Umum: 'info@domain.example / +62-21-0009'
+  };
+
+  const contactInfo = (contacts[dept] || defaultContacts[dept]) ? `\n\nKontak ${dept}: ${contacts[dept] || defaultContacts[dept]}` : '';
+
+  if (tone && tone.enableFriendlyTone && !tone.formalTone) {
+    return `Terima kasih atas pertanyaannya! 😊\n\nUntuk ${q}, informasi ini berada di bagian: ${dept}.${contactInfo}\n\nSaat ini saya belum memiliki data tersebut secara langsung, namun saya dapat menghubungkan Anda dengan tim ${dept} yang dapat memberikan informasi resmi dan terkini.\n\nApakah Anda ingin saya berikan kontak Bagian ${dept}?\n\n[ ✅ Ya, berikan kontaknya ]     [ ❌ Tidak, terima kasih ]`;
+  }
+
+  // Formal variant
+  return `Terima kasih atas pertanyaannya.\n\nUntuk ${q} informasi ini berada di bagian: ${dept}.${contactInfo}\n\nSaat ini informasi tersebut belum tersedia di data kami. Saya dapat menghubungkan Anda dengan Bagian ${dept} untuk mendapatkan informasi resmi dan terkini.\n\nApakah Anda ingin saya berikan kontak Bagian ${dept}?\n\n[ Ya, berikan kontak ]     [ Tidak, terima kasih ]`;
 }
 
 // AI Reply Engine menggunakan model OpenAI (default: gpt-5.2)
@@ -141,7 +202,18 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         top_p: this.topP
       });
 
-      const reply = completion.choices?.[0]?.message?.content || '';
+      let reply = completion.choices?.[0]?.message?.content || '';
+
+      // If fallback is enabled and model indicates no data, replace with deterministic fallback
+      const fallbackEnabled = envFlag('BOT_FALLBACK_ENABLED', true);
+      if (fallbackEnabled) {
+        const normalized = (reply || '').toLowerCase();
+        if (NOT_FOUND_PHRASES.some(p => normalized.includes(p))) {
+          const dept = mapQuestionToDepartment(userMessage);
+          const toneCfg = getBotToneConfig();
+          reply = buildFallbackMessage(userMessage, dept, toneCfg);
+        }
+      }
 
       logger.info({ preview: reply.substring(0, 50) }, '[AI] Reply diterima');
 
@@ -173,6 +245,19 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
     try {
       if (!this.apiKey) {
         throw new Error('OpenAI API key tidak dikonfigurasi');
+      }
+      // If context is empty and fallback enabled, return deterministic fallback immediately
+      const fallbackEnabled = envFlag('BOT_FALLBACK_ENABLED', true);
+      if (fallbackEnabled && (!context || !String(context).trim())) {
+        const deptEmpty = mapQuestionToDepartment(question);
+        const toneCfgEmpty = getBotToneConfig();
+        const fallbackEmpty = buildFallbackMessage(question, deptEmpty, toneCfgEmpty);
+        return {
+          success: true,
+          reply: fallbackEmpty,
+          model: this.model,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+        };
       }
 
       const systemPrompt = this.buildSystemPrompt(context || '');
@@ -218,7 +303,15 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         top_p: this.ragTopP
       });
 
-      const reply = completion.choices?.[0]?.message?.content || '';
+
+      let reply = completion.choices?.[0]?.message?.content || '';
+      const normalized = (reply || '').toLowerCase();
+      if (fallbackEnabled && NOT_FOUND_PHRASES.some(p => normalized.includes(p))) {
+        const dept = mapQuestionToDepartment(question);
+        const toneCfg = getBotToneConfig();
+        const fallback = buildFallbackMessage(question, dept, toneCfg);
+        reply = fallback;
+      }
 
       return {
         success: true,
