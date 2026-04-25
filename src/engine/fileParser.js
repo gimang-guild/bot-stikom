@@ -374,10 +374,10 @@ class FileParser {
         const missingOptionalFields =
           // Prisma client-side validation errors (schema mismatch)
           ((msg.includes('Unknown field') || msg.includes('Unknown argument')) &&
-            (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) ||
+            (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey') || msg.includes('storedFilename'))) ||
           // Postgres/schema mismatch errors
-          /column\s+"?(uploadedById|divisionKey)"?\s+does\s+not\s+exist/i.test(msg) ||
-          /Unknown column\s+'(uploadedById|divisionKey)'/i.test(msg);
+          /column\s+"?(uploadedById|divisionKey|storedFilename)"?\s+does\s+not\s+exist/i.test(msg) ||
+          /Unknown column\s+'(uploadedById|divisionKey|storedFilename)'/i.test(msg);
 
         if (missingOptionalFields) {
           logger.warn({ err: 'optional fields not available; creating training without metadata' }, '[FileParser] DB/schema fallback');
@@ -385,7 +385,6 @@ class FileParser {
           training = await prisma.trainingData.create({
             data: {
               filename: safeFilename,
-              storedFilename: storedFilename || null,
               content: contentToStore,
               source: 'upload',
               active: true,
