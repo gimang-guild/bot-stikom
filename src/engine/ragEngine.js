@@ -174,7 +174,7 @@ function extractDualDegreeProgramsFromIndex() {
     const chunk = String(item && item.chunk ? item.chunk : '');
     if (!chunk) continue;
     const lower = chunk.toLowerCase();
-    if (!/dual\s*degree/i.test(lower)) continue;
+    if (!/(dual|double)\s*degree/i.test(lower)) continue;
 
     if (!found.utb && (/(\bUTB\b|universitas\s+teknologi\s+bandung)/i.test(chunk))) found.utb = true;
     if (!found.dnui && (/(\bDNUI\b|dalian\s+neusoft)/i.test(chunk))) found.dnui = true;
@@ -206,6 +206,38 @@ function extractDualDegreeProgramsFromIndex() {
   cachedDualDegreePrograms = programs;
   cachedDualDegreeProgramsHash = hash;
   return programs;
+}
+
+function tryStructuredProgramRecommendationAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion);
+  const q = String(currentQ || '').trim();
+  if (!q) return null;
+  const qLower = q.toLowerCase();
+
+  // Example target:
+  // "kalo suka buat konten di instagram cocoknya masuk jurusan apa?"
+  const asksWhichMajor =
+    /(jurusan|prodi|program\s+studi)/i.test(qLower) &&
+    (/(cocok|cocoknya|masuk|ambil|pilih|rekomendasi|saran)/i.test(qLower) || /(jurusan|prodi|program\s+studi)[\s\S]{0,50}\bapa\b/i.test(qLower));
+
+  const aboutContentCreation =
+    /(konten|content|instagram|\big\b|tiktok|sosmed|social\s*media|marketing|digital\s*marketing|copywriting|branding|desain|design|video|editing|editor)/i.test(qLower);
+
+  if (!asksWhichMajor || !aboutContentCreation) return null;
+
+  const lines = [];
+  lines.push('Kalau kakak suka bikin konten (mis. Instagram), yang paling nyambung biasanya:');
+  lines.push('');
+  lines.push('- BD (Bisnis Digital): konten, branding, social media, digital marketing');
+  lines.push('- SI/TI: kalau lebih ke bikin aplikasi/website & sisi teknisnya');
+  lines.push('- SK: kalau lebih suka hardware, jaringan, IoT');
+  lines.push('');
+  lines.push('Kakak lebih condong yang mana? Balas: BD / SI / TI / SK.');
+
+  return {
+    answer: lines.join('\n').trim(),
+    source: 'rag-major-recommendation'
+  };
 }
 
 function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
@@ -1524,13 +1556,16 @@ function tryStructuredScholarshipAnswer(question, contextText) {
   if (!question) return null;
   const q = String(question).toLowerCase();
   const qTrim = q.replace(/\s+/g, ' ').trim();
+  const qBare = qTrim.replace(/[^\p{L}\p{N}\s]/gu, '').trim();
   const asksSchoolCertainMeaning = /(sekolah\s+tertentu|sesuai\s+daftar\s+sekolah|masuk\s+daftar\s+sekolah)/i.test(q);
   const asksSchoolList = /(daftar\s+sekolah|lampiran\s+sekolah|sekolah\s+apa\s+aja|sekolah\s+apa\s+saja|sekolah[\s\S]{0,40}\bdaftar\b|sekolah[\s\S]{0,40}\blampiran\b)/i.test(q);
   if (!/(beasiswa|prestasi|juara|rangking|ranking|peringkat|potongan)/i.test(q) && !asksSchoolCertainMeaning && !asksSchoolList) return null;
 
   // Jika user bertanya umum "beasiswa apa saja" / "jenis beasiswa", jawab dengan overview
   // agar tidak langsung nyasar ke satu program tertentu.
+  const isOneWordBeasiswa = qBare === 'beasiswa';
   const asksGeneralScholarshipList =
+    isOneWordBeasiswa ||
     /(beasiswa|potongan)/i.test(q) &&
     /(apa\s+aja|apa\s+saja|jenis|macam|daftar|info|informasi|yang\s+ada|tersedia)/i.test(q) &&
     !/(rangking|ranking|peringkat|kelas\s*xii|kelas\s+12|rapor|raport)/i.test(q) &&
@@ -2681,21 +2716,8 @@ async function query(question, topK = 3, options = null) {
       logger.warn({ err: e.message }, '[RAG] Program registration-fee early rule failed');
     }
 
-    // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
-    if (!indexForQuery || indexForQuery.length === 0) {
-      return {
-        success: true,
-        answer: null,
-        source: 'rag',
-        contexts: [],
-        debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback }
-      };
-    }
-
-    // Deterministic rule: scholarship menu follow-ups like "ranking" should not depend on
-    // embedding retrieval / minScore / strict coverage guards.
-    // These follow-ups are often very short, and can wrongly return "no match" even though
-    // the index contains the ranking scholarship rules.
+    // Deterministic rule: scholarship menu follow-ups like "ranking" or one-word "beasiswa"
+    // should not depend on embedding retrieval / minScore / strict coverage guards.
     try {
       const scholarshipEarly = tryStructuredScholarshipAnswer(question, ' ');
       if (scholarshipEarly && scholarshipEarly.answer) {
@@ -2708,6 +2730,28 @@ async function query(question, topK = 3, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Scholarship early rule failed');
+    }
+
+    // Deterministic rule: program/jurusan recommendation for social-media content questions.
+    // This is guidance and should not depend on retrieval.
+    try {
+      const majorFit = tryStructuredProgramRecommendationAnswer(question);
+      if (majorFit && majorFit.answer) {
+        return { success: true, answer: cleanAnswerLanguage(majorFit.answer), source: majorFit.source, contexts: [] };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Major-recommendation rule failed');
+    }
+
+    // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
+    if (!indexForQuery || indexForQuery.length === 0) {
+      return {
+        success: true,
+        answer: null,
+        source: 'rag',
+        contexts: [],
+        debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback }
+      };
     }
 
     const qEmb = await computeEmbedding(question);
