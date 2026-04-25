@@ -13,14 +13,17 @@ function getBotToneConfig() {
   const botName = (process.env.BOT_NAME || process.env.BOT_DISPLAY_NAME || '').toString().trim();
   const toneRaw = (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || '').toString().trim().toLowerCase();
   const enableFriendlyTone = envFlag('BOT_FRIENDLY_TONE', false) || ['casual', 'santai', 'friendly'].includes(toneRaw);
+  // Support explicit formal tone via BOT_TONE=formal or BOT_FORMAL_TONE=true
+  const formalTone = envFlag('BOT_FORMAL_TONE', false) || ['formal', 'resmi', 'baku'].includes(toneRaw);
 
-  // Optional opening/closing wrappers (applied via prompt instruction).
+  // Optional opening/closing wrappers (applied via prompt instruction) -- primarily used for friendly tone
   const opening = (process.env.BOT_FRIENDLY_OPENING || 'Siap! Aku bantu ya 👍').toString().trim();
   const closing = (process.env.BOT_FRIENDLY_CLOSING || 'Kalau masih bingung, bilang aja—aku bantu lagi 😊').toString().trim();
 
   return {
     botName,
     enableFriendlyTone,
+    formalTone,
     opening: opening || '',
     closing: closing || ''
   };
@@ -71,7 +74,7 @@ class AIReplyEngine {
     const tone = getBotToneConfig();
     const subject = tone.enableFriendlyTone ? 'Kamu' : 'Anda';
     const identity = tone.enableFriendlyTone ? 'asisten virtual customer service' : 'customer service bot';
-    const basePrompt = `${subject} adalah ${identity} yang helpful, ramah, dan profesional.
+    let basePrompt = `${subject} adalah ${identity} yang helpful, ramah, dan profesional.
 ${subject} menjawab pertanyaan dengan singkat, jelas, dan relevan.
 Hindari informasi yang tidak perlu.
 
@@ -100,6 +103,11 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
 
     if (trainingData) {
       return basePrompt + `\n\nData Produk/FAQ (Sumber Kebenaran Utama):\n${trainingData}`;
+    }
+
+    // Jika formal tone aktif (dan friendly tidak aktif), tambahkan instruksi gaya formal
+    if (tone.formalTone && !tone.enableFriendlyTone) {
+      basePrompt += `\nGaya bahasa (WAJIB):\n- Gunakan bahasa Indonesia formal dan sopan; gunakan kata ganti "Anda" (atau sapaan "Bapak/Ibu" bila sesuai konteks).\n- Hindari emoji, singkatan, dan bahasa gaul/slang.\n- Gunakan kalimat baku, jelas, dan profesional. Jika perlu gunakan poin/urutan langkah untuk instruksi.\n- Akhiri jawaban dengan penutup sopan seperti "Terima kasih." atau tawaran bantuan lanjutan.\n- Jika ingin mengatakan "di sini", pastikan menyertakan link/nomor yang benar-benar ADA di data. Jika tidak ada, jangan bilang \"di sini\"; minta user menghubungi admin.\n`;
     }
 
     return basePrompt + '\nSaat ini belum ada Data Produk/FAQ, jadi jawab secara umum dan sarankan pengguna menghubungi admin untuk detail spesifik.';
@@ -168,6 +176,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
       }
 
       const systemPrompt = this.buildSystemPrompt(context || '');
+      const tone = getBotToneConfig();
 
       const userPrompt = `Jawab pertanyaan berikut HANYA berdasarkan KONTEKS yang diberikan.
 
@@ -176,7 +185,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
     - Jika pengguna tidak menanyakan jadwal (kata kunci: jadwal/testing/test/pengumuman/registrasi ulang), JANGAN sertakan tanggal jadwal.
     - Jika pengguna tidak menanyakan potongan/diskon, JANGAN merinci daftar potongan per gelombang (cukup 1 kalimat singkat bahwa ada skema potongan jika memang ada di konteks).
     - Jika pengguna menyebut gelombang tertentu (mis. Gelombang 1/I/II/III/IV/Khusus), fokus hanya pada gelombang itu. Hanya sebut semua gelombang jika pengguna meminta "semua/lengkap".
-    - Gunakan gaya bahasa chat yang natural. Jangan gunakan frasa seperti "yang terbaca", "pada konteks", atau "dari konteks".
+    ${tone.formalTone ? '- Gunakan bahasa Indonesia formal dan sopan. Hindari emoji dan bahasa gaul.' : '- Gunakan gaya bahasa chat yang natural. Jangan gunakan frasa seperti "yang terbaca", "pada konteks", atau "dari konteks".'}
 
     KONTEKS (data resmi, jangan diabaikan):
     """
@@ -196,7 +205,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
     6. Jika pertanyaan hanya menanyakan "biaya pendaftaran" atau "rincian biaya pendaftaran" untuk suatu program (tanpa kata potongan/diskon/gelombang), fokuskan jawaban pada daftar komponen biaya utamanya: misalnya biaya pendaftaran, dana pendidikan pokok (DPP), biaya bahasa tambahan, biaya per semester, dan komponen lain yang jelas tertulis di konteks. Berikan gambaran umum yang rapi.
     7. Untuk skema potongan atau gelombang pada kasus seperti nomor 6, cukup sebut secara singkat bahwa terdapat potongan per gelombang sesuai konteks (misalnya Gelombang Khusus, I, II, III, IV). Jangan memaksa merinci semuanya jika pertanyaannya belum meminta.
     8. Jika pertanyaan secara eksplisit menyebut "potongan" atau "diskon" dan "pendaftaran", jelaskan potongan per gelombang secara selengkap mungkin sesuai yang tertulis di konteks.
-    9. Jawab dengan bahasa Indonesia yang singkat, jelas, dan mudah dipahami. Di akhir jawaban, tambahkan satu kalimat penutup ramah (boleh berupa pertanyaan singkat atau ajakan) untuk menawarkan bantuan lanjutan (misalnya "Kalau masih bingung, bilang aja ya—aku bantu lagi.").`;
+    9. Jawab dengan bahasa Indonesia yang singkat, jelas, dan mudah dipahami. Di akhir jawaban, tambahkan satu kalimat penutup ${tone.formalTone ? 'sopan dan formal (misalnya "Terima kasih.")' : 'ramah (misalnya "Kalau masih bingung, bilang aja ya—aku bantu lagi.")'}.`;
 
       const completion = await this.client.chat.completions.create({
         model: this.model,
