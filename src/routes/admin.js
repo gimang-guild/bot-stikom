@@ -150,6 +150,12 @@ module.exports = function (provider) {
         (method === 'GET' && path === '/chats') ||
         (method === 'GET' && /^\/chats\/[^/]+\/messages$/.test(path)) ||
         (method === 'GET' && /^\/chats\/[^/]+\/recap$/.test(path)) ||
+        // Allow non-superadmin roles to access Live Chat browsing and agent actions
+        (method === 'GET' && path === '/live-chats') ||
+        (method === 'GET' && /^\/live-chats\/[^/]+\/messages$/.test(path)) ||
+        (method === 'POST' && /^\/live-chats\/[^/]+\/reply$/.test(path)) ||
+        (method === 'POST' && /^\/live-chats\/[^/]+\/handover$/.test(path)) ||
+        (method === 'POST' && /^\/live-chats\/[^/]+\/end-handover$/.test(path)) ||
         (method === 'GET' && path === '/analytics/engagement') ||
         (method === 'GET' && path === '/analytics/handover') ||
         (method === 'GET' && path === '/analytics/questions-recap') ||

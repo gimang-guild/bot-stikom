@@ -214,6 +214,32 @@ export default function LiveChatPage() {
     }
   }
 
+  async function handleEndHandover() {
+    if (!selectedChatId) return
+    if (!confirm('Akhiri handover dan kembalikan chat ini ke BOT?')) return
+
+    try {
+      await adminFetchJson(`/admin/live-chats/${encodeURIComponent(selectedChatId)}/end-handover`, {
+        method: 'POST'
+      })
+
+      // Refresh chat list and clear selection/messages
+      try {
+        const res = await adminFetchJson<LiveChatItem[]>('/admin/live-chats')
+        setRawChats(Array.isArray(res) ? res : [])
+      } catch (e) {
+        // ignore refresh error; set an error message
+        setChatsError(errorToText('Failed to refresh live chats', e))
+      }
+
+      setSelectedChatId(null)
+      setRawMessages([])
+      setMessagesError(null)
+    } catch (e) {
+      setChatsError(errorToText('Failed to end handover', e))
+    }
+  }
+
   const selectedStatus = selectedChat?.status
   const selectedDotClass =
     selectedStatus === 'online'
@@ -308,6 +334,9 @@ export default function LiveChatPage() {
               </div>
             </div>
             <div className="flex gap-2">
+              <Button variant="ghost" size="sm" disabled={!selectedChatId} onClick={handleEndHandover}>
+                Kembali ke BOT
+              </Button>
               <Button variant="ghost" size="sm" disabled={!selectedChatId}>
                 <Phone className="h-4 w-4" />
               </Button>
