@@ -565,6 +565,41 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
 
   if (!asksWhichMajor || (!aboutContentCreation && !aboutMarketAnalysis)) return null;
 
+  // Strong heuristic: if user mentions marketing/pemasaran or content creation,
+  // prefer Bisnis Digital (BD). If user explicitly mentions data analysis / data science,
+  // prefer Sistem Informasi (SI) or Teknologi Informasi (TI) depending on technical phrasing.
+  const marketingSignals = /(pemasaran|marketing|pemasaran\s+digital|monetisasi|social\s*media|sosmed|analisis\s+pasar|riset\s+pasar|market\s+research|tren\s+pasar)/i;
+  const dataSignals = /(analisis\s+data|data\s+science|data\s+anal)/i;
+
+  if (aboutContentCreation && marketingSignals.test(qLower)) {
+    return {
+      answer:
+        'Prodi yang paling cocok untuk hobi tersebut adalah Bisnis Digital (BD).\n\n' +
+        'Alasan: hobi berkaitan dengan pemasaran digital, pembuatan konten, dan pemahaman perilaku pasar — kompetensi yang lebih ditekankan di Bisnis Digital.',
+      source: 'rag-major-recommendation'
+    };
+  }
+
+  if (aboutMarketAnalysis) {
+    if (dataSignals.test(qLower)) {
+      return {
+        answer:
+          'Prodi yang paling cocok untuk hobi analisis data adalah Sistem Informasi (SI).\n\n' +
+          'Alasan: SI fokus pada pengolahan data, pembuatan dashboard, dan pengambilan keputusan berbasis data.',
+        source: 'rag-major-recommendation'
+      };
+    }
+    // Default market-analysis -> Bisnis Digital
+    if (marketingSignals.test(qLower) || /analisis\s+pasar/i.test(qLower)) {
+      return {
+        answer:
+          'Prodi yang paling cocok untuk hobi analisis pasar/riset pasar adalah Bisnis Digital (BD).\n\n' +
+          'Alasan: BD mengajarkan riset pasar online, strategi pemasaran digital, dan insight pasar yang relevan untuk hobi tersebut.',
+        source: 'rag-major-recommendation'
+      };
+    }
+  }
+
   // If we have a training file that maps hobbies to programs (hobi-sesuai-program-studi),
   // prefer to consult it and pick the strongest matching program.
   try {
@@ -602,8 +637,16 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
         scores.sort((a, b) => b.score - a.score);
         if (scores[0] && scores[0].score > 1 && (scores[0].score - (scores[1] ? scores[1].score : 0) >= 0.5)) {
           const best = scores[0].p;
+          // Provide short, human-friendly reason based on program key
+          const reasons = {
+            bd: 'hobi terkait pemasaran digital, analisis pasar, atau pembuatan konten — cocok dengan kompetensi Bisnis Digital.',
+            si: 'hobi terkait pengolahan data, pembuatan dashboard, dan analisis bisnis — cocok dengan Sistem Informasi.',
+            ti: 'hobi terkait pemrograman, infrastruktur, atau machine learning — cocok dengan Teknologi Informasi.',
+            sk: 'hobi terkait perangkat keras, embedded, atau IoT — cocok dengan Sistem Komputer.'
+          };
+          const reason = reasons[best.key] || '';
           return {
-            answer: `Berdasarkan daftar di training (hobi-sesuai-program-studi.pdf), prodi yang paling kuat cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}). Mau saya jelaskan alasannya atau cocokkan contoh hobi lain?`,
+            answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}).\n\nAlasan: ${reason}`,
             source: 'rag-major-recommendation-hobi-file'
           };
         }
@@ -882,7 +925,7 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   const idxToSearch = (Array.isArray(indexForQuery) && indexForQuery.length > 0) ? indexForQuery : loadIndex();
   const potRe = /\b(potongan|diskon|dpp|potongan\s+dpp|bebas\s*dpp|potongan\s+biaya)\b/i;
   const lines = [];
-  lines.push('Saya cek dokumen Dual Degree (UTB / DNUI / HELP). Ringkasan potongan biaya yang terdeteksi:');
+  lines.push('Ringkasan potongan biaya Dual Degree (UTB / DNUI / HELP):');
   lines.push('');
 
   for (const p of programs) {
@@ -910,12 +953,12 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
       const freeDpp = /\b(bebas\s*dpp|bebas\s*dana\s+pendidikan\s*pokok)\b/i.test(combined);
 
       if (freeDpp) {
-        lines.push(`- ${name}: dokumen menyebutkan pembebasan/bebas DPP.`);
+        lines.push(`- ${name}: pembebasan/bebas DPP disebutkan dalam dokumen.`);
       } else if (foundAmounts.length > 0) {
         const uniq = Array.from(new Set(foundAmounts));
-        lines.push(`- ${name}: potongan yang terdeteksi: ${uniq.map(a => `Rp ${a}`).join(', ')}.`);
+        lines.push(`- ${name}: potongan: ${uniq.map(a => `Rp ${a}`).join(', ')}.`);
       } else {
-        lines.push(`- ${name}: dokumen menyebutkan potongan/discount tetapi nilai spesifik tidak dapat diambil secara pasti.`);
+        lines.push(`- ${name}: dokumen ada, tetapi nilai potongan tidak dapat diekstraksi secara pasti.`);
       }
     } else {
       const docPresent = idxToSearch.some(it => it && it.chunk && (keyRe.test(it.chunk) || (it.filename && keyRe.test(it.filename))));
@@ -3437,6 +3480,17 @@ async function query(question, topK = 3, options = null) {
       logger.warn({ err: e.message }, '[RAG] RPL early rule failed');
     }
 
+    // Deterministic rule: campus-level accreditation summary when user asks about the campus (not a specific program).
+    // Run this before program-level accreditation so campus questions are handled correctly.
+    try {
+      const campusAccEarly = tryStructuredCampusAccreditationAnswer(question, indexForQuery);
+      if (campusAccEarly && campusAccEarly.answer) {
+        return { success: true, answer: cleanAnswerLanguage(campusAccEarly.answer), source: campusAccEarly.source, contexts: [] };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Campus-accreditation early rule failed');
+    }
+
     // Deterministic rule: accreditation questions like "akreditasi BD apa?" should not depend on retrieval/strict mode.
     try {
       const accred = tryStructuredAccreditationAnswer(question, indexForQuery);
@@ -3483,15 +3537,7 @@ async function query(question, topK = 3, options = null) {
       logger.warn({ err: e.message }, '[RAG] Program-comparison rule failed');
     }
 
-    // Deterministic rule: campus-level accreditation summary when user asks about the campus (not a specific program)
-    try {
-      const campusAcc = tryStructuredCampusAccreditationAnswer(question, indexForQuery);
-      if (campusAcc && campusAcc.answer) {
-        return { success: true, answer: cleanAnswerLanguage(campusAcc.answer), source: campusAcc.source, contexts: [] };
-      }
-    } catch (e) {
-      logger.warn({ err: e.message }, '[RAG] Campus-accreditation rule failed');
-    }
+    
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
     if (!indexForQuery || indexForQuery.length === 0) {
