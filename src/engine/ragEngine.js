@@ -21,7 +21,8 @@ const INDEX_PATH = process.env.RAG_INDEX_PATH
 const INDEX_BAK_PATH = `${INDEX_PATH}.bak`;
 
 // Limits to protect memory usage
-const MAX_INDEX_BYTES = parseInt(process.env.RAG_MAX_INDEX_BYTES || String(10 * 1024 * 1024), 10); // 10MB default
+// Increase default to 50MB to avoid aggressive truncation on medium-sized datasets.
+const MAX_INDEX_BYTES = parseInt(process.env.RAG_MAX_INDEX_BYTES || String(50 * 1024 * 1024), 10); // 50MB default
 const MAX_INGEST_CHARS = parseInt(process.env.RAG_MAX_CHARS || '50000', 10); // max chars per training text
 const MAX_INGEST_CHUNKS = parseInt(process.env.RAG_MAX_CHUNKS || '200', 10); // max chunks per training
 
@@ -94,7 +95,8 @@ function writeIndexJson(json) {
 
 function saveIndex(index) {
   try {
-    const json = JSON.stringify(index, null, 2);
+    // Prefer compact JSON to reduce on-disk size; still human-readable via tools if needed.
+    const json = JSON.stringify(index);
     if (Buffer.byteLength(json, 'utf-8') > MAX_INDEX_BYTES) {
       logger.warn('[RAG] Index too large after ingest, truncating to last items to fit limit.');
       // Keep the most recent items within the size limit
@@ -113,6 +115,12 @@ function saveIndex(index) {
     }
 
     writeIndexJson(json);
+    try {
+      const size = Buffer.byteLength(json, 'utf-8');
+      logger.info({ size, max: MAX_INDEX_BYTES }, '[RAG] Saved index');
+    } catch (e) {
+      // ignore
+    }
   } catch (err) {
     logger.error({ err: err.message }, '[RAG] Failed to save index');
   }
@@ -567,6 +575,85 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion) {
     answer: lines.join('\n').trim(),
     source: 'rag-major-recommendation'
   };
+}
+
+function tryStructuredProgramOverviewAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion);
+  const q = String(currentQ || '').trim();
+  if (!q) return null;
+  const qLower = normalizeIndonesianQuestionText(q);
+  if (!/(berikan|beri|tampilkan)\s+detail|detail\s+(tentang|prodi|masing|-masing)|detail\s+tentang\s+masing|-masing\s+prodi|detail\s+prodi/i.test(qLower)) return null;
+
+  const lines = [];
+  lines.push('Berikut ringkasan singkat masing-masing prodi:');
+  lines.push('');
+  lines.push('- Bisnis Digital (BD): fokus pada strategi bisnis digital, e-commerce, pemasaran digital, analisis pasar dan monetisasi konten. Contoh mata kuliah: Digital Marketing, E-commerce, Analisis Data Digital. Lulusan: Digital Marketer, E-commerce Manager, Content Strategist.');
+  lines.push('- Sistem Informasi (SI): jembatan antara bisnis dan teknologi; desain & implementasi sistem informasi, analisis kebutuhan bisnis, manajemen data, integrasi sistem. Contoh mata kuliah: Analisis Sistem, Basis Data, Rekayasa Perangkat Lunak. Lulusan: Business Analyst, System Analyst, IT Consultant.');
+  lines.push('- Teknologi Informasi (TI): lebih menekankan pengembangan perangkat lunak, infrastruktur, jaringan dan keamanan. Contoh mata kuliah: Pemrograman, Jaringan Komputer, Keamanan Siber. Lulusan: Software Developer, Network Engineer, DevOps.');
+  lines.push('- Sistem Komputer (SK): fokus pada arsitektur komputer, sistem tertanam/embedded, elektronika digital, IoT dan perangkat keras. Contoh mata kuliah: Arsitektur Komputer, Mikrokontroler, Sistem Tertanam. Lulusan: Embedded Engineer, Hardware Engineer.');
+  lines.push('');
+  lines.push('Kalau mau detail per prodi (kurikulum, akreditasi, atau prospek kerja), sebutkan prodi yang ingin dikembangkan: BD / SI / TI / SK.');
+
+  return { answer: lines.join('\n'), source: 'rag-prodi-overview' };
+}
+
+function tryStructuredProgramComparisonAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion);
+  const q = String(currentQ || '').trim();
+  if (!q) return null;
+  const qLower = normalizeIndonesianQuestionText(q);
+  // detect explicit comparison between SI and SK
+  const mentionsSI = /(sistem\s+informasi|\bsi\b)/i.test(qLower);
+  const mentionsSK = /(sistem\s+komputer|\bsk\b)/i.test(qLower);
+  if (!(mentionsSI && mentionsSK)) return null;
+
+  const lines = [];
+  lines.push('Perbedaan mendasar antara Sistem Informasi (SI) dan Sistem Komputer (SK):');
+  lines.push('');
+  lines.push('- Sistem Informasi (SI): fokus pada bagaimana teknologi digunakan untuk mendukung proses bisnis, analisis kebutuhan pengguna, desain sistem, basis data, dan integrasi antar sistem. Lebih banyak interaksi dengan aspek bisnis dan manajemen.');
+  lines.push('- Sistem Komputer (SK): fokus pada perangkat keras, arsitektur komputer, sistem tertanam (embedded), jaringan level rendah, dan optimasi performa perangkat keras serta perangkat lunak sistem.');
+  lines.push('');
+  lines.push('Singkatnya: SI = jembatan bisnis ↔ teknologi (aplikasi & data), SK = inti perangkat keras & sistem tertanam.');
+
+  return { answer: lines.join('\n'), source: 'rag-program-comparison' };
+}
+
+function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
+  const q = extractCurrentUserQuestionText(question) || '';
+  const qLower = normalizeIndonesianQuestionText(q);
+  if (!qLower) return null;
+  if (!/\b(kampus|itb\s*stikom|stikom\b|itb\s*stikom\s*bali)\b/i.test(qLower)) return null;
+  if (!/\b(akreditasi|akredit|ban\s*-?pt|sertifikat\s+akreditasi)\b/i.test(qLower)) return null;
+
+  // If a specific program is mentioned, let tryStructuredAccreditationAnswer handle it.
+  const progMention = normalizeAccreditationProgramFromQuestion(qLower);
+  if (progMention) return null;
+
+  const programs = [
+    { key: 'bd', label: 'Bisnis Digital', aliases: ['bisnis digital', 'bd'] },
+    { key: 'si', label: 'Sistem Informasi', aliases: ['sistem informasi', 'si'] },
+    { key: 'ti', label: 'Teknologi Informasi', aliases: ['teknologi informasi', 'ti'] },
+    { key: 'sk', label: 'Sistem Komputer', aliases: ['sistem komputer', 'sk'] }
+  ];
+
+  const lines = ['Berikut ringkasan akreditasi program pada ITB STIKOM Bali:',''];
+  let foundAny = false;
+  for (const p of programs) {
+    const found = extractAccreditationFromIndex(indexForQuery, p);
+    if (found && found.grade) {
+      foundAny = true;
+      const row = `${p.label} (${p.key.toUpperCase()}): ${found.grade}` + (found.sk ? `. SK: ${found.sk}` : '') + (found.validity ? `. Masa berlaku: ${found.validity}` : '');
+      lines.push(`- ${row}`);
+    } else {
+      lines.push(`- ${p.label} (${p.key.toUpperCase()}): tidak ditemukan dalam index training.`);
+    }
+  }
+
+  if (!foundAny) return null;
+  lines.push('');
+  lines.push('Untuk kepastian resmi, hubungi admin atau lihat dokumen akreditasi di laman resmi.');
+
+  return { answer: lines.join('\n'), source: 'rag-accreditation-campus' };
 }
 
 function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
@@ -3090,6 +3177,36 @@ async function query(question, topK = 3, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Major-recommendation rule failed');
+    }
+
+    // Deterministic rule: overview of all programs (brief summaries)
+    try {
+      const overview = tryStructuredProgramOverviewAnswer(question);
+      if (overview && overview.answer) {
+        return { success: true, answer: cleanAnswerLanguage(overview.answer), source: overview.source, contexts: [] };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Program-overview rule failed');
+    }
+
+    // Deterministic rule: compare two programs (SI vs SK)
+    try {
+      const comp = tryStructuredProgramComparisonAnswer(question);
+      if (comp && comp.answer) {
+        return { success: true, answer: cleanAnswerLanguage(comp.answer), source: comp.source, contexts: [] };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Program-comparison rule failed');
+    }
+
+    // Deterministic rule: campus-level accreditation summary when user asks about the campus (not a specific program)
+    try {
+      const campusAcc = tryStructuredCampusAccreditationAnswer(question, indexForQuery);
+      if (campusAcc && campusAcc.answer) {
+        return { success: true, answer: cleanAnswerLanguage(campusAcc.answer), source: campusAcc.source, contexts: [] };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Campus-accreditation rule failed');
     }
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
