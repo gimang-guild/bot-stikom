@@ -195,12 +195,28 @@ function extractCurrentUserQuestionText(rawQuestion) {
   // "<previous user>\nFollow-up: <current user>" or
   // "...\nPertanyaan user saat ini: <current user>"
   // For intent parsing we only want the current user part.
-  const markers = ['Pertanyaan user saat ini:', 'Follow-up:'];
+  const markers = ['Pertanyaan user saat ini:', 'Balasan user saat ini:', 'Follow-up:'];
   let best = q;
+  let bestIdx = -1;
+  let bestMarker = null;
   for (const marker of markers) {
     const idx = q.lastIndexOf(marker);
-    if (idx >= 0) best = q.slice(idx + marker.length).trim();
+    if (idx > bestIdx) {
+      bestIdx = idx;
+      bestMarker = marker;
+    }
   }
+  if (bestIdx >= 0 && bestMarker) best = q.slice(bestIdx + bestMarker.length).trim();
+
+  // Some contextual prompts wrap the current user text in quotes.
+  // Example: Balasan user saat ini: "apa itu rpl?"
+  if ((best.startsWith('"') && best.endsWith('"')) || (best.startsWith('“') && best.endsWith('”'))) {
+    best = best.slice(1, -1).trim();
+  }
+  // If the line starts with a quote but doesn't end with one (truncated prompt), strip leading.
+  if (best.startsWith('"') || best.startsWith('“')) best = best.slice(1).trim();
+  if (best.endsWith('"') || best.endsWith('”')) best = best.slice(0, -1).trim();
+
   return best;
 }
 

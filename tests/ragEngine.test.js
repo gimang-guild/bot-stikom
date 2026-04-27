@@ -47,7 +47,14 @@ describe('ragEngine schedule overview guard', () => {
       });
       fs.writeFileSync(indexPath, JSON.stringify(list, null, 2));
 
-      const res = await query('akred bd apaa kak??');
+      const contextual = [
+        'Pertanyaan sebelumnya dari user: "berapa biaya pendaftaran?"',
+        'Balasan terakhir dari bot: "Biaya pendaftaran Rp 500.000"',
+        'Balasan user saat ini: "akred bd apaa kak??"',
+        'Tolong jawab lanjutan secara spesifik berdasarkan konteks di atas.'
+      ].join('\n');
+
+      const res = await query(contextual);
       expect(res && res.success).toBe(true);
       expect(res.source).toBe('rag-accreditation');
       const ans = String(res.answer || '');
