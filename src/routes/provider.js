@@ -7019,7 +7019,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (directQuery) {
           text = directQuery;
           contextualNumericHandled = true;
-          console.log('[ProviderRoute] Welcome menu direct routing applied', { chatId, selection, welcomeLabel, directQuery });
+          const logPII = String(process.env.LOG_PII || '').trim().toLowerCase();
+          const allowPII = logPII === 'true' || logPII === '1' || logPII === 'yes' || logPII === 'y' || logPII === 'on';
+          const maskedChatId = allowPII ? chatId : String(chatId || '').replace(/\d(?=\d{4})/g, '*');
+          logger.info(
+            { chatId: maskedChatId, selection, welcomeLabel, directQuery: allowPII ? directQuery : '<redacted>' },
+            '[ProviderRoute] Welcome menu direct routing applied'
+          );
 
           // Persist label for diagnostics/follow-ups.
           try {

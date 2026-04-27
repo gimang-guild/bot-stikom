@@ -3191,7 +3191,14 @@ async function query(question, topK = 3, options = null) {
               success: true,
               answer: cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
               source: 'rag-lexical-fallback',
-              contexts: [{ id: best.it.id, score: best.score, chunk: best.it.chunk, trainingId: best.it.trainingId }],
+              contexts: [{
+                id: best.it.id,
+                score: best.score,
+                chunk: best.it.chunk,
+                trainingId: best.it.trainingId,
+                filename: best.it.filename,
+                divisionKey: best.it.divisionKey
+              }],
               confidenceScore: topScoreAll,
               debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore, lexical: { hit: best.hit, tokens: best.tokens, score: best.score } }
             };
@@ -3212,7 +3219,14 @@ async function query(question, topK = 3, options = null) {
     }
 
     const topScored = filtered.slice(0, topK);
-    const top = topScored.map(s => ({ id: s.item.id, score: s.score, chunk: s.item.chunk, trainingId: s.item.trainingId }));
+    const top = topScored.map(s => ({
+      id: s.item.id,
+      score: s.score,
+      chunk: s.item.chunk,
+      trainingId: s.item.trainingId,
+      filename: s.item.filename,
+      divisionKey: s.item.divisionKey
+    }));
     const confidenceScoreTop = (top && top[0] && typeof top[0].score === 'number') ? top[0].score : topScoreAll;
 
     if (strict) {

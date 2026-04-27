@@ -9,6 +9,34 @@ function envTruthy(name, defaultValue = false) {
   return v === 'true' || v === '1' || v === 'yes' || v === 'y' || v === 'on';
 }
 
+function shouldLogPII() {
+  // Default: DO NOT log PII in production/test. Opt-in with LOG_PII=true.
+  const env = String(process.env.NODE_ENV || 'development').toLowerCase();
+  const defaultValue = env === 'development';
+  return envTruthy('LOG_PII', defaultValue);
+}
+
+function maskChatId(value) {
+  const raw = String(value || '').trim();
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '[unknown]';
+
+  const last4 = digits.slice(-4);
+  const cc = digits.length >= 2 ? digits.slice(0, 2) : '';
+  if (digits.length <= 6) return `${cc ? cc : ''}***${last4}`;
+  return `${cc}****${last4}`;
+}
+
+function safeTextForLog(text, maxLen = 120) {
+  const s = String(text || '');
+  if (!s) return '';
+  if (shouldLogPII()) {
+    const preview = s.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+    return preview + (s.length > maxLen ? '…' : '');
+  }
+  return `[redacted len=${s.length}]`;
+}
+
 function looksLikeHttpsImageUrl(url) {
   const u = String(url || '').trim();
   if (!/^https:\/\//i.test(u)) return false;
@@ -134,7 +162,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         });
       }
 
-      console.log(`[WhatsAppBusiness] Mengirim ke ${normalizedChatId}: ${String(message || '').substring(0, 120)}...`);
+      console.log(`[WhatsAppBusiness] Mengirim ke ${maskChatId(normalizedChatId)}: ${safeTextForLog(message, 120)}`);
 
       if (isWati) {
         const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
@@ -159,7 +187,9 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
         try {
           const resp = await this.makeRequest('POST', url, payload, 0, { Authorization: `Bearer ${this.apiKey}` });
-          console.log('[WhatsAppBusiness] WATI raw response:', JSON.stringify(resp));
+          if (envTruthy('WATI_DEBUG_RAW_RESPONSE', false) && shouldLogPII()) {
+            console.log('[WhatsAppBusiness] WATI raw response:', JSON.stringify(resp));
+          }
 
           if (resp && (resp.result === false || resp.success === false)) {
             const info = resp.info || resp.message || 'Unknown error';
@@ -167,7 +197,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           }
 
           const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
-          console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WATI ${url}. ID: ${messageId}`);
+          console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WATI. to=${maskChatId(normalizedChatId)} id=${messageId}`);
           this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
           return { success: true, messageId };
         } catch (err) {
@@ -192,7 +222,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       const response = await this.makeRequest('POST', url, payload);
       const messageId = response.messages?.[0]?.id;
 
-      console.log(`[WhatsAppBusiness] ✓ Pesan terkirim. ID: ${messageId}`);
+      console.log(`[WhatsAppBusiness] ✓ Pesan terkirim. to=${maskChatId(normalizedChatId)} id=${messageId}`);
 
       this.emit('sent', {
         chatId: normalizedChatId,
@@ -1077,7 +1107,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       const contact = contacts[idx]?.profile?.name || from;
       const timestamp = parseInt(msg.timestamp) * 1000; // Convert to ms
 
-      console.log(`[WhatsAppBusiness] Incoming message from ${contact} (${from})`);
+      console.log(`[WhatsAppBusiness] Incoming message from ${maskChatId(from)} type=${msg.type}`);
 
       // Handle TEXT messages
       if (msg.type === 'text') {
@@ -1087,12 +1117,12 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         // pesan TEXT yang sama dari chatId yang sama, abaikan duplikat.
         const prev = this.lastIncomingByChat.get(from);
         if (prev && prev.text === text && Math.abs(timestamp - prev.ts) < 5000) {
-          console.log('[WhatsAppBusiness] Duplicate text dalam window 5s, diabaikan:', { from, text });
+          console.log('[WhatsAppBusiness] Duplicate text dalam window 5s, diabaikan:', { from: maskChatId(from), len: String(text || '').length });
           return;
         }
         this.lastIncomingByChat.set(from, { text, ts: timestamp });
 
-        console.log(`[WhatsAppBusiness] Text: ${text}`);
+        console.log(`[WhatsAppBusiness] Text: ${safeTextForLog(text, 160)}`);
         this.emit('message', { 
           chatId: from, 
           text, 
@@ -1106,7 +1136,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       // Handle BUTTON replies
       if (msg.type === 'button') {
         const text = msg.button.text;
-        console.log(`[WhatsAppBusiness] Button reply: ${text}`);
+        console.log(`[WhatsAppBusiness] Button reply: ${safeTextForLog(text, 160)}`);
         this.emit('message', { 
           chatId: from, 
           text, 
@@ -1122,7 +1152,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         const reply = msg.interactive.list_reply || msg.interactive.button_reply;
         if (reply) {
           const text = reply.title || reply.id;
-          console.log(`[WhatsAppBusiness] Interactive reply: ${text}`);
+          console.log(`[WhatsAppBusiness] Interactive reply: ${safeTextForLog(text, 160)}`);
           this.emit('message', { 
             chatId: from, 
             text, 
@@ -1157,7 +1187,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
     const statuses = value.statuses || [];
 
     statuses.forEach(status => {
-      console.log(`[WhatsAppBusiness] Status: ${status.status} for message ${status.id} (recipient: ${status.recipient_id})`);
+      console.log(`[WhatsAppBusiness] Status: ${status.status} for message ${status.id} (recipient: ${maskChatId(status.recipient_id)})`);
       
       this.emit('status', {
         messageId: status.id,
