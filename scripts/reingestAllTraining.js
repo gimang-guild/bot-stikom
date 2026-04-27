@@ -8,12 +8,30 @@ Usage:
   node scripts/reingestAllTraining.js --limit 50 --delayMs 100
 */
 
+const fs = require('fs');
+const path = require('path');
 const dotenv = require('dotenv');
-dotenv.config({
-  path:
-    process.env.DOTENV_CONFIG_PATH ||
-    ((String(process.env.NODE_ENV || '').toLowerCase() === 'production') ? '.env.production' : '.env')
-});
+
+(function loadDotenv() {
+  const explicit = process.env.DOTENV_CONFIG_PATH;
+  if (explicit) {
+    dotenv.config({ path: explicit, override: true });
+    return;
+  }
+  const cwd = process.cwd();
+  const prodLocal = path.join(cwd, '.env.production.local');
+  const prod = path.join(cwd, '.env.production');
+  const dev = path.join(cwd, '.env');
+  if (fs.existsSync(prodLocal)) {
+    dotenv.config({ path: prodLocal, override: true });
+  } else if (fs.existsSync(prod)) {
+    dotenv.config({ path: prod, override: true });
+  } else if (fs.existsSync(dev)) {
+    dotenv.config({ path: dev, override: true });
+  } else if (String(process.env.NODE_ENV || '').toLowerCase() === 'production') {
+    dotenv.config({ path: '.env.production', override: true });
+  }
+})();
 
 const prisma = require('../src/db');
 const { ingestTrainingData } = require('../src/engine/ragEngine');
