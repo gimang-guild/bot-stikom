@@ -684,7 +684,16 @@ function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
     }
   }
 
-  if (!foundAny) return null;
+  if (!foundAny) {
+    // If user explicitly asks about accreditation but index lacks data, offer safe fallback.
+    if (/\b(apakah|sudah)\b.*\b(terakreditasi|akreditasi|ban\s*-?pt)\b/i.test(qLower)) {
+      return {
+        answer: 'Maaf, saya belum menemukan data akreditasi resmi di index training saat ini. Mau saya sambungkan ke admin untuk konfirmasi resmi? Balas: ADMIN.',
+        source: 'rag-accreditation-clarify'
+      };
+    }
+    return null;
+  }
   lines.push('');
   lines.push('Untuk kepastian resmi, hubungi admin atau lihat dokumen akreditasi di laman resmi.');
 
@@ -706,7 +715,17 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
   }
 
   const programs = extractDualDegreeProgramsFromIndex();
-  if (!programs || programs.length === 0) return null;
+  if (!programs || programs.length === 0) {
+    // Fallback: user asked definition/what-is — provide a safe generic explanation
+    if (/\bapa\s+itu\b|\bapa\b.*\bdual\s*degree\b|\bdefinisi\b.*\bdual\s*degree\b/i.test(qLower)) {
+      return {
+        answer:
+          'Dual Degree adalah program di mana mahasiswa mengikuti kurikulum kerja sama antara dua institusi (kampus lokal dan mitra luar negeri/luar negeri). Lulusannya bisa mendapatkan gelar dari kedua institusi. Untuk info program Dual Degree spesifik (mis. UTB / DNUI / HELP), sebutkan nama mitranya.',
+        source: 'rag-dual-degree-def'
+      };
+    }
+    return null;
+  }
 
   const lines = [];
   lines.push('Ada. Di data PMB, program Dual Degree yang tercantum yaitu:');
