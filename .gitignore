@@ -6,6 +6,7 @@ node_modules/
 .env.*
 !.env.example
 !.env.production
+!.env.production.local
 
 # Credential notes (keep local only)
 SUPABASE_CREDENTIALS.md
