@@ -195,7 +195,9 @@ app.use(helmet({
       // Admin panel uses Google Fonts + FontAwesome CDN.
       styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdnjs.cloudflare.com'],
       fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com', 'https://cdnjs.cloudflare.com'],
-      imgSrc: ["'self'", 'data:', 'https:']
+      // Admin panel preview uses object URLs (blob:) for inline image/pdf preview.
+      imgSrc: ["'self'", 'data:', 'https:', 'blob:'],
+      frameSrc: ["'self'", 'blob:']
     }
   },
   hsts: {
