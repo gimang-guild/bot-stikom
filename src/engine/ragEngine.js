@@ -563,7 +563,10 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
   // Additional: users asking about market analysis / data analysis
   const aboutMarketAnalysis = /(analisis\s+pasar|riset\s+pasar|market\s+research|analisis\s+data|data\s+analis|data\s+science|business\s+analytics)/i.test(qLower);
 
-  if (!asksWhichMajor || (!aboutContentCreation && !aboutMarketAnalysis)) return null;
+  // Additional: hardware / merakit -> Sistem Komputer
+  const aboutHardware = /(merakit|rakit|komputer\b|pc\b|hardware|perangkat\s+keras|embedded|iot|mikrokontroler)/i.test(qLower);
+
+  if (!asksWhichMajor || (!aboutContentCreation && !aboutMarketAnalysis && !aboutHardware)) return null;
 
   // Strong heuristic: if user mentions marketing/pemasaran or content creation,
   // prefer Bisnis Digital (BD). If user explicitly mentions data analysis / data science,
@@ -598,6 +601,15 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
         source: 'rag-major-recommendation'
       };
     }
+  }
+
+  if (aboutHardware) {
+    return {
+      answer:
+        'Prodi yang paling cocok untuk hobi merakit komputer/PC atau perangkat keras adalah Sistem Komputer (SK).\n\n' +
+        'Alasan: SK menekankan arsitektur komputer, sistem tertanam, dan perangkat keras — cocok untuk yang suka merakit dan bekerja dengan hardware.',
+      source: 'rag-major-recommendation'
+    };
   }
 
   // If we have a training file that maps hobbies to programs (hobi-sesuai-program-studi),
@@ -654,6 +666,53 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
     }
   } catch (e) {
     logger.warn({ err: e && e.message }, '[RAG] Hobby-file matching failed');
+  }
+
+  // Fallback: if no dedicated hobby-file mapping, scan full index for indicator phrases
+  try {
+    const fullIndexAll = loadIndex();
+    if (Array.isArray(fullIndexAll) && fullIndexAll.length > 0) {
+      const aggAll = fullIndexAll.map(it => String(it.chunk || '')).join('\n').toLowerCase();
+      if (aggAll) {
+        const programsAll = [
+          { key: 'bd', label: 'Bisnis Digital', indicators: ['bisnis digital', 'digital marketing', 'analisis pasar', 'pemasaran digital', 'e-commerce', 'monetisasi'] },
+          { key: 'si', label: 'Sistem Informasi', indicators: ['sistem informasi', 'analisis data', 'dashboard', 'basis data', 'analisis bisnis'] },
+          { key: 'ti', label: 'Teknologi Informasi', indicators: ['teknologi informasi', 'pemrograman', 'machine learning', 'data engineering', 'software'] },
+          { key: 'sk', label: 'Sistem Komputer', indicators: ['sistem komputer', 'embedded', 'mikrokontroler', 'perangkat keras', 'iot', 'merakit', 'komputer', 'pc'] }
+        ];
+
+        const scoresAll = programsAll.map(p => ({ p, score: 0 }));
+        const qTokens = (qLower.match(/\b[\p{L}0-9]{4,}\b/gu) || []).map(t => t.toLowerCase());
+        for (const s of scoresAll) {
+          for (const ind of s.p.indicators) {
+            if (aggAll.includes(ind)) {
+              if (qLower.includes(ind)) s.score += 4;
+              else s.score += 1;
+            }
+          }
+          for (const tk of qTokens) {
+            if (aggAll.includes(tk)) s.score += 0.25;
+          }
+        }
+        scoresAll.sort((a, b) => b.score - a.score);
+        if (scoresAll[0] && scoresAll[0].score > 1 && (scoresAll[0].score - (scoresAll[1] ? scoresAll[1].score : 0) >= 0.5)) {
+          const best = scoresAll[0].p;
+          const reasons = {
+            bd: 'hobi terkait pemasaran digital, analisis pasar, atau pembuatan konten — cocok dengan kompetensi Bisnis Digital.',
+            si: 'hobi terkait pengolahan data, pembuatan dashboard, dan analisis bisnis — cocok dengan Sistem Informasi.',
+            ti: 'hobi terkait pemrograman, infrastruktur, atau machine learning — cocok dengan Teknologi Informasi.',
+            sk: 'hobi terkait perangkat keras, embedded, atau IoT — cocok dengan Sistem Komputer.'
+          };
+          const reason = reasons[best.key] || '';
+          return {
+            answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}).\n\nAlasan: ${reason}`,
+            source: 'rag-major-recommendation-index-fallback'
+          };
+        }
+      }
+    }
+  } catch (e) {
+    logger.warn({ err: e && e.message }, '[RAG] Hobby-index fallback failed');
   }
 
   const lines = [];
@@ -795,13 +854,31 @@ function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
     if (indexForQuery && Array.isArray(indexForQuery)) {
       const campusDoc = indexForQuery.find(it => it && it.filename && /ssk[-_]?92951(?:[-_a-z0-9_]+)?/i.test(String(it.filename || '').toLowerCase()));
       if (campusDoc) {
-        const txt = String(campusDoc.chunk || '');
-        const gradeM = /\b(unggul|baik\s+sekali|baik|A|B|C)\b/i.exec(txt);
+        // Combine all chunks that belong to the same file/trainingId to improve extraction reliability
+        const fname = String(campusDoc.filename || '').toLowerCase();
+        const tid = campusDoc.trainingId ? String(campusDoc.trainingId) : null;
+        const same = indexForQuery.filter(it => it && ((it.filename && String(it.filename || '').toLowerCase() === fname) || (tid && String(it.trainingId || '') === String(tid))));
+        const txt = same && same.length ? same.map(s => String(s.chunk || '')).join('\n') : String(campusDoc.chunk || '');
+
+        // Try multiple patterns to extract grade, SK number, and validity range
+        let gradeM = /\b(unggul|baik\s+sekali|baik|A|B|C)\b/i.exec(txt);
+        if (!gradeM) gradeM = /peringkat\s+akreditasi[\s:\-]{0,40}?\b(unggul|baik\s+sekali|baik|A|B|C)\b/i.exec(txt);
+        if (!gradeM) gradeM = /MENETAPKAN[\s\S]{0,120}?\b(UNGGUL|BAIK\s+SEKALI|BAIK|A|B|C)\b/i.exec(txt);
+
         const skM = /\b(?:SK|Nomor|No\.)\s*[:\-]?\s*([A-Z0-9./-]{6,})/i.exec(txt);
         const validityM = /\bberlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|–|-)\s*\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b/i.exec(txt);
 
         const outLines = [];
-        if (gradeM && gradeM[1]) outLines.push(`Akreditasi kampus: ${String(gradeM[1]).trim()}.`);
+        const normalizeCampusGrade = (gg) => {
+          const g = String(gg || '').trim();
+          if (!g) return g;
+          if (/^[abc]$/i.test(g)) return g.toUpperCase();
+          if (/unggul/i.test(g)) return 'Unggul';
+          if (/baik\s*sekali/i.test(g)) return 'Baik Sekali';
+          if (/baik/i.test(g)) return 'Baik';
+          return g.charAt(0).toUpperCase() + g.slice(1).toLowerCase();
+        };
+        if (gradeM && gradeM[1]) outLines.push(`Akreditasi kampus: ${normalizeCampusGrade(gradeM[1])}.`);
         else outLines.push('Akreditasi kampus: dokumen ditemukan, tetapi peringkat tidak terdeteksi dengan pasti.');
         if (skM && skM[1]) outLines.push(`Nomor SK: ${String(skM[1]).trim()}.`);
         if (validityM && validityM[1] && validityM[2]) outLines.push(`Masa berlaku: ${String(validityM[1]).trim()} – ${String(validityM[2]).trim()}.`);
@@ -923,7 +1000,7 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   if (!programs || programs.length === 0) return null;
 
   const idxToSearch = (Array.isArray(indexForQuery) && indexForQuery.length > 0) ? indexForQuery : loadIndex();
-  const potRe = /\b(potongan|diskon|dpp|potongan\s+dpp|bebas\s*dpp|potongan\s+biaya)\b/i;
+  const potRe = /\b(potongan|diskon|dpp|potongan\s+dpp|potongan\s+biaya|potongan\s+biaya\s+pendaftaran|beasiswa|beasiswa\s+untuk)\b/i;
   const lines = [];
   lines.push('Ringkasan potongan biaya Dual Degree (UTB / DNUI / HELP):');
   lines.push('');
@@ -971,7 +1048,7 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   }
 
   lines.push('');
-  lines.push('Keterangan: ringkasan di atas diambil dari dokumen training. Untuk kepastian resmi, mau saya sambungkan ke admin (balas: ADMIN)?');
+  lines.push('Untuk kepastian resmi, verifikasi ke admin atau dokumen resmi.');
 
   return { answer: lines.join('\n'), source: 'rag-dual-degree-fee' };
 }
@@ -1893,13 +1970,15 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
   // Gunakan semua chunk untuk trainingId yang sama, supaya semua
   // gelombang (Khusus s/d IV/V) yang ada di dokumen ikut terbaca,
   // tidak hanya yang kebetulan muncul di top-k.
-  const trainingIds = new Set(top.map(t => t.trainingId).filter(Boolean));
-  if (trainingIds.size === 0) return null;
-
+  const trainingIds = new Set((Array.isArray(top) ? top.map(t => t.trainingId) : []).filter(Boolean));
   const fullIndex = loadIndex();
-  const relevantChunks = fullIndex
-    .filter(item => trainingIds.has(item.trainingId))
-    .map(item => item.chunk);
+  let relevantChunks = [];
+  if (trainingIds.size === 0) {
+    // Fallback: search the whole index when top-K didn't include trainingId (more robust)
+    relevantChunks = fullIndex.map(item => item.chunk);
+  } else {
+    relevantChunks = fullIndex.filter(item => trainingIds.has(item.trainingId)).map(item => item.chunk);
+  }
 
   const combinedText = relevantChunks.join('\n');
   if (!combinedText) return null;
