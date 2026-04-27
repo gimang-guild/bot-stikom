@@ -92,8 +92,7 @@ function cosineSimilarity(a, b) {
 }
 
 function tokenizeForRelevanceGuard(text) {
-  const t = String(text || '')
-    .toLowerCase()
+  const t = normalizeIndonesianQuestionText(text)
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -133,6 +132,59 @@ function keywordCoverage(tokens, text) {
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeIndonesianQuestionText(raw) {
+  // Goal: make casual WhatsApp Indonesian queries match more reliably.
+  // Keep it conservative to avoid changing intent.
+  let t = String(raw || '').toLowerCase();
+  if (!t.trim()) return '';
+
+  // Remove obvious noise/punctuation while keeping letters/numbers.
+  t = t
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  // Normalize common chat abbreviations.
+  const repl = [
+    [/\byg\b/g, 'yang'],
+    [/\bdmn\b/g, 'di mana'],
+    [/\bgmn\b/g, 'bagaimana'],
+    [/\bbrp\b/g, 'berapa'],
+    [/\butk\b/g, 'untuk'],
+    [/\bdr\b/g, 'dari'],
+    [/\bdpt\b/g, 'dapat'],
+    [/\btdk\b/g, 'tidak'],
+    [/\bgk\b/g, 'tidak'],
+    [/\bga\b/g, 'tidak'],
+    [/\bgak\b/g, 'tidak'],
+    [/\bnggak\b/g, 'tidak'],
+    [/\benggak\b/g, 'tidak'],
+    [/\btrs\b/g, 'terus'],
+    [/\btrus\b/g, 'terus'],
+    [/\budh\b/g, 'sudah'],
+    [/\budah\b/g, 'sudah'],
+    [/\baja\b/g, 'saja'],
+    [/\bbgt\b/g, 'banget'],
+    [/\bpls\b/g, 'tolong'],
+    [/\bplis\b/g, 'tolong'],
+    [/\bpliss\b/g, 'tolong'],
+    [/\bmin\b/g, 'admin'],
+  ];
+  for (const [re, to] of repl) t = t.replace(re, to);
+
+  // Collapse exaggerated letters ("apaa" -> "apaa" -> "apa"), keep 2 max.
+  t = t.replace(/([a-z])\1{2,}/g, '$1$1');
+
+  // Remove common fillers that do not change meaning.
+  t = t
+    .replace(/\b(kak|kakak|kaka|dong|deh|nih|yaa|ya|yah|hehe|wkwk|admin)\b/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return t;
 }
 
 function extractCurrentUserQuestionText(rawQuestion) {
@@ -389,10 +441,10 @@ function extractAccreditationFromIndex(indexForQuery, programInfo) {
 
 function tryStructuredAccreditationAnswer(question, indexForQuery) {
   const q = extractCurrentUserQuestionText(question);
-  const qLower = String(q || '').toLowerCase();
+  const qLower = normalizeIndonesianQuestionText(q);
   if (!qLower.trim()) return null;
 
-  if (!/\bakreditasi\b|\bban-pt\b|\bsertifikat\s+akreditasi\b/i.test(qLower)) return null;
+  if (!/\b(akreditasi|akredit|akred)\b|\bban\s*-?\s*pt\b|\bsertifikat\s+akreditasi\b/i.test(qLower)) return null;
 
   const prog = normalizeAccreditationProgramFromQuestion(qLower);
   if (!prog) {
@@ -2844,6 +2896,11 @@ async function query(question, topK = 3, options = null) {
     const opts = (options && typeof options === 'object') ? options : {};
     const index = loadIndex();
 
+    // Use only the current user question for retrieval to avoid diluting embeddings
+    // when provider passes anchored follow-ups.
+    const currentUserQ = extractCurrentUserQuestionText(question);
+    const normalizedUserQ = normalizeIndonesianQuestionText(currentUserQ);
+
     const divisionKeyRaw = (typeof opts.divisionKey === 'string') ? opts.divisionKey : null;
     const divisionKey = divisionKeyRaw ? String(divisionKeyRaw).toLowerCase().trim() : null;
     const includeGlobal = opts.includeGlobal === undefined ? true : !!opts.includeGlobal;
@@ -2976,7 +3033,7 @@ async function query(question, topK = 3, options = null) {
       };
     }
 
-    const qEmb = await computeEmbedding(question);
+    const qEmb = await computeEmbedding(normalizedUserQ || currentUserQ || question);
     const scored = indexForQuery.map(item => ({ item, score: cosineSimilarity(qEmb, item.embedding) }));
     scored.sort((a, b) => b.score - a.score);
 
@@ -3021,6 +3078,59 @@ async function query(question, topK = 3, options = null) {
     // bisa langsung jatuh ke fallback/human.
     if (!filtered || filtered.length === 0) {
       const topScore = scored && scored.length ? scored[0].score : null;
+
+      // Safe lexical fallback: if embedding retrieval fails but we have a strong keyword overlap,
+      // return a short quote/snippet instead of null to avoid premature human fallback.
+      try {
+        const qForLex = normalizedUserQ || normalizeIndonesianQuestionText(question) || '';
+        const tokens = qForLex
+          .split(' ')
+          .map(s => s.trim())
+          .filter(Boolean)
+          .filter(s => s.length >= 3)
+          .filter(s => !new Set(['yang', 'dan', 'atau', 'dengan', 'untuk', 'dari', 'pada', 'ini', 'itu', 'apa', 'berapa', 'bagaimana', 'kapan', 'dimana', 'mana', 'tolong', 'mohon']).has(s));
+
+        if (tokens.length >= 2) {
+          let best = null;
+          for (const it of indexForQuery) {
+            const chunk = it && typeof it.chunk === 'string' ? it.chunk : '';
+            const hay = normalizeIndonesianQuestionText(chunk);
+            if (!hay) continue;
+            let hit = 0;
+            for (const tok of tokens) if (tok && hay.includes(tok)) hit++;
+            const score = hit / tokens.length;
+            if (!best || score > best.score) best = { it, score, hit, tokens: tokens.length };
+          }
+
+          if (best && best.hit >= 2 && best.score >= 0.45) {
+            const chunk = String(best.it.chunk || '');
+            // Extract a small snippet around the first matching token.
+            let snippet = chunk.replace(/\s+/g, ' ').trim();
+            const hay = snippet.toLowerCase();
+            const firstTok = tokens.find(t => hay.includes(t)) || null;
+            if (firstTok) {
+              const idx = hay.indexOf(firstTok);
+              const start = Math.max(0, idx - 120);
+              const end = Math.min(snippet.length, idx + 240);
+              snippet = snippet.slice(start, end).trim();
+              if (start > 0) snippet = '…' + snippet;
+              if (end < chunk.length) snippet = snippet + '…';
+            }
+
+            return {
+              success: true,
+              answer: cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
+              source: 'rag-lexical-fallback',
+              contexts: [{ id: best.it.id, score: best.score, chunk: best.it.chunk, trainingId: best.it.trainingId }],
+              confidenceScore: topScoreAll,
+              debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore, lexical: { hit: best.hit, tokens: best.tokens, score: best.score } }
+            };
+          }
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[RAG] Lexical fallback failed');
+      }
+
       return {
         success: true,
         answer: null,

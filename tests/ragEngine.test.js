@@ -47,7 +47,7 @@ describe('ragEngine schedule overview guard', () => {
       });
       fs.writeFileSync(indexPath, JSON.stringify(list, null, 2));
 
-      const res = await query('akreditasi bd apa?');
+      const res = await query('akred bd apaa kak??');
       expect(res && res.success).toBe(true);
       expect(res.source).toBe('rag-accreditation');
       const ans = String(res.answer || '');
