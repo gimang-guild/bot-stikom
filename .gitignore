@@ -5,8 +5,8 @@ node_modules/
 .env
 .env.*
 !.env.example
-!.env.production
-!.env.production.local
+# SECURITY: Do NOT whitelist production env files. Keep .env.production and .env.production.local ignored.
+# If you need an example, use .env.example only.
 
 # Credential notes (keep local only)
 SUPABASE_CREDENTIALS.md
@@ -24,6 +24,7 @@ logs/
 
 # Uploads and generated files
 uploads/
+src/data/rag_index.json
 
 # Admin UI build output (generated)
 admin-ui/out/
