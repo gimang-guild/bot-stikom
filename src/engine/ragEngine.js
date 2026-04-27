@@ -560,21 +560,56 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion) {
   const aboutContentCreation =
     /(konten|content|instagram|\big\b|tiktok|sosmed|social\s*media|marketing|digital\s*marketing|copywriting|branding|desain|design|video|editing|editor)/i.test(qLower);
 
-  if (!asksWhichMajor || !aboutContentCreation) return null;
+  // Additional: users asking about market analysis / data analysis
+  const aboutMarketAnalysis = /(analisis\s+pasar|riset\s+pasar|market\s+research|analisis\s+data|data\s+analis|data\s+science|business\s+analytics)/i.test(qLower);
+
+  if (!asksWhichMajor || (!aboutContentCreation && !aboutMarketAnalysis)) return null;
 
   const lines = [];
-  lines.push('Kalau kakak suka bikin konten (mis. Instagram), yang paling nyambung biasanya:');
-  lines.push('');
-  lines.push('- BD (Bisnis Digital): konten, branding, social media, digital marketing');
-  lines.push('- SI/TI: kalau lebih ke bikin aplikasi/website & sisi teknisnya');
-  lines.push('- SK: kalau lebih suka hardware, jaringan, IoT');
-  lines.push('');
-  lines.push('Kakak lebih condong yang mana? Balas: BD / SI / TI / SK.');
+  if (aboutMarketAnalysis && !aboutContentCreation) {
+    lines.push('Kalau kakak suka analisis pasar atau riset pasar online, prodi yang relevan biasanya:');
+    lines.push('');
+    lines.push('- Bisnis Digital (BD): fokus pada strategi pasar digital, riset pasar online, pemasaran digital, monetisasi konten. Cocok jika lebih ke sisi pemasaran/insight pasar.');
+    lines.push('- Sistem Informasi (SI): cocok jika kakak lebih suka analisis data, membangun dashboard, pengolahan data, dan pengambilan keputusan berbasis data.');
+    lines.push('- Teknologi Informasi (TI): jika fokus ke aspek teknis/data engineering atau machine learning untuk analisis yang lebih mendalam.');
+    lines.push('');
+    lines.push('Kakak lebih condong ke pemasaran/insight pasar (BD) atau analisis data/teknis (SI/TI)? Balas: BD / SI / TI.');
+  } else {
+    lines.push('Kalau kakak suka bikin konten (mis. Instagram), yang paling nyambung biasanya:');
+    lines.push('');
+    lines.push('- BD (Bisnis Digital): konten, branding, social media, digital marketing');
+    lines.push('- SI/TI: kalau lebih ke bikin aplikasi/website & sisi teknisnya');
+    lines.push('- SK: kalau lebih suka hardware, jaringan, IoT');
+    lines.push('');
+    lines.push('Kakak lebih condong yang mana? Balas: BD / SI / TI / SK.');
+  }
 
   return {
     answer: lines.join('\n').trim(),
     source: 'rag-major-recommendation'
   };
+}
+
+
+function tryStructuredRplAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion) || '';
+  const qLower = normalizeIndonesianQuestionText(currentQ);
+  if (!qLower) return null;
+
+  // Trigger for RPL / Rekognisi Pembelajaran Lampau
+  if (!/\b(rpl|jalur\s*rpl|rekognisi\s+pembelajaran|rekognisi\s*pembelajaran\s*lampau)\b/i.test(qLower)) return null;
+
+  const lines = [];
+  lines.push('Jalur RPL (Rekognisi Pembelajaran Lampau) adalah mekanisme pengakuan kompetensi atau pengalaman sebelumnya sehingga beberapa mata kuliah dapat diakui.');
+  lines.push('Biasanya langkah umum:');
+  lines.push('');
+  lines.push('- Siapkan bukti pengalaman atau sertifikat (sertifikat pelatihan, surat keterangan kerja, portofolio, transkrip nilai jika ada).');
+  lines.push('- Ajukan permohonan RPL ke bagian PMB/akademik dengan melampirkan dokumen pendukung.');
+  lines.push('- Tim akademik akan menilai kelayakan; bisa ada tes/penilaian tambahan atau wawancara.');
+  lines.push('');
+  lines.push('Untuk ketentuan dan persyaratan pasti di ITB STIKOM Bali, minta saya sambungkan ke admin (balas: ADMIN), atau sebutkan apakah kakak punya pengalaman kerja/sertifikat tertentu agar saya bantu arahkan dokumen yang perlu disiapkan.');
+
+  return { answer: lines.join('\n'), source: 'rag-rpl' };
 }
 
 function tryStructuredProgramOverviewAnswer(rawQuestion) {
@@ -3151,6 +3186,21 @@ async function query(question, topK = 3, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Scholarship early rule failed');
+    }
+
+    // Deterministic rule: RPL / Rekognisi Pembelajaran Lampau
+    try {
+      const rplEarly = tryStructuredRplAnswer(question);
+      if (rplEarly && rplEarly.answer) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(rplEarly.answer),
+          source: rplEarly.source || 'rag-rpl',
+          contexts: []
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] RPL early rule failed');
     }
 
     // Deterministic rule: accreditation questions like "akreditasi BD apa?" should not depend on retrieval/strict mode.
