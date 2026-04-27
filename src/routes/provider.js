@@ -416,7 +416,29 @@ module.exports = function (provider) {
       includeGlobal: opts.includeGlobal === undefined ? true : !!opts.includeGlobal
     };
 
-    const ragResult = await ragQuery(question, topK, merged);
+    let ragResult = await ragQuery(question, topK, merged);
+
+    // Cross-division fallback:
+    // If the question was categorized into a division but the division-scoped RAG couldn't answer
+    // (common when training files were uploaded under a different division), retry once using the
+    // full index (divisionKey=null). This helps the bot "see" all training files.
+    try {
+      const unanswered = ragResult && ragResult.success && !ragResult.answer &&
+        (ragResult.source === 'rag-no-match' || ragResult.source === 'rag-low-coverage' || ragResult.source === 'rag-low-confidence');
+
+      if (unanswered && merged.divisionKey) {
+        const fallbackOpts = { ...merged, divisionKey: null, includeGlobal: true };
+        const fallback = await ragQuery(question, topK, fallbackOpts);
+        if (fallback && fallback.success && fallback.answer) {
+          if (!fallback.debug || typeof fallback.debug !== 'object') fallback.debug = {};
+          fallback.debug.crossDivisionFallbackFrom = merged.divisionKey;
+          fallback.debug.crossDivisionFallback = true;
+          ragResult = fallback;
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Cross-division RAG fallback failed');
+    }
 
     // If the retrieved contexts contain an outbound image marker, attach it to the answer.
     // This makes "upload image as training" work reliably (image + explanation in one response)

@@ -2049,7 +2049,9 @@ describe('Provider webhook', () => {
     expect(res.body.ok).toBe(true);
 
     // Ensure the retrieval query is anchored to TI and not to other programs.
-    expect(rag.query).toHaveBeenCalledTimes(1);
+    // Note: provider may retry RAG once without divisionKey (cross-division fallback)
+    // when the first call returns no-answer.
+    expect(rag.query).toHaveBeenCalled();
     const q = String(rag.query.mock.calls[0][0] || '');
     expect(q).toMatch(/Teknologi\s+Informasi/i);
     expect(q).not.toMatch(/Sistem\s+Komputer/i);
@@ -2081,7 +2083,9 @@ describe('Provider webhook', () => {
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
 
-    expect(rag.query).toHaveBeenCalledTimes(1);
+    // Note: provider may retry RAG once without divisionKey (cross-division fallback)
+    // when the first call returns no-answer.
+    expect(rag.query).toHaveBeenCalled();
     const q = String(rag.query.mock.calls[0][0] || '');
     expect(q).toMatch(/Teknologi\s+Informasi/i);
     expect(q).not.toMatch(/Sistem\s+Komputer/i);
