@@ -3436,9 +3436,65 @@ async function query(question, topK = 3, options = null) {
     const aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, ragModel, { timeoutMs: ragTimeoutMs });
     const aiResult = await aiEngine.getRagAnswer(questionForAnswer, context);
 
-    // If the AI call failed, propagate as a failure so upstream can apply a consistent
-    // WhatsApp-friendly recovery message (ask user to repeat/rephrase).
+    // If the AI call failed, try lexical fallback as a last resort before giving up
     if (!aiResult || aiResult.success === false) {
+      try {
+        const qForLex = normalizedUserQ || normalizeIndonesianQuestionText(question) || '';
+        const tokens = qForLex
+          .split(' ')
+          .map(s => s.trim())
+          .filter(Boolean)
+          .filter(s => s.length >= 3)
+          .filter(s => !new Set(['yang', 'dan', 'atau', 'dengan', 'untuk', 'dari', 'pada', 'ini', 'itu', 'apa', 'berapa', 'bagaimana', 'kapan', 'dimana', 'mana', 'tolong', 'mohon']).has(s));
+
+        if (tokens.length >= 2) {
+          let best = null;
+          for (const it of indexForQuery) {
+            const chunk = it && typeof it.chunk === 'string' ? it.chunk : '';
+            const hay = normalizeIndonesianQuestionText(chunk);
+            if (!hay) continue;
+            let hit = 0;
+            for (const tok of tokens) if (tok && hay.includes(tok)) hit++;
+            const score = hit / tokens.length;
+            if (!best || score > best.score) best = { it, score, hit, tokens: tokens.length };
+          }
+
+          if (best && best.hit >= 2 && best.score >= 0.45) {
+            const chunk = String(best.it.chunk || '');
+            // Extract a small snippet around the first matching token.
+            let snippet = chunk.replace(/\s+/g, ' ').trim();
+            const hay = snippet.toLowerCase();
+            const firstTok = tokens.find(t => hay.includes(t)) || null;
+            if (firstTok) {
+              const idx = hay.indexOf(firstTok);
+              const start = Math.max(0, idx - 120);
+              const end = Math.min(snippet.length, idx + 240);
+              snippet = snippet.slice(start, end).trim();
+              if (start > 0) snippet = '…' + snippet;
+              if (end < chunk.length) snippet = snippet + '…';
+            }
+
+            return {
+              success: true,
+              answer: cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
+              source: 'rag-lexical-fallback',
+              contexts: [{
+                id: best.it.id,
+                score: best.score,
+                chunk: best.it.chunk,
+                trainingId: best.it.trainingId,
+                filename: best.it.filename,
+                divisionKey: best.it.divisionKey
+              }],
+              confidenceScore: topScoreAll,
+              debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore, lexical: { hit: best.hit, tokens: best.tokens, score: best.score }, aiFailed: true }
+            };
+          }
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[RAG] Lexical fallback after AI failure failed');
+      }
+
       return {
         success: false,
         answer: null,
