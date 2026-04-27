@@ -155,6 +155,9 @@ function extractCurrentUserQuestionText(rawQuestion) {
 let cachedDualDegreePrograms = null;
 let cachedDualDegreeProgramsHash = null;
 
+let cachedAccreditationByProgram = null;
+let cachedAccreditationByProgramHash = null;
+
 function extractDualDegreeProgramsFromIndex() {
   const fullIndex = loadIndex();
   if (!Array.isArray(fullIndex) || fullIndex.length === 0) return [];
@@ -206,6 +209,210 @@ function extractDualDegreeProgramsFromIndex() {
   cachedDualDegreePrograms = programs;
   cachedDualDegreeProgramsHash = hash;
   return programs;
+}
+
+function normalizeAccreditationProgramFromQuestion(qLower) {
+  const q = String(qLower || '').toLowerCase();
+  if (!q.trim()) return null;
+
+  // Keep this mapping intentionally small and aligned with how users ask on WhatsApp.
+  const hasBd = /\b(bd|bisnis\s+digital)\b/i.test(q);
+  if (hasBd) {
+    return {
+      label: 'Bisnis Digital',
+      key: 'bd',
+      aliases: ['bisnis digital', 'prodi bisnis digital', 'program studi bisnis digital', 'bd']
+    };
+  }
+
+  const hasSi = /\b(si|sistem\s+informasi)\b/i.test(q);
+  if (hasSi) {
+    return {
+      label: 'Sistem Informasi',
+      key: 'si',
+      aliases: ['sistem informasi', 'prodi sistem informasi', 'program studi sistem informasi', 'si']
+    };
+  }
+
+  const hasTi = /\b(ti|teknologi\s+informasi)\b/i.test(q);
+  if (hasTi) {
+    return {
+      label: 'Teknologi Informasi',
+      key: 'ti',
+      aliases: ['teknologi informasi', 'prodi teknologi informasi', 'program studi teknologi informasi', 'ti']
+    };
+  }
+
+  const hasSk = /\b(sk|sistem\s+komputer)\b/i.test(q);
+  if (hasSk) {
+    return {
+      label: 'Sistem Komputer',
+      key: 'sk',
+      aliases: ['sistem komputer', 'prodi sistem komputer', 'program studi sistem komputer', 'sk']
+    };
+  }
+
+  return null;
+}
+
+function extractAccreditationFromIndex(indexForQuery, programInfo) {
+  const list = Array.isArray(indexForQuery) ? indexForQuery : [];
+  const prog = programInfo && typeof programInfo === 'object' ? programInfo : null;
+  if (!prog || !prog.key) return null;
+
+  // Cache by content hash so repeated WhatsApp queries are cheap.
+  const hash = crypto.createHash('sha256').update(JSON.stringify(list.map(i => ({ id: i.id, trainingId: i.trainingId, chunkHash: i.chunkHash || chunkHash(i.chunk || '') })))).digest('hex');
+  if (!cachedAccreditationByProgram) cachedAccreditationByProgram = Object.create(null);
+  if (cachedAccreditationByProgramHash === hash && cachedAccreditationByProgram[prog.key]) return cachedAccreditationByProgram[prog.key];
+
+  const hasAlias = (t) => {
+    const s = String(t || '').toLowerCase();
+    if (!s) return false;
+    for (const a of (prog.aliases || [])) {
+      const aa = String(a || '').toLowerCase();
+      if (!aa) continue;
+      if (aa.length <= 2) {
+        if (new RegExp(`\\b${aa.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')}\\b`, 'i').test(s)) return true;
+        continue;
+      }
+      if (s.includes(aa)) return true;
+    }
+    return false;
+  };
+
+  const looksAccred = (t) => /\bakreditasi\b|\bban-pt\b|\bbadan\s+akreditasi\b|\bsertifikat\s+akreditasi\b/i.test(String(t || ''));
+
+  // Prefer chunks that mention the program AND accreditation keywords.
+  const candidates = [];
+  for (const it of list) {
+    const chunk = it && typeof it.chunk === 'string' ? it.chunk : '';
+    if (!chunk || !chunk.trim()) continue;
+    const lower = chunk.toLowerCase();
+    if (!hasAlias(lower)) continue;
+    if (!looksAccred(lower)) continue;
+    candidates.push({ id: it.id, trainingId: it.trainingId, chunk });
+  }
+
+  // If we couldn't find a direct match (OCR noise), fall back to accreditation-only chunks.
+  const pool = candidates.length > 0 ? candidates : list
+    .map(it => ({ id: it && it.id, trainingId: it && it.trainingId, chunk: it && typeof it.chunk === 'string' ? it.chunk : '' }))
+    .filter(it => it.chunk && it.chunk.trim() && looksAccred(it.chunk) && hasAlias(it.chunk));
+
+  if (!pool || pool.length === 0) {
+    cachedAccreditationByProgramHash = hash;
+    cachedAccreditationByProgram[prog.key] = null;
+    return null;
+  }
+
+  const gradePatterns = [
+    /\b(?:peringkat\s+)?akreditasi\b[\s\S]{0,80}?\b(unggul|baik\s+sekali|baik)\b/i,
+    /\bterakreditasi\b[\s\S]{0,60}?\b(unggul|baik\s+sekali|baik)\b/i,
+    /\bperingkat\b[\s:.-]{0,20}\b(A|B|C)\b/i,
+    /\bakreditasi\b[\s:.-]{0,30}\b(A|B|C)\b/i,
+  ];
+
+  const skPatterns = [
+    /\bSK\b\s*(?:No\.?|Nomor)?\s*[:\-]?\s*([A-Z0-9./-]{6,})/i,
+    /\bNomor\b\s*[:\-]?\s*([A-Z0-9./-]{6,})/i,
+  ];
+
+  const dateRangePatterns = [
+    /\bberlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|–|-)\s*\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b/i,
+    /\bmasa\s+berlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|–|-)\s*\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b/i,
+  ];
+
+  let best = null;
+  for (const c of pool) {
+    const txt = String(c.chunk || '');
+    let grade = null;
+    for (const re of gradePatterns) {
+      const m = re.exec(txt);
+      if (m && m[1]) {
+        grade = String(m[1]).trim();
+        break;
+      }
+    }
+
+    let sk = null;
+    for (const re of skPatterns) {
+      const m = re.exec(txt);
+      if (m && m[1]) {
+        sk = String(m[1]).trim();
+        break;
+      }
+    }
+
+    let validity = null;
+    for (const re of dateRangePatterns) {
+      const m = re.exec(txt);
+      if (m && m[1] && m[2]) {
+        validity = `${String(m[1]).trim()} – ${String(m[2]).trim()}`;
+        break;
+      }
+    }
+
+    const score = (grade ? 10 : 0) + (sk ? 3 : 0) + (validity ? 2 : 0);
+    if (!best || score > best.score) {
+      best = { score, grade, sk, validity, ctx: { id: c.id || null, trainingId: c.trainingId || null, chunk: txt.slice(0, 800) } };
+    }
+  }
+
+  if (!best || !best.grade) {
+    cachedAccreditationByProgramHash = hash;
+    cachedAccreditationByProgram[prog.key] = null;
+    return null;
+  }
+
+  const normalizeGrade = (g) => {
+    const gg = String(g || '').trim();
+    if (!gg) return gg;
+    if (/^baik\s+sekali$/i.test(gg)) return 'Baik Sekali';
+    if (/^baik$/i.test(gg)) return 'Baik';
+    if (/^unggul$/i.test(gg)) return 'Unggul';
+    if (/^[ABC]$/i.test(gg)) return gg.toUpperCase();
+    return gg;
+  };
+
+  const out = {
+    programKey: prog.key,
+    programLabel: prog.label,
+    grade: normalizeGrade(best.grade),
+    sk: best.sk || null,
+    validity: best.validity || null,
+    context: best.ctx,
+  };
+
+  cachedAccreditationByProgramHash = hash;
+  cachedAccreditationByProgram[prog.key] = out;
+  return out;
+}
+
+function tryStructuredAccreditationAnswer(question, indexForQuery) {
+  const q = extractCurrentUserQuestionText(question);
+  const qLower = String(q || '').toLowerCase();
+  if (!qLower.trim()) return null;
+
+  if (!/\bakreditasi\b|\bban-pt\b|\bsertifikat\s+akreditasi\b/i.test(qLower)) return null;
+
+  const prog = normalizeAccreditationProgramFromQuestion(qLower);
+  if (!prog) {
+    return {
+      answer: 'Akreditasi prodi yang mana ya kak? Contoh: Bisnis Digital (BD), Sistem Informasi (SI), Teknologi Informasi (TI), atau Sistem Komputer (SK).',
+      source: 'rag-accreditation-clarify'
+    };
+  }
+
+  const found = extractAccreditationFromIndex(indexForQuery, prog);
+  if (!found || !found.grade) return null;
+
+  const parts = [`Akreditasi Prodi ${found.programLabel}: ${found.grade}.`];
+  if (found.sk) parts.push(`Nomor SK: ${found.sk}.`);
+  if (found.validity) parts.push(`Masa berlaku: ${found.validity}.`);
+
+  return {
+    answer: parts.join('\n'),
+    source: 'rag-accreditation'
+  };
 }
 
 function tryStructuredProgramRecommendationAnswer(rawQuestion) {
@@ -2730,6 +2937,21 @@ async function query(question, topK = 3, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Scholarship early rule failed');
+    }
+
+    // Deterministic rule: accreditation questions like "akreditasi BD apa?" should not depend on retrieval/strict mode.
+    try {
+      const accred = tryStructuredAccreditationAnswer(question, indexForQuery);
+      if (accred && accred.answer) {
+        return {
+          success: true,
+          answer: cleanAnswerLanguage(accred.answer),
+          source: accred.source || 'rag-accreditation',
+          contexts: []
+        };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Accreditation early rule failed');
     }
 
     // Deterministic rule: program/jurusan recommendation for social-media content questions.

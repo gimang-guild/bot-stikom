@@ -1,4 +1,6 @@
 const { chunkText, cleanAnswerLanguage, query } = require('../src/engine/ragEngine');
+const fs = require('fs');
+const path = require('path');
 
 describe('ragEngine helpers', () => {
   test('chunkText respects size and overlap', () => {
@@ -27,6 +29,35 @@ describe('ragEngine schedule overview guard', () => {
 
   afterAll(() => {
     process.env = prevEnv;
+  });
+
+  test('accreditation question for BD is answered from index text (deterministic)', async () => {
+    const indexPath = path.join(__dirname, '..', 'src', 'data', 'rag_index.json');
+    const before = fs.readFileSync(indexPath, 'utf-8');
+
+    try {
+      const list = JSON.parse(before || '[]');
+      list.push({
+        id: 'test-accred-1',
+        trainingId: 'test-training-accred',
+        chunk: 'SERTIFIKAT AKREDITASI PROGRAM STUDI BISNIS DIGITAL (BD) — TERAKREDITASI BAIK SEKALI. SK No: 0123/BAN-PT/AK/S/2024. Masa berlaku 05 Okt 2022 s/d 05 Okt 2027.',
+        embedding: Array(64).fill(0),
+        source: 'upload',
+        createdAt: new Date().toISOString(),
+      });
+      fs.writeFileSync(indexPath, JSON.stringify(list, null, 2));
+
+      const res = await query('akreditasi bd apa?');
+      expect(res && res.success).toBe(true);
+      expect(res.source).toBe('rag-accreditation');
+      const ans = String(res.answer || '');
+      expect(ans).toMatch(/Bisnis\s+Digital/i);
+      expect(ans).toMatch(/Baik\s+Sekali/i);
+      expect(ans).toMatch(/Nomor\s+SK/i);
+      expect(ans).toMatch(/Masa\s+berlaku/i);
+    } finally {
+      fs.writeFileSync(indexPath, before);
+    }
   });
 
   test('schedule-only question without wave triggers schedule overview prompt', async () => {
