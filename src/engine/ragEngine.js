@@ -545,11 +545,11 @@ function tryStructuredAccreditationAnswer(question, indexForQuery) {
   };
 }
 
-function tryStructuredProgramRecommendationAnswer(rawQuestion) {
+function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
   const currentQ = extractCurrentUserQuestionText(rawQuestion);
   const q = String(currentQ || '').trim();
   if (!q) return null;
-  const qLower = q.toLowerCase();
+  const qLower = normalizeIndonesianQuestionText(q);
 
   // Example target:
   // "kalo suka buat konten di instagram cocoknya masuk jurusan apa?"
@@ -564,6 +564,54 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion) {
   const aboutMarketAnalysis = /(analisis\s+pasar|riset\s+pasar|market\s+research|analisis\s+data|data\s+analis|data\s+science|business\s+analytics)/i.test(qLower);
 
   if (!asksWhichMajor || (!aboutContentCreation && !aboutMarketAnalysis)) return null;
+
+  // If we have a training file that maps hobbies to programs (hobi-sesuai-program-studi),
+  // prefer to consult it and pick the strongest matching program.
+  try {
+    if (indexForQuery && Array.isArray(indexForQuery) && indexForQuery.length > 0) {
+      const hobbyFileChunks = indexForQuery.filter(it => it && it.filename && /hobi[-_]?sesuai|hobi-sesuai-program/i.test(String(it.filename).toLowerCase()));
+      if (hobbyFileChunks && hobbyFileChunks.length > 0) {
+        const agg = hobbyFileChunks.map(it => String(it.chunk || '')).join('\n\n').toLowerCase();
+
+        const programs = [
+          { key: 'bd', label: 'Bisnis Digital', indicators: ['bisnis digital', 'digital marketing', 'analisis pasar', 'pemasaran digital', 'e-commerce', 'monetisasi'] },
+          { key: 'si', label: 'Sistem Informasi', indicators: ['sistem informasi', 'analisis data', 'dashboard', 'basis data', 'analisis bisnis'] },
+          { key: 'ti', label: 'Teknologi Informasi', indicators: ['teknologi informasi', 'pemrograman', 'machine learning', 'data engineering', 'software'] },
+          { key: 'sk', label: 'Sistem Komputer', indicators: ['sistem komputer', 'embedded', 'mikrokontroler', 'perangkat keras', 'iot', 'merakit'] }
+        ];
+
+        const scores = programs.map(p => ({ p, score: 0 }));
+
+        // Phrase boost: if user's question contains a strong phrase that maps to a program,
+        // give that program a higher score when the hobby file also mentions it.
+        for (const s of scores) {
+          for (const ind of s.p.indicators) {
+            if (agg.includes(ind)) {
+              // if user also mentions the same indicator phrase, strong match
+              if (qLower.includes(ind)) s.score += 4;
+              else s.score += 1; // file says this hobby -> program mapping exists
+            }
+          }
+          // token overlap: favor programs where more tokens from the question appear in the file
+          const qTokens = (qLower.match(/\b[\p{L}0-9]{4,}\b/gu) || []).map(t => t.toLowerCase());
+          for (const tk of qTokens) {
+            if (agg.includes(tk)) s.score += 0.25;
+          }
+        }
+
+        scores.sort((a, b) => b.score - a.score);
+        if (scores[0] && scores[0].score > 1 && (scores[0].score - (scores[1] ? scores[1].score : 0) >= 0.5)) {
+          const best = scores[0].p;
+          return {
+            answer: `Berdasarkan data pelatihan (hobi-sesuai-program-studi), prodi yang paling cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}). Mau saya jelaskan alasannya atau cocokkan contoh hobi lain?`,
+            source: 'rag-major-recommendation-hobi-file'
+          };
+        }
+      }
+    }
+  } catch (e) {
+    logger.warn({ err: e && e.message }, '[RAG] Hobby-file matching failed');
+  }
 
   const lines = [];
   if (aboutMarketAnalysis && !aboutContentCreation) {
@@ -663,6 +711,31 @@ function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
   // If a specific program is mentioned, let tryStructuredAccreditationAnswer handle it.
   const progMention = normalizeAccreditationProgramFromQuestion(qLower);
   if (progMention) return null;
+
+  // Prefer campus-level accreditation certificate file when available (SSK-92951...)
+  try {
+    if (indexForQuery && Array.isArray(indexForQuery)) {
+      const campusDoc = indexForQuery.find(it => it && it.filename && /ssk[-_]?92951|92951|ssk-92951|ssk_92951/i.test(String(it.filename).toLowerCase()));
+      if (campusDoc) {
+        const txt = String(campusDoc.chunk || '');
+        const gradeM = /\b(unggul|baik\s+sekali|baik|A|B|C)\b/i.exec(txt);
+        const skM = /\b(?:SK|Nomor|No\.)\s*[:\-]?\s*([A-Z0-9./-]{6,})/i.exec(txt);
+        const validityM = /\bberlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|–|-)\s*\b(\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4})\b/i.exec(txt);
+
+        const outLines = [];
+        if (gradeM && gradeM[1]) outLines.push(`Akreditasi kampus: ${String(gradeM[1]).trim()}.`);
+        else outLines.push('Akreditasi kampus: dokumen ditemukan, tetapi peringkat tidak terdeteksi dengan pasti.');
+        if (skM && skM[1]) outLines.push(`Nomor SK: ${String(skM[1]).trim()}.`);
+        if (validityM && validityM[1] && validityM[2]) outLines.push(`Masa berlaku: ${String(validityM[1]).trim()} – ${String(validityM[2]).trim()}.`);
+        outLines.push('');
+        outLines.push(`Sumber: dokumen ${String(campusDoc.filename)} (dokumen akreditasi kampus). Untuk kepastian resmi, verifikasi ke admin atau dokumen resmi.`);
+
+        return { answer: outLines.join('\n'), source: 'rag-accreditation-campus-doc' };
+      }
+    }
+  } catch (e) {
+    logger.warn({ err: e && e.message }, '[RAG] Campus-accreditation doc parse failed');
+  }
 
   const programs = [
     { key: 'bd', label: 'Bisnis Digital', aliases: ['bisnis digital', 'bd'] },
@@ -2398,6 +2471,17 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     }
   }
 
+  // If user mentions Dual Degree generically (without specifying UTB/DNUI/HELP),
+  // ask which partner they mean because potongan biaya untuk Dual Degree tercantum
+  // di dokumen UTB/DNUI/HELP masing-masing.
+  if (!programKey && /\b(dual\s*degree|double\s*degree)\b/i.test(qLower)) {
+    return {
+      answer:
+        'Untuk program Dual Degree (UTB / DNUI / HELP) ada potongan biaya khusus (mis. DPP) yang tercantum pada dokumen masing-masing. Mau info untuk UTB, DNUI, atau HELP? Balas: UTB / DNUI / HELP.',
+      source: 'rag-dual-degree-fee-clarify'
+    };
+  }
+
   // If user only asks the registration fee for regular programs, keep it short
   // and let tryStructuredProgramRegistrationFeeAnswer() handle it.
   // NOTE: for Dual Degree, we still allow breakdown even if user says "biaya pendaftaran".
@@ -3240,7 +3324,7 @@ async function query(question, topK = 3, options = null) {
     // Deterministic rule: program/jurusan recommendation for social-media content questions.
     // This is guidance and should not depend on retrieval.
     try {
-      const majorFit = tryStructuredProgramRecommendationAnswer(question);
+      const majorFit = tryStructuredProgramRecommendationAnswer(question, indexForQuery);
       if (majorFit && majorFit.answer) {
         return { success: true, answer: cleanAnswerLanguage(majorFit.answer), source: majorFit.source, contexts: [] };
       }
