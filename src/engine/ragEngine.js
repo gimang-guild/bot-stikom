@@ -5,8 +5,20 @@ const { OpenAI } = require('openai');
 const { AIReplyEngine } = require('./aiEngine');
 const logger = require('../logger');
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
-const INDEX_PATH = path.join(DATA_DIR, 'rag_index.json');
+const DEFAULT_DATA_DIR = path.join(__dirname, '..', 'data');
+
+// Allow overriding index location for production persistence.
+// - RAG_INDEX_PATH: absolute or relative path to rag_index.json
+// - RAG_DATA_DIR: directory that will contain rag_index.json (ignored if RAG_INDEX_PATH set)
+const DATA_DIR = process.env.RAG_DATA_DIR
+  ? path.resolve(String(process.env.RAG_DATA_DIR))
+  : DEFAULT_DATA_DIR;
+
+const INDEX_PATH = process.env.RAG_INDEX_PATH
+  ? path.resolve(String(process.env.RAG_INDEX_PATH))
+  : path.join(DATA_DIR, 'rag_index.json');
+
+const INDEX_BAK_PATH = `${INDEX_PATH}.bak`;
 
 // Limits to protect memory usage
 const MAX_INDEX_BYTES = parseInt(process.env.RAG_MAX_INDEX_BYTES || String(10 * 1024 * 1024), 10); // 10MB default
@@ -14,7 +26,18 @@ const MAX_INGEST_CHARS = parseInt(process.env.RAG_MAX_CHARS || '50000', 10); // 
 const MAX_INGEST_CHUNKS = parseInt(process.env.RAG_MAX_CHUNKS || '200', 10); // max chunks per training
 
 function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  const dir = path.dirname(INDEX_PATH);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+  // Recover from an interrupted save (index moved to .bak but not restored).
+  if (!fs.existsSync(INDEX_PATH) && fs.existsSync(INDEX_BAK_PATH)) {
+    try {
+      fs.renameSync(INDEX_BAK_PATH, INDEX_PATH);
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Failed to restore index from backup');
+    }
+  }
+
   if (!fs.existsSync(INDEX_PATH)) fs.writeFileSync(INDEX_PATH, JSON.stringify([]));
 }
 
@@ -32,13 +55,44 @@ function loadIndex() {
     const raw = fs.readFileSync(INDEX_PATH, 'utf-8');
     return JSON.parse(raw || '[]');
   } catch (err) {
+    // If parsing fails, try to recover from the backup.
+    try {
+      if (fs.existsSync(INDEX_BAK_PATH)) {
+        const bakRaw = fs.readFileSync(INDEX_BAK_PATH, 'utf-8');
+        const parsed = JSON.parse(bakRaw || '[]');
+        if (Array.isArray(parsed)) {
+          logger.warn({ err: err.message }, '[RAG] Failed to load index, restored from backup');
+          fs.writeFileSync(INDEX_PATH, bakRaw);
+          return parsed;
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Failed to recover index from backup');
+    }
+
     logger.error({ err: err.message }, '[RAG] Failed to load index, using empty index');
     return [];
   }
 }
 
-function saveIndex(index) {
+function writeIndexJson(json) {
   ensureDataDir();
+  const tmpPath = `${INDEX_PATH}.tmp`;
+
+  // Write to tmp first, then replace via rename (Windows-safe) using .bak.
+  fs.writeFileSync(tmpPath, json);
+  if (fs.existsSync(INDEX_BAK_PATH)) {
+    try { fs.unlinkSync(INDEX_BAK_PATH); } catch { /* ignore */ }
+  }
+  if (fs.existsSync(INDEX_PATH)) fs.renameSync(INDEX_PATH, INDEX_BAK_PATH);
+  fs.renameSync(tmpPath, INDEX_PATH);
+
+  if (fs.existsSync(INDEX_BAK_PATH)) {
+    try { fs.unlinkSync(INDEX_BAK_PATH); } catch { /* ignore */ }
+  }
+}
+
+function saveIndex(index) {
   try {
     const json = JSON.stringify(index, null, 2);
     if (Buffer.byteLength(json, 'utf-8') > MAX_INDEX_BYTES) {
@@ -48,17 +102,17 @@ function saveIndex(index) {
       while (trimmed.length > 0) {
         const candidate = JSON.stringify(trimmed, null, 2);
         if (Buffer.byteLength(candidate, 'utf-8') <= MAX_INDEX_BYTES) {
-          fs.writeFileSync(INDEX_PATH, candidate);
+          writeIndexJson(candidate);
           return;
         }
         trimmed.shift();
       }
       // If everything fails, reset to empty
-      fs.writeFileSync(INDEX_PATH, JSON.stringify([]));
+      writeIndexJson(JSON.stringify([]));
       return;
     }
 
-    fs.writeFileSync(INDEX_PATH, json);
+    writeIndexJson(json);
   } catch (err) {
     logger.error({ err: err.message }, '[RAG] Failed to save index');
   }
@@ -3424,4 +3478,8 @@ async function query(question, topK = 3, options = null) {
   }
 }
 
-module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage, removeTrainingFromIndex };
+function getIndexPath() {
+  return INDEX_PATH;
+}
+
+module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage, removeTrainingFromIndex, getIndexPath };

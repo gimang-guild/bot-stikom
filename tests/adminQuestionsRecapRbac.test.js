@@ -26,7 +26,7 @@ describe('Admin analytics questions-recap RBAC filtering', () => {
 
     // Inject user role per-test via header for simplicity.
     app.use((req, _res, next) => {
-      const role = req.header('x-test-role') || 'admin';
+      const role = req.header('x-test-role') || 'superadmin';
       req.user = { role };
       next();
     });
@@ -71,7 +71,7 @@ describe('Admin analytics questions-recap RBAC filtering', () => {
 
     const res = await request(app)
       .get('/admin/analytics/questions-recap')
-      .set('x-test-role', 'admin');
+      .set('x-test-role', 'superadmin');
 
     expect(res.status).toBe(200);
     expect(res.body.byDivision).toEqual(mock.byDivision);

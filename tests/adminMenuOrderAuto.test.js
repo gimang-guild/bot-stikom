@@ -30,7 +30,7 @@ describe('Admin menu auto-order', () => {
 
     // Minimal req.user to satisfy downstream audit helpers (even though mocked).
     app.use((req, _res, next) => {
-      req.user = { username: 'test', role: 'admin' };
+      req.user = { username: 'test', role: 'superadmin' };
       next();
     });
 

@@ -23,7 +23,7 @@ describe('Admin training list ordering', () => {
     app.use(express.json());
 
     app.use((req, _res, next) => {
-      req.user = { role: 'admin' };
+      req.user = { role: 'superadmin' };
       next();
     });
 

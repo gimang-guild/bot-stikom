@@ -12,6 +12,7 @@
     "diag:ocr:deps": "node scripts/debugOcrDeps.js",
     "diag:pdf:text": "node scripts/debugPdfText.js",
     "verify:training:upload": "node scripts/verifyTrainingUpload.js",
+    "rag:sync-missing": "node scripts/syncMissingRagIndex.js",
     "build:admin-css": "tailwindcss --input admin-panel.input.css --output admin-panel-legacy.css --minify",
     "dev:admin-css": "tailwindcss --input admin-panel.input.css --output admin-panel-legacy.css --watch",
     "build": "npx prisma generate",
