@@ -603,7 +603,7 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
         if (scores[0] && scores[0].score > 1 && (scores[0].score - (scores[1] ? scores[1].score : 0) >= 0.5)) {
           const best = scores[0].p;
           return {
-            answer: `Berdasarkan data pelatihan (hobi-sesuai-program-studi), prodi yang paling cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}). Mau saya jelaskan alasannya atau cocokkan contoh hobi lain?`,
+            answer: `Berdasarkan daftar di training (hobi-sesuai-program-studi.pdf), prodi yang paling kuat cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}). Mau saya jelaskan alasannya atau cocokkan contoh hobi lain?`,
             source: 'rag-major-recommendation-hobi-file'
           };
         }
@@ -685,18 +685,53 @@ function tryStructuredProgramComparisonAnswer(rawQuestion) {
   const q = String(currentQ || '').trim();
   if (!q) return null;
   const qLower = normalizeIndonesianQuestionText(q);
-  // detect explicit comparison between SI and SK
-  const mentionsSI = /(sistem\s+informasi|\bsi\b)/i.test(qLower);
-  const mentionsSK = /(sistem\s+komputer|\bsk\b)/i.test(qLower);
-  if (!(mentionsSI && mentionsSK)) return null;
+  // Detect program mentions (support comparing any set of known prodi)
+  const defs = [
+    { key: 'bd', label: 'Bisnis Digital', re: /\b(bd|bisnis\s+digital)\b/i, desc: 'Fokus pada strategi bisnis digital, pemasaran digital, e-commerce, monetisasi konten. Lulusan: Digital Marketer, E-commerce Manager, Content Strategist.' },
+    { key: 'si', label: 'Sistem Informasi', re: /\b(si|sistem\s+informasi)\b/i, desc: 'Jembatan antara bisnis & teknologi; analisis sistem, basis data, integrasi, dashboard. Lulusan: Business Analyst, System Analyst.' },
+    { key: 'ti', label: 'Teknologi Informasi', re: /\b(ti|teknologi\s+informasi)\b/i, desc: 'Penekanan pada pengembangan perangkat lunak, infrastruktur, keamanan, dan machine learning. Lulusan: Software Developer, DevOps, Data Engineer.' },
+    { key: 'sk', label: 'Sistem Komputer', re: /\b(sk|sistem\s+komputer)\b/i, desc: 'Fokus pada arsitektur komputer, embedded/IOT, perangkat keras dan optimasi sistem. Lulusan: Embedded Engineer, Hardware Engineer.' }
+  ];
+
+  const mentioned = [];
+  for (const d of defs) {
+    if (d.re.test(qLower)) mentioned.push(d);
+  }
+
+  // If user asks to compare 'semua' atau 'seluruh' jurusan, include all defs
+  if (mentioned.length === 0 && /\b(semua|seluruh)\b.*\b(jurusan|prodi|program\s+studi)\b/i.test(qLower)) {
+    mentioned.push(...defs);
+  }
+
+  // If user asked a generic compare question without explicit program names, ignore.
+  const wantsCompare = /\b(bandingkan|perbandingan|beda|lebih\s+baik|mana)\b/i.test(qLower);
+  if (!wantsCompare && mentioned.length < 2) return null;
+
+  // If only one mentioned but user asked 'bandingkan', compare it against others
+  let toCompare = mentioned;
+  if (mentioned.length === 1 && wantsCompare) {
+    toCompare = defs;
+  }
+
+  if (!toCompare || toCompare.length < 2) return null;
 
   const lines = [];
-  lines.push('Perbedaan mendasar antara Sistem Informasi (SI) dan Sistem Komputer (SK):');
+  const hdr = toCompare.map(d => d.label).join(' vs ');
+  lines.push(`Perbandingan singkat: ${hdr}`);
   lines.push('');
-  lines.push('- Sistem Informasi (SI): fokus pada bagaimana teknologi digunakan untuk mendukung proses bisnis, analisis kebutuhan pengguna, desain sistem, basis data, dan integrasi antar sistem. Lebih banyak interaksi dengan aspek bisnis dan manajemen.');
-  lines.push('- Sistem Komputer (SK): fokus pada perangkat keras, arsitektur komputer, sistem tertanam (embedded), jaringan level rendah, dan optimasi performa perangkat keras serta perangkat lunak sistem.');
+
+  for (const d of toCompare) {
+    lines.push(`- ${d.label}: ${d.desc}`);
+  }
+
   lines.push('');
-  lines.push('Singkatnya: SI = jembatan bisnis ↔ teknologi (aplikasi & data), SK = inti perangkat keras & sistem tertanam.');
+  lines.push('Perbandingan cepat:');
+  lines.push('- Bisnis Digital (BD) = lebih condong ke pemasaran digital, monetisasi, dan insight pasar.');
+  lines.push('- Sistem Informasi (SI) = jembatan bisnis ↔ teknologi; cocok untuk yang suka analisis proses dan dashboard.');
+  lines.push('- Teknologi Informasi (TI) = fokus teknis pengembangan software, infrastruktur, dan data engineering/ML.');
+  lines.push('- Sistem Komputer (SK) = fokus hardware, embedded, dan sistem tertanam/IoT.');
+  lines.push('');
+  lines.push('Mau perbandingan lebih mendetail (kurikulum / akreditasi / biaya / prospek kerja)? Sebutkan aspek yang mau dibandingkan atau prodi mana yang ingin dibandingkan lebih rinci.');
 
   return { answer: lines.join('\n'), source: 'rag-program-comparison' };
 }
@@ -715,7 +750,7 @@ function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
   // Prefer campus-level accreditation certificate file when available (SSK-92951...)
   try {
     if (indexForQuery && Array.isArray(indexForQuery)) {
-      const campusDoc = indexForQuery.find(it => it && it.filename && /ssk[-_]?92951|92951|ssk-92951|ssk_92951/i.test(String(it.filename).toLowerCase()));
+      const campusDoc = indexForQuery.find(it => it && it.filename && /ssk[-_]?92951(?:[-_a-z0-9_]+)?/i.test(String(it.filename || '').toLowerCase()));
       if (campusDoc) {
         const txt = String(campusDoc.chunk || '');
         const gradeM = /\b(unggul|baik\s+sekali|baik|A|B|C)\b/i.exec(txt);
@@ -811,6 +846,91 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
     answer: lines.join('\n').trim(),
     source: 'rag-dual-degree-list'
   };
+}
+
+function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
+  const currentQ = extractCurrentUserQuestionText(question) || '';
+  const qLower = normalizeIndonesianQuestionText(currentQ);
+  if (!/\b(dual\s*degree|double\s*degree)\b/i.test(qLower)) return null;
+  if (!/(potongan|diskon|dpp|potongan\s+dpp|potongan\s+biaya)/i.test(qLower)) return null;
+
+  // Try detect which partner docs are present (UTB / DNUI / HELP)
+  let programs = extractDualDegreeProgramsFromIndex() || [];
+  const foundKeys = new Set((programs || []).map(p => p.key));
+
+  try {
+    const idx = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
+    const detect = [
+      { key: 'utb', label: 'UTB', re: /(\butb\b|universitas\s+teknologi\s+bandung)/i },
+      { key: 'dnui', label: 'DNUI', re: /(\bdnui\b|dalian\s+neusoft)/i },
+      { key: 'help', label: 'HELP', re: /(\bhelp\b|help\s+university|malaysia)/i }
+    ];
+    for (const d of detect) {
+      if (!foundKeys.has(d.key)) {
+        if (idx.some(it => ((it && it.filename && d.re.test(String(it.filename || ''))) || (it && it.chunk && d.re.test(it.chunk))))) {
+          programs.push({ key: d.key, line: `Dual Degree — ${d.label}` });
+          foundKeys.add(d.key);
+        }
+      }
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  if (!programs || programs.length === 0) return null;
+
+  const idxToSearch = (Array.isArray(indexForQuery) && indexForQuery.length > 0) ? indexForQuery : loadIndex();
+  const potRe = /\b(potongan|diskon|dpp|potongan\s+dpp|bebas\s*dpp|potongan\s+biaya)\b/i;
+  const lines = [];
+  lines.push('Saya cek dokumen Dual Degree (UTB / DNUI / HELP). Ringkasan potongan biaya yang terdeteksi:');
+  lines.push('');
+
+  for (const p of programs) {
+    const key = p.key;
+    const name = p.line || (p.label || p.key);
+    let keyRe;
+    if (key === 'utb') keyRe = /(\butb\b|universitas\s+teknologi\s+bandung)/i;
+    else if (key === 'dnui') keyRe = /(\bdnui\b|dalian\s+neusoft)/i;
+    else if (key === 'help') keyRe = /(\bhelp\b|help\s+university|malaysia)/i;
+    else keyRe = new RegExp(key, 'i');
+
+    const chunks = idxToSearch.filter(it => it && it.chunk && (keyRe.test(it.chunk) || (it.filename && keyRe.test(it.filename))) && potRe.test(it.chunk));
+    if (chunks.length > 0) {
+      const combined = chunks.map(c => String(c.chunk || '')).join('\n');
+      const foundAmounts = [];
+      let m;
+      const rePotAmount = /\bpotongan\b[^0-9]{0,60}([0-9]{1,3}(?:\.[0-9]{3})+|\d{6,})/ig;
+      while ((m = rePotAmount.exec(combined))) {
+        if (m[1]) foundAmounts.push(m[1]);
+      }
+      const reDpp = /\b(dpp|dana\s+pendidikan\s*pokok)\b[^0-9]{0,60}([0-9]{1,3}(?:\.[0-9]{3})+|\d{6,})/ig;
+      while ((m = reDpp.exec(combined))) {
+        if (m[2]) foundAmounts.push(m[2]);
+      }
+      const freeDpp = /\b(bebas\s*dpp|bebas\s*dana\s+pendidikan\s*pokok)\b/i.test(combined);
+
+      if (freeDpp) {
+        lines.push(`- ${name}: dokumen menyebutkan pembebasan/bebas DPP.`);
+      } else if (foundAmounts.length > 0) {
+        const uniq = Array.from(new Set(foundAmounts));
+        lines.push(`- ${name}: potongan yang terdeteksi: ${uniq.map(a => `Rp ${a}`).join(', ')}.`);
+      } else {
+        lines.push(`- ${name}: dokumen menyebutkan potongan/discount tetapi nilai spesifik tidak dapat diambil secara pasti.`);
+      }
+    } else {
+      const docPresent = idxToSearch.some(it => it && it.chunk && (keyRe.test(it.chunk) || (it.filename && keyRe.test(it.filename))));
+      if (docPresent) {
+        lines.push(`- ${name}: dokumen ada, tetapi tidak ditemukan teks jelas tentang potongan/DPP.`);
+      } else {
+        lines.push(`- ${name}: dokumen tidak ditemukan di index training.`);
+      }
+    }
+  }
+
+  lines.push('');
+  lines.push('Keterangan: ringkasan di atas diambil dari dokumen training. Untuk kepastian resmi, mau saya sambungkan ke admin (balas: ADMIN)?');
+
+  return { answer: lines.join('\n'), source: 'rag-dual-degree-fee' };
 }
 
 function toRomanUpTo12(num) {
@@ -3225,6 +3345,17 @@ async function query(question, topK = 3, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Dual-degree rule failed');
+    }
+
+    // Deterministic rule: when user asks tentang potongan/diskon untuk Dual Degree,
+    // coba ekstrak potongan langsung dari dokumen UTB/DNUI/HELP yang ada di index.
+    try {
+      const dualDegreeFee = tryStructuredDualDegreeFeeAnswer ? tryStructuredDualDegreeFeeAnswer(question, indexForQuery) : null;
+      if (dualDegreeFee && dualDegreeFee.answer) {
+        return { success: true, answer: cleanAnswerLanguage(dualDegreeFee.answer), source: dualDegreeFee.source, contexts: [] };
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Dual-degree-fee rule failed');
     }
 
     // Deterministic rule: fee breakdown for UTB/DNUI/HELP should not depend on retrieval.

@@ -37,7 +37,6 @@ const dotenv = require('dotenv');
   }
 })();
 
-const fs = require('fs');
 const { query, getIndexPath } = require('../src/engine/ragEngine');
 
 async function run() {
