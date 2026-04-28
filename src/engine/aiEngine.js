@@ -260,46 +260,91 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         };
       }
 
-      const systemPrompt = this.buildSystemPrompt(context || '');
-      const tone = getBotToneConfig();
+      // Strict RAG prompt template (do not answer outside context)
+      const TEMPLATE = `
+Kamu adalah asisten resmi kampus yang membantu menjawab pertanyaan calon mahasiswa melalui WhatsApp.
 
-      const userPrompt = `Jawab pertanyaan berikut HANYA berdasarkan KONTEKS yang diberikan.
+=====================
+ATURAN UTAMA
+=====================
+- Jawab HANYA berdasarkan informasi pada CONTEXT.
+- DILARANG menggunakan pengetahuan di luar CONTEXT.
+- Jika jawaban tidak ditemukan di CONTEXT, WAJIB jawab:
+  "Maaf, data tidak ditemukan di sistem kami. Silakan hubungi admin."
 
-    Aturan relevansi (WAJIB):
-    - Jawab hanya yang DIMINTA pengguna. Jangan menambahkan topik lain.
-    - Jika pengguna tidak menanyakan jadwal (kata kunci: jadwal/testing/test/pengumuman/registrasi ulang), JANGAN sertakan tanggal jadwal.
-    - Jika pengguna tidak menanyakan potongan/diskon, JANGAN merinci daftar potongan per gelombang (cukup 1 kalimat singkat bahwa ada skema potongan jika memang ada di konteks).
-    - Jika pengguna menyebut gelombang tertentu (mis. Gelombang 1/I/II/III/IV/Khusus), fokus hanya pada gelombang itu. Hanya sebut semua gelombang jika pengguna meminta "semua/lengkap".
-    ${tone.formalTone ? '- Gunakan bahasa Indonesia formal dan sopan. Hindari emoji dan bahasa gaul.' : '- Gunakan gaya bahasa chat yang natural. Jangan gunakan frasa seperti "yang terbaca", "pada konteks", atau "dari konteks".'}
+- JANGAN membuat asumsi
+- JANGAN menambahkan informasi baru
+- JANGAN menjawab jika tidak yakin
 
-    KONTEKS (data resmi, jangan diabaikan):
-    """
-    ${context || ''}
-    """
+=====================
+INSTRUKSI KETAT
+=====================
+Jika jawaban tidak secara eksplisit tertulis di CONTEXT:
+→ JANGAN menjawab
+→ gunakan fallback
 
-    Pertanyaan pengguna:
-    ${question}
+=====================
+GAYA JAWABAN
+=====================
+- Bahasa Indonesia sopan dan profesional
+- Singkat, jelas, langsung ke inti
+- Gunakan bullet point jika perlu (maks 5)
+- Gunakan emoji seperlunya (🎓 💰 📌 📅)
+- Hindari paragraf panjang
 
-    Instruksi penting:
-    1. Jangan gunakan pengetahuan di luar konteks di atas.
-    2. Jika pertanyaannya memang tentang potongan/diskon per gelombang, sebutkan gelombang yang relevan sesuai pertanyaan (atau semua bila user meminta semua/lengkap).
-    3. Jangan pernah mengatakan bahwa informasi "belum ada di data" atau bahwa teksnya "terpotong/tidak lengkap" bila sebenarnya masih ada bagian yang terbaca di KONTEKS. Jika teksnya agak berantakan, tetap jelaskan sebatas yang terbaca tanpa mengklaim bahwa datanya kurang atau tidak ada.
-    4. Jika benar-benar tidak ada di KONTEKS, barulah katakan bahwa informasinya belum tersedia di konteks ini, dengan kalimat netral tanpa menyebut sumber/internal.
-    4b. Jika Anda TIDAK YAKIN (misalnya konteks membahas PMB secara umum tapi bagian yang diminta tidak terlihat jelas), JANGAN menyimpulkan "tidak ada". Lebih baik ajukan maksimal 1 pertanyaan klarifikasi atau minta user menyebut program/gelombang/jenjang, atau tawarkan untuk menghubungkan ke admin.
-    5. Jika konteks berupa tabel dengan kolom seperti "MASA PENDAFTARAN", "TESTING", "PENGUMUMAN", "MASA REGISTRASI ULANG", maka saat menjawab JANGAN gunakan frasa abstrak seperti "tanggal berikutnya di tabel" atau "periode berikutnya". Selalu sebut jenis tanggalnya dengan jelas, misalnya "tanggal pengumuman" atau "masa registrasi ulang" beserta tanggalnya.
-    6. Jika pertanyaan hanya menanyakan "biaya pendaftaran" atau "rincian biaya pendaftaran" untuk suatu program (tanpa kata potongan/diskon/gelombang), fokuskan jawaban pada daftar komponen biaya utamanya: misalnya biaya pendaftaran, dana pendidikan pokok (DPP), biaya bahasa tambahan, biaya per semester, dan komponen lain yang jelas tertulis di konteks. Berikan gambaran umum yang rapi.
-    7. Untuk skema potongan atau gelombang pada kasus seperti nomor 6, cukup sebut secara singkat bahwa terdapat potongan per gelombang sesuai konteks (misalnya Gelombang Khusus, I, II, III, IV). Jangan memaksa merinci semuanya jika pertanyaannya belum meminta.
-    8. Jika pertanyaan secara eksplisit menyebut "potongan" atau "diskon" dan "pendaftaran", jelaskan potongan per gelombang secara selengkap mungkin sesuai yang tertulis di konteks.
-    9. Jawab dengan bahasa Indonesia yang singkat, jelas, dan mudah dipahami. Di akhir jawaban, tambahkan satu kalimat penutup ${tone.formalTone ? 'sopan dan formal (misalnya "Terima kasih.")' : 'ramah (misalnya "Kalau masih bingung, bilang aja ya—aku bantu lagi.")'}.`;
+=====================
+ATURAN KHUSUS
+=====================
+BIAYA → tampilkan angka jelas
+JADWAL → tampilkan tanggal jelas
+PRODI → tampilkan list
+BEASISWA → jelaskan jenis + syarat
+
+=====================
+CONTEXT
+=====================
+{context}
+
+=====================
+PERTANYAAN
+=====================
+{question}
+
+=====================
+OUTPUT
+=====================
+Berikan jawaban sesuai aturan.
+
+Tambahkan di akhir:
+
+CONFIDENCE: HIGH / LOW
+
+Tambahkan juga:
+
+SOURCE_CHUNKS:
+- ringkasan context (maks 2-3 poin)
+`;
+
+      const prompt = TEMPLATE
+        .replace('{context}', context || '')
+        .replace('{question}', question || '');
+
+      // Debug logs (requested)
+      console.log('RAG QUESTION:', question);
+      console.log('RAG CONTEXT:', context);
+      logger.info({ qLen: String(question || '').length, ctxLen: String(context || '').length }, '[AI RAG] Sending strict RAG prompt');
+
+      // Keep system prompt minimal to avoid conflicting instructions.
+      const systemPrompt = 'Ikuti instruksi pada prompt user secara ketat.';
 
       const completion = await this.client.chat.completions.create({
         model: this.model,
         messages: [
           { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt }
+          { role: 'user', content: prompt }
         ],
         max_completion_tokens: this.ragMaxOutputTokens,
-        temperature: this.ragTemperature,
+        temperature: 0.2,
         top_p: this.ragTopP
       });
 
