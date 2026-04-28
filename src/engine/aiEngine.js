@@ -55,15 +55,10 @@ function ensureRagFooter(reply, context, confidence = 'HIGH') {
   if (!reply || typeof reply !== 'string') return reply;
 
   let text = reply.trim();
-  const hasConfidence = /CONFIDENCE:\s*(HIGH|LOW)/i.test(text);
-  const hasSourceChunks = /SOURCE_CHUNKS:/i.test(text);
-  const sourceSummary = buildRagSourceChunks(context);
+  const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|mau .*info|mau .*tahu)\b/i.test(text);
 
-  if (!hasConfidence) {
-    text += `\n\nCONFIDENCE: ${confidence}`;
-  }
-  if (!hasSourceChunks) {
-    text += `\n\nSOURCE_CHUNKS:\n- ${sourceSummary}`;
+  if (!hasFollowUp) {
+    text += '\n\nMau saya jelaskan lagi bagian lain?';
   }
 
   return text.trim();
@@ -310,6 +305,8 @@ Struktur WAJIB:
 
 1. PEMBUKA (opsional, natural)
 → pahami atau ulangi maksud pertanyaan user secara singkat
+→ gunakan variasi dan hindari pola pembuka yang sama setiap kali
+→ jika pertanyaan sudah sangat spesifik, jawaban utama boleh langsung mulai tanpa pembuka panjang
 
 2. JAWABAN UTAMA
 → jawab langsung berdasarkan CONTEXT
@@ -350,16 +347,6 @@ CONTEXT
 PERTANYAAN USER
 =====================
 {question}
-
-=====================
-OUTPUT TAMBAHAN
-=====================
-Tambahkan di akhir:
-
-CONFIDENCE: HIGH / LOW
-
-SOURCE_CHUNKS:
-- ringkasan context (maks 2 poin)
 `;
 
       const prompt = TEMPLATE

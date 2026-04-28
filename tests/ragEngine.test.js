@@ -21,6 +21,8 @@ describe('ragEngine helpers', () => {
     const { formatRagAnswer } = require('../src/engine/ragEngine');
     const result = formatRagAnswer('Biaya pendaftaran: Rp 500.000.', 'rag-test', 'HIGH');
     expect(result).not.toContain('Follow-up:');
+    expect(result).not.toMatch(/CONFIDENCE:\s*(HIGH|LOW)/i);
+    expect(result).not.toMatch(/SOURCE_CHUNKS:/i);
     expect(result).toContain('Mau saya jelaskan lagi bagian lain?');
   });
 });

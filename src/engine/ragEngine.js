@@ -1655,13 +1655,8 @@ function formatRagAnswer(answer, source, confidence = 'HIGH') {
   if (!answer || typeof answer !== 'string') return answer;
 
   const trimmed = answer.trim();
-  if (/CONFIDENCE:\s*(HIGH|LOW)/i.test(trimmed) && /SOURCE_CHUNKS:/i.test(trimmed)) {
-    return trimmed;
-  }
-
   const hasGreeting = /^(halo|hai|selamat|terima kasih|permisi)/i.test(trimmed);
   const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|apakah anda|mau .*info|mau .*tahu)\b/i.test(trimmed);
-  const sourceChunk = Array.isArray(source) ? source.join(', ') : String(source || 'rule-based').trim();
 
   let output = '';
   if (!hasGreeting) {
@@ -1676,7 +1671,6 @@ function formatRagAnswer(answer, source, confidence = 'HIGH') {
     output += '\n\nMau saya jelaskan lagi bagian lain?';
   }
 
-  output += `\n\nCONFIDENCE: ${confidence}\n\nSOURCE_CHUNKS:\n- ${sourceChunk}`;
   return output.trim();
 }
 
@@ -2526,13 +2520,13 @@ function tryStructuredScholarshipAnswer(question, contextText) {
   const isOneWordBeasiswa = qBare === 'beasiswa';
   const asksGeneralScholarshipList =
     isOneWordBeasiswa ||
-    /(beasiswa|potongan)/i.test(q) &&
-    /(apa\s+aja|apa\s+saja|jenis|macam|daftar|info|informasi|yang\s+ada|tersedia)/i.test(q) &&
-    !/(rangking|ranking|peringkat|kelas\s*xii|kelas\s+12|rapor|raport)/i.test(q) &&
-    !/(nasional|juara|prestasi\s+nasional)/i.test(q) &&
-    !/(pendaftaran|gelombang|potongan\s+biaya\s+pendaftaran)/i.test(q) &&
-    !asksSchoolCertainMeaning &&
-    !asksSchoolList;
+    (/(beasiswa|potongan)/i.test(q) &&
+      (/(apa\s+aja|apa\s+saja|jenis|macam|daftar|info|informasi|yang\s+ada|tersedia)/i.test(q) || /\b(apakah\s+ada|ada\s+).*?(beasiswa|potongan)\b/i.test(qTrim)) &&
+      !/(rangking|ranking|peringkat|kelas\s*xii|kelas\s+12|rapor|raport)/i.test(q) &&
+      !/(nasional|juara|prestasi\s+nasional)/i.test(q) &&
+      !/(pendaftaran|gelombang|potongan\s+biaya\s+pendaftaran)/i.test(q) &&
+      !asksSchoolCertainMeaning &&
+      !asksSchoolList);
 
   if (asksGeneralScholarshipList) {
     const lines = [];
