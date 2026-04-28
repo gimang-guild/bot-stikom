@@ -545,6 +545,133 @@ function tryStructuredAccreditationAnswer(question, indexForQuery) {
   };
 }
 
+function extractHobbyMappingTextFromIndex(indexForQuery) {
+  const idx = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
+  if (!Array.isArray(idx) || idx.length === 0) return null;
+
+  // Prefer explicit file name HOBY.pdf when present, else any hobby mapping file.
+  const groupByFileOrTraining = (items) => {
+    const by = new Map();
+    for (const it of items) {
+      if (!it || !it.chunk) continue;
+      const fname = it.filename ? String(it.filename).toLowerCase() : '';
+      const tid = it.trainingId ? String(it.trainingId) : '';
+      const key = fname ? `f:${fname}` : (tid ? `t:${tid}` : 'unknown');
+      if (!by.has(key)) by.set(key, []);
+      by.get(key).push(it);
+    }
+    const groups = Array.from(by.values());
+    groups.sort((a, b) => b.length - a.length);
+    return groups;
+  };
+
+  const hobbyFileRe = /\b(hobi|hoby)\b/i;
+  const hobbyItems = idx.filter(it => it && it.chunk && ((it.filename && hobbyFileRe.test(String(it.filename))) || hobbyFileRe.test(String(it.chunk))));
+  if (!hobbyItems || hobbyItems.length === 0) return null;
+
+  const exactHobyPdf = hobbyItems.filter(it => it && it.filename && /\bhoby\.pdf\b/i.test(String(it.filename)));
+  const groups = groupByFileOrTraining(exactHobyPdf.length ? exactHobyPdf : hobbyItems);
+  if (!groups || groups.length === 0) return null;
+
+  const best = groups[0];
+  const combined = best.map(it => String(it.chunk || '')).join('\n');
+  return combined.trim() ? combined : null;
+}
+
+function splitHobbyTextIntoProgramBlocks(text) {
+  const raw = String(text || '').replace(/\r\n/g, '\n');
+  if (!raw.trim()) return [];
+
+  const programs = [
+    { key: 'bd', label: 'Bisnis Digital', names: ['bisnis digital', 'bd'] },
+    { key: 'si', label: 'Sistem Informasi', names: ['sistem informasi', 'si'] },
+    { key: 'ti', label: 'Teknologi Informasi', names: ['teknologi informasi', 'ti'] },
+    { key: 'sk', label: 'Sistem Komputer', names: ['sistem komputer', 'sk'] }
+  ];
+
+  // Detect headings like: "Hobi Siswa yang Memilih Sistem Komputer" (and variants)
+  const headingRe = /(hobi\s+(?:siswa\s+)?yang\s+memilih\s+)(bisnis\s+digital|sistem\s+informasi|teknologi\s+informasi|sistem\s+komputer|bd\b|si\b|ti\b|sk\b)/ig;
+  const hits = [];
+  let m;
+  while ((m = headingRe.exec(raw)) !== null) {
+    hits.push({ idx: m.index, name: String(m[2] || '').toLowerCase() });
+  }
+
+  // If no headings detected, return one block only (will be used for embedding fallback)
+  if (hits.length === 0) {
+    return [{ key: null, label: null, text: raw }];
+  }
+
+  hits.sort((a, b) => a.idx - b.idx);
+  const blocks = [];
+  for (let i = 0; i < hits.length; i++) {
+    const start = hits[i].idx;
+    const end = (i + 1 < hits.length) ? hits[i + 1].idx : raw.length;
+    const slice = raw.slice(start, end).trim();
+    const nm = hits[i].name;
+    const pd = programs.find(p => p.names.some(n => nm === n || nm.includes(n)));
+    blocks.push({ key: pd ? pd.key : null, label: pd ? pd.label : null, text: slice });
+  }
+  return blocks;
+}
+
+function pickEvidenceLines(blockText, questionText) {
+  const tokens = tokenizeForRelevanceGuard(questionText);
+  const text = String(blockText || '').replace(/\r\n/g, '\n');
+  if (tokens.length === 0 || !text.trim()) return [];
+
+  // Prefer short phrases like "Suka Fotografi", "Suka Membuat konten ...".
+  // OCR often merges many "Suka ..." in one line, so we slice between markers.
+  const clean = text.replace(/&amp;/g, '&').replace(/\s{2,}/g, ' ');
+  const markers = ['Suka', 'Pernah', 'Bisa', 'Memiliki', 'Eksperimen', 'Menulis', 'Bergabung'];
+  const positions = [];
+  for (const mk of markers) {
+    const re = new RegExp(`\\b${mk}\\b`, 'gi');
+    let mm;
+    while ((mm = re.exec(clean)) !== null) {
+      positions.push({ idx: mm.index, mk });
+      if (positions.length > 400) break;
+    }
+    if (positions.length > 400) break;
+  }
+  positions.sort((a, b) => a.idx - b.idx);
+
+  const phrases = [];
+  for (let i = 0; i < positions.length; i++) {
+    const start = positions[i].idx;
+    const end = (i + 1 < positions.length) ? positions[i + 1].idx : clean.length;
+    let phrase = clean.slice(start, end);
+    // Cut at newline if present
+    const nl = phrase.indexOf('\n');
+    if (nl >= 0) phrase = phrase.slice(0, nl);
+    phrase = phrase.replace(/\s{2,}/g, ' ').trim();
+    if (phrase.length < 6) continue;
+    if (phrase.length > 70) phrase = phrase.slice(0, 70).trim() + '…';
+    phrases.push(phrase);
+    if (phrases.length >= 180) break;
+  }
+
+  const candidates = (phrases.length > 0 ? phrases : clean.split('\n').map(s => String(s || '').trim()).filter(Boolean));
+  const scored = [];
+  for (const c of candidates) {
+    const hay = normalizeIndonesianQuestionText(c);
+    let hit = 0;
+    for (const t of tokens) if (t && hay.includes(t)) hit++;
+    if (hit <= 0) continue;
+    scored.push({ c, hit });
+  }
+
+  scored.sort((a, b) => b.hit - a.hit);
+  const out = [];
+  for (const s of scored) {
+    const cleaned = String(s.c || '').replace(/\s{2,}/g, ' ').trim();
+    if (!cleaned) continue;
+    if (!out.includes(cleaned)) out.push(cleaned);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
   const currentQ = extractCurrentUserQuestionText(rawQuestion);
   const q = String(currentQ || '').trim();
@@ -554,8 +681,19 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   // Example target:
   // "kalo suka buat konten di instagram cocoknya masuk jurusan apa?"
   const asksWhichMajor =
-    /(jurusan|prodi|program\s+studi)/i.test(qLower) &&
-    (/(cocok|cocoknya|masuk|ambil|pilih|rekomendasi|saran)/i.test(qLower) || /(jurusan|prodi|program\s+studi)[\s\S]{0,50}\bapa\b/i.test(qLower));
+    (
+      /(jurusan|prodi|program\s+studi)/i.test(qLower) &&
+      (/(cocok|cocoknya|masuk|ambil|pilih|rekomendasi|saran)/i.test(qLower) || /(jurusan|prodi|program\s+studi)[\s\S]{0,50}\bapa\b/i.test(qLower))
+    )
+    // More natural WhatsApp variants: "aku suka X cocok kuliah apa"
+    || (
+      /(hobi|suka|minat|senang|gemar)/i.test(qLower) &&
+      /\b(cocok|rekomendasi|saran)\b[\s\S]{0,40}\b(kuliah|jurusan|prodi|masuk|ambil)\b/i.test(qLower)
+    )
+    || (
+      /(hobi|suka|minat|senang|gemar)/i.test(qLower) &&
+      /\b(cocok)\b[\s\S]{0,25}\bapa\b/i.test(qLower)
+    );
 
   const aboutContentCreation =
     /(konten|content|instagram|\big\b|tiktok|sosmed|social\s*media|marketing|digital\s*marketing|copywriting|branding|desain|design|video|editing|editor)/i.test(qLower);
@@ -566,12 +704,14 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   // Additional: hardware / merakit -> Sistem Komputer
   const aboutHardware = /(merakit|rakit|komputer\b|pc\b|hardware|perangkat\s+keras|embedded|iot|mikrokontroler)/i.test(qLower);
 
-  if (!asksWhichMajor || (!aboutContentCreation && !aboutMarketAnalysis && !aboutHardware)) return null;
+  // For hobby→prodi questions, we want to handle random hobbies too (not only content/market/hardware).
+  // Keep the specific heuristics below, but don't block the more general hobby-doc matching.
+  if (!asksWhichMajor) return null;
 
   // Strong heuristic: if user mentions marketing/pemasaran or content creation,
   // prefer Bisnis Digital (BD). If user explicitly mentions data analysis / data science,
   // prefer Sistem Informasi (SI) or Teknologi Informasi (TI) depending on technical phrasing.
-  const marketingSignals = /(pemasaran|marketing|pemasaran\s+digital|monetisasi|social\s*media|sosmed|analisis\s+pasar|riset\s+pasar|market\s+research|tren\s+pasar)/i;
+  const marketingSignals = /(pemasaran|marketing|pemasaran\s+digital|monetisasi|social\s*media|sosmed|instagram|tiktok|konten|content|analisis\s+pasar|riset\s+pasar|market\s+research|tren\s+pasar)/i;
   const dataSignals = /(analisis\s+data|data\s+science|data\s+anal)/i;
 
   if (aboutContentCreation && marketingSignals.test(qLower)) {
@@ -615,57 +755,29 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   // If we have a training file that maps hobbies to programs (hobi-sesuai-program-studi),
   // prefer to consult it and pick the strongest matching program.
   try {
-      if (indexForQuery && Array.isArray(indexForQuery) && indexForQuery.length > 0) {
-        const hobbyFileRe = /\b(hobi|hoby|hobi[-_]?sesuai|hobi-sesuai-program)\b/i;
-        const hobbyFileChunks = indexForQuery.filter(it => {
-          if (!it) return false;
-          const fn = it.filename ? String(it.filename) : '';
-          const ck = it.chunk ? String(it.chunk) : '';
-          return (fn && hobbyFileRe.test(fn)) || (ck && hobbyFileRe.test(ck));
-        });
-      if (hobbyFileChunks && hobbyFileChunks.length > 0) {
-        const agg = hobbyFileChunks.map(it => String(it.chunk || '')).join('\n\n').toLowerCase();
-
-        const programs = [
-          { key: 'bd', label: 'Bisnis Digital', indicators: ['bisnis digital', 'digital marketing', 'analisis pasar', 'pemasaran digital', 'e-commerce', 'monetisasi'] },
-          { key: 'si', label: 'Sistem Informasi', indicators: ['sistem informasi', 'analisis data', 'dashboard', 'basis data', 'analisis bisnis'] },
-          { key: 'ti', label: 'Teknologi Informasi', indicators: ['teknologi informasi', 'pemrograman', 'machine learning', 'data engineering', 'software'] },
-          { key: 'sk', label: 'Sistem Komputer', indicators: ['sistem komputer', 'embedded', 'mikrokontroler', 'perangkat keras', 'iot', 'merakit'] }
-        ];
-
-        const scores = programs.map(p => ({ p, score: 0 }));
-
-        // Phrase boost: if user's question contains a strong phrase that maps to a program,
-        // give that program a higher score when the hobby file also mentions it.
-        for (const s of scores) {
-          for (const ind of s.p.indicators) {
-            if (agg.includes(ind)) {
-              // if user also mentions the same indicator phrase, strong match
-              if (qLower.includes(ind)) s.score += 4;
-              else s.score += 1; // file says this hobby -> program mapping exists
-            }
-          }
-          // token overlap: favor programs where more tokens from the question appear in the file
-          const qTokens = (qLower.match(/\b[\p{L}0-9]{4,}\b/gu) || []).map(t => t.toLowerCase());
-          for (const tk of qTokens) {
-            if (agg.includes(tk)) s.score += 0.25;
-          }
+    // New approach: use the hobby-mapping document but split it per-prodi,
+    // then match the user's hobby question semantically to each prodi block.
+    const hobbyText = extractHobbyMappingTextFromIndex(indexForQuery);
+    if (hobbyText) {
+      const blocks = splitHobbyTextIntoProgramBlocks(hobbyText);
+      if (blocks && blocks.length > 0) {
+        const qEmb = await computeEmbedding(qLower || q);
+        const scored = [];
+        for (const b of blocks) {
+          if (!b || !b.text) continue;
+          const emb = await computeEmbedding(b.text);
+          scored.push({ b, score: cosineSimilarity(qEmb, emb) });
         }
+        scored.sort((a, b) => b.score - a.score);
 
-        scores.sort((a, b) => b.score - a.score);
-        if (scores[0] && scores[0].score > 1 && (scores[0].score - (scores[1] ? scores[1].score : 0) >= 0.5)) {
-          const best = scores[0].p;
-          // Provide short, human-friendly reason based on program key
-          const reasons = {
-            bd: 'hobi terkait pemasaran digital, analisis pasar, atau pembuatan konten — cocok dengan kompetensi Bisnis Digital.',
-            si: 'hobi terkait pengolahan data, pembuatan dashboard, dan analisis bisnis — cocok dengan Sistem Informasi.',
-            ti: 'hobi terkait pemrograman, infrastruktur, atau machine learning — cocok dengan Teknologi Informasi.',
-            sk: 'hobi terkait perangkat keras, embedded, atau IoT — cocok dengan Sistem Komputer.'
-          };
-          const reason = reasons[best.key] || '';
+        const best = scored[0];
+        const minHobbyDoc = parseFloat(process.env.RAG_HOBY_DOC_MIN || '0.42');
+        if (best && best.score >= minHobbyDoc && best.b && best.b.label) {
+          const ev = pickEvidenceLines(best.b.text, qLower || q);
+          const evText = ev.length ? `\n\nContoh yang sejalan: ${ev.slice(0, 3).join('; ')}.` : '';
           return {
-            answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}).\n\nAlasan: ${reason}`,
-            source: 'rag-major-recommendation-hobi-file'
+            answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${best.b.label}.\n\nAlasan: hobi yang kakak sebutkan paling selaras dengan profil minat pada ${best.b.label}.${evText}`,
+            source: 'rag-major-recommendation-hoby-doc'
           };
         }
       }
