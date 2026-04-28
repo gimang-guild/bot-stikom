@@ -1651,24 +1651,29 @@ function cleanAnswerLanguage(answer) {
   return cleaned.trim();
 }
 
+function chooseRagFollowUp(answer) {
+  const q = String(answer || '').toLowerCase();
+  if (/(beasiswa|prestasi|ranking|potongan|dpp|kip|1k1s)/i.test(q)) {
+    return 'Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?';
+  }
+  if (/(biaya|spp|ukt|dpp|pembayaran|pendaftaran)/i.test(q)) {
+    return 'Mau saya jelaskan juga komponen biaya lainnya atau potongan yang mungkin ada?';
+  }
+  if (/(gelombang|jadwal|testing|pengumuman|registrasi ulang)/i.test(q)) {
+    return 'Mau saya bantu jelaskan detail gelombang atau jadwalnya?';
+  }
+  return 'Mau saya jelaskan lagi bagian lain?';
+}
+
 function formatRagAnswer(answer, source, confidence = 'HIGH') {
   if (!answer || typeof answer !== 'string') return answer;
 
   const trimmed = answer.trim();
-  const hasGreeting = /^(halo|hai|selamat|terima kasih|permisi)/i.test(trimmed);
-  const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|apakah anda|mau .*info|mau .*tahu)\b/i.test(trimmed);
+  const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|mau .*info|mau .*tahu)\b/i.test(trimmed);
 
-  let output = '';
-  if (!hasGreeting) {
-    output += 'Halo! Saya bantu jawab ya.';
-  }
-  if (output) {
-    output += '\n\n';
-  }
-  output += trimmed;
-
+  let output = trimmed;
   if (!hasFollowUp) {
-    output += '\n\nMau saya jelaskan lagi bagian lain?';
+    output += `\n\n${chooseRagFollowUp(trimmed)}`;
   }
 
   return output.trim();

@@ -23,7 +23,13 @@ describe('ragEngine helpers', () => {
     expect(result).not.toContain('Follow-up:');
     expect(result).not.toMatch(/CONFIDENCE:\s*(HIGH|LOW)/i);
     expect(result).not.toMatch(/SOURCE_CHUNKS:/i);
-    expect(result).toContain('Mau saya jelaskan lagi bagian lain?');
+    expect(result).toContain('Mau saya jelaskan juga komponen biaya lainnya atau potongan yang mungkin ada?');
+  });
+
+  test('formatRagAnswer uses context-specific follow-up for scholarship answers', () => {
+    const { formatRagAnswer } = require('../src/engine/ragEngine');
+    const result = formatRagAnswer('Ada beberapa jenis beasiswa/potongan yang tersedia.', 'rag-test', 'HIGH');
+    expect(result).toContain('Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?');
   });
 });
 
