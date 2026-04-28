@@ -191,6 +191,7 @@ describe('ragEngine schedule overview guard', () => {
 
     const answer = String(res.answer || '');
     expect(answer).toMatch(/Potongan\s+DPP/i);
+    expect(answer).toMatch(/Double\s*\/\s*Dual\s*Degree/i);
     expect(answer).toMatch(/Gelombang\s+Khusus/i);
     expect(answer).toMatch(/Gelombang\s+I\b/i);
     expect(answer).toMatch(/Gelombang\s+II\b/i);

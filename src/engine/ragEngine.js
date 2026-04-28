@@ -1177,10 +1177,11 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   ];
 
   const lines = [];
-  lines.push('Potongan DPP (Dana Pendidikan Pokok):');
+  lines.push('Informasi Potongan DPP (Dana Pendidikan Pokok) untuk Program Double/Dual Degree');
+  lines.push('Potongan diberikan berdasarkan gelombang saat registrasi:');
   lines.push('');
   for (const it of dppDiscounts) {
-    lines.push(`- ${formatRupiahDot(it.amount)} jika Registrasi pada ${it.wave}`);
+    lines.push(`- ${it.wave}: ${formatRupiahDot(it.amount)}`);
   }
 
   return {
