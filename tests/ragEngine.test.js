@@ -74,6 +74,22 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).toMatch(/gelombang/i);
   });
 
+  test('hobby business signals: "tawar-menawar" maps to Bisnis Digital (handles "cocokan" typo)', async () => {
+    const res = await query('kalo anak saya suka tawar menawar cocokan masuk apa?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-major-recommendation');
+    expect(String(res.answer || '')).toMatch(/Bisnis\s+Digital/i);
+    expect(String(res.answer || '')).not.toMatch(/Sistem\s+Komputer/i);
+  });
+
+  test('unknown hobby does not default to SK (asks for concrete activity examples)', async () => {
+    const res = await query('anak saya suka memasak cocok jurusan apa?');
+    expect(res && res.success).toBe(true);
+    const ans = String(res.answer || '');
+    // Should not drift into a specific major like SK.
+    expect(ans).not.toMatch(/Sistem\s+Komputer/i);
+  });
+
   test('wave list question returns available waves (no wave guessing)', async () => {
     const res = await query('Ada gelombang berapa aja emangnya kak?');
     expect(res && res.success).toBe(true);

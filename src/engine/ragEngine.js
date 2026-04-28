@@ -550,32 +550,116 @@ function extractHobbyMappingTextFromIndex(indexForQuery) {
   if (!Array.isArray(idx) || idx.length === 0) return null;
 
   // Prefer explicit file name HOBY.pdf when present, else any hobby mapping file.
-  const groupByFileOrTraining = (items) => {
-    const by = new Map();
-    for (const it of items) {
-      if (!it || !it.chunk) continue;
-      const fname = it.filename ? String(it.filename).toLowerCase() : '';
-      const tid = it.trainingId ? String(it.trainingId) : '';
-      const key = fname ? `f:${fname}` : (tid ? `t:${tid}` : 'unknown');
-      if (!by.has(key)) by.set(key, []);
-      by.get(key).push(it);
-    }
-    const groups = Array.from(by.values());
-    groups.sort((a, b) => b.length - a.length);
-    return groups;
-  };
+  // Important: do NOT rely on chunk text containing the word "hobi" (OCR/content may omit it).
+  const hobbyNameRe = /\b(hobi|hoby)\b/i;
+  const strongHobbyContentRe = /\bhobi\s+(?:siswa\s+)?yang\s+memilih\b/i;
 
-  const hobbyFileRe = /\b(hobi|hoby)\b/i;
-  const hobbyItems = idx.filter(it => it && it.chunk && ((it.filename && hobbyFileRe.test(String(it.filename))) || hobbyFileRe.test(String(it.chunk))));
+  const hobbyItems = idx.filter((it) => {
+    if (!it || !it.chunk) return false;
+    const fname = it.filename ? String(it.filename) : '';
+    if (fname && hobbyNameRe.test(fname)) return true;
+    // Fallback: allow content signature if filename metadata is missing.
+    return strongHobbyContentRe.test(String(it.chunk));
+  });
+
   if (!hobbyItems || hobbyItems.length === 0) return null;
 
+  // First, narrow down to exact HOBY.pdf if present.
   const exactHobyPdf = hobbyItems.filter(it => it && it.filename && /\bhoby\.pdf\b/i.test(String(it.filename)));
-  const groups = groupByFileOrTraining(exactHobyPdf.length ? exactHobyPdf : hobbyItems);
-  if (!groups || groups.length === 0) return null;
+  const candidates = exactHobyPdf.length ? exactHobyPdf : hobbyItems;
 
-  const best = groups[0];
+  // Group by trainingId (preferred) so we rebuild the full uploaded document.
+  const byTraining = new Map();
+  for (const it of candidates) {
+    if (!it || !it.chunk) continue;
+    const tid = it.trainingId ? String(it.trainingId) : '';
+    const key = tid ? `t:${tid}` : `f:${it.filename ? String(it.filename).toLowerCase() : 'unknown'}`;
+    if (!byTraining.has(key)) byTraining.set(key, []);
+    byTraining.get(key).push(it);
+  }
+
+  const groups = Array.from(byTraining.values()).map((items) => {
+    let latest = 0;
+    for (const it of items) {
+      const ts = it && it.createdAt ? Date.parse(String(it.createdAt)) : 0;
+      if (Number.isFinite(ts) && ts > latest) latest = ts;
+    }
+    return { items, n: items.length, latest };
+  });
+
+  groups.sort((a, b) => (b.n - a.n) || (b.latest - a.latest));
+  if (groups.length === 0) return null;
+
+  const best = groups[0].items;
+  // Keep the original insertion order as much as possible; do not sort aggressively.
   const combined = best.map(it => String(it.chunk || '')).join('\n');
   return combined.trim() ? combined : null;
+}
+
+function scoreProgramsFromHobbyLines(hobbyText, questionText) {
+  const text = String(hobbyText || '').replace(/\r\n/g, '\n');
+  const qNorm = normalizeIndonesianQuestionText(questionText);
+  const qTokens = tokenizeForRelevanceGuard(qNorm);
+  if (!text.trim() || qTokens.length === 0) return null;
+
+  const programs = [
+    { key: 'bd', label: 'Bisnis Digital', names: ['bisnis digital', 'bd'] },
+    { key: 'si', label: 'Sistem Informasi', names: ['sistem informasi', 'si'] },
+    { key: 'ti', label: 'Teknologi Informasi', names: ['teknologi informasi', 'ti'] },
+    { key: 'sk', label: 'Sistem Komputer', names: ['sistem komputer', 'sk'] }
+  ];
+
+  const scores = new Map(programs.map(p => [p.key, 0]));
+  const evidences = new Map(programs.map(p => [p.key, []]));
+
+  const lines = text
+    .split('\n')
+    .map(s => String(s || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  for (const lineRaw of lines) {
+    const line = normalizeIndonesianQuestionText(lineRaw);
+    if (!line) continue;
+
+    // Avoid table headers like "BD SI TI SK" (too little signal)
+    const abbrevHits = [' bd ', ' si ', ' ti ', ' sk '].filter(a => (` ${line} `).includes(a)).length;
+    if (abbrevHits >= 3 && line.length < 40) continue;
+
+    const matchedPrograms = programs.filter(p => p.names.some(nm => (` ${line} `).includes(` ${nm} `) || line.includes(nm)));
+    if (matchedPrograms.length === 0) continue;
+
+    // Compute token overlap between question and this line.
+    let hit = 0;
+    for (const t of qTokens) if (t && line.includes(t)) hit += 1;
+    if (hit <= 0) continue;
+
+    const cov = hit / Math.max(3, qTokens.length);
+    const minCov = parseFloat(process.env.RAG_HOBY_LINE_MIN_COVERAGE || '0.18');
+    if (!(cov >= minCov)) continue;
+
+    for (const p of matchedPrograms) {
+      scores.set(p.key, (scores.get(p.key) || 0) + cov);
+      const evList = evidences.get(p.key) || [];
+      if (evList.length < 6) evList.push(lineRaw);
+      evidences.set(p.key, evList);
+    }
+  }
+
+  const ranked = programs
+    .map(p => ({ p, score: scores.get(p.key) || 0, ev: evidences.get(p.key) || [] }))
+    .sort((a, b) => b.score - a.score);
+
+  const best = ranked[0];
+  const second = ranked[1];
+  const margin = parseFloat(process.env.RAG_HOBY_LINE_MIN_MARGIN || '0.08');
+  const minScore = parseFloat(process.env.RAG_HOBY_LINE_MIN_SCORE || '0.22');
+  if (!best || best.score < minScore) return null;
+  if (second && (best.score - second.score) < margin) return null;
+
+  const ev = best.ev
+    .map(s => String(s || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  return { key: best.p.key, label: best.p.label, evidence: ev.slice(0, 3) };
 }
 
 function splitHobbyTextIntoProgramBlocks(text) {
@@ -683,16 +767,16 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   const asksWhichMajor =
     (
       /(jurusan|prodi|program\s+studi)/i.test(qLower) &&
-      (/(cocok|cocoknya|masuk|ambil|pilih|rekomendasi|saran)/i.test(qLower) || /(jurusan|prodi|program\s+studi)[\s\S]{0,50}\bapa\b/i.test(qLower))
+      (/(cocok|cocoknya|cocokan|cocokin|masuk|ambil|pilih|rekomendasi|saran)/i.test(qLower) || /(jurusan|prodi|program\s+studi)[\s\S]{0,50}\bapa\b/i.test(qLower))
     )
     // More natural WhatsApp variants: "aku suka X cocok kuliah apa"
     || (
       /(hobi|suka|minat|senang|gemar)/i.test(qLower) &&
-      /\b(cocok|rekomendasi|saran)\b[\s\S]{0,40}\b(kuliah|jurusan|prodi|masuk|ambil)\b/i.test(qLower)
+      /(cocok|cocoknya|cocokan|cocokin|rekomendasi|saran)[\s\S]{0,40}\b(kuliah|jurusan|prodi|masuk|ambil)\b/i.test(qLower)
     )
     || (
       /(hobi|suka|minat|senang|gemar)/i.test(qLower) &&
-      /\b(cocok)\b[\s\S]{0,25}\bapa\b/i.test(qLower)
+      /(cocok|cocoknya|cocokan|cocokin)[\s\S]{0,25}\bapa\b/i.test(qLower)
     );
 
   const aboutContentCreation =
@@ -711,7 +795,7 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   // Strong heuristic: if user mentions marketing/pemasaran or content creation,
   // prefer Bisnis Digital (BD). If user explicitly mentions data analysis / data science,
   // prefer Sistem Informasi (SI) or Teknologi Informasi (TI) depending on technical phrasing.
-  const marketingSignals = /(pemasaran|marketing|pemasaran\s+digital|monetisasi|social\s*media|sosmed|instagram|tiktok|konten|content|analisis\s+pasar|riset\s+pasar|market\s+research|tren\s+pasar)/i;
+  const marketingSignals = /(pemasaran|marketing|pemasaran\s+digital|monetisasi|social\s*media|sosmed|instagram|tiktok|konten|content|analisis\s+pasar|riset\s+pasar|market\s+research|tren\s+pasar|reseller|dropship|dropshipper|jualan|jual\s*beli|tawar\s*menawar|nego|negosiasi|wirausaha|entrepreneur|bisnis|marketplace|olshop)/i;
   const dataSignals = /(analisis\s+data|data\s+science|data\s+anal)/i;
 
   if (aboutContentCreation && marketingSignals.test(qLower)) {
@@ -719,6 +803,16 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
       answer:
         'Prodi yang paling cocok untuk hobi tersebut adalah Bisnis Digital (BD).\n\n' +
         'Alasan: hobi berkaitan dengan pemasaran digital, pembuatan konten, dan pemahaman perilaku pasar — kompetensi yang lebih ditekankan di Bisnis Digital.',
+      source: 'rag-major-recommendation'
+    };
+  }
+
+  // Heuristic: reseller/nego/jual-beli usually aligns to Bisnis Digital
+  if (/\b(reseller|dropship|dropshipper|tawar\s*menawar|nego|negosiasi|jualan|jual\s*beli|marketplace|olshop|wirausaha|entrepreneur)\b/i.test(qLower)) {
+    return {
+      answer:
+        'Prodi yang paling cocok untuk hobi tersebut adalah Bisnis Digital (BD).\n\n' +
+        'Alasan: aktivitas reseller/berjualan/negosiasi erat dengan strategi pemasaran, pemahaman pasar, dan pengelolaan bisnis digital.',
       source: 'rag-major-recommendation'
     };
   }
@@ -755,22 +849,55 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   // If we have a training file that maps hobbies to programs (hobi-sesuai-program-studi),
   // prefer to consult it and pick the strongest matching program.
   try {
-    // New approach: use the hobby-mapping document but split it per-prodi,
-    // then match the user's hobby question semantically to each prodi block.
+    // New approach: use the hobby-mapping document, split per-prodi, then match.
+    // Prefer lexical match first (robust even when embeddings are mocked), then semantic.
     const hobbyText = extractHobbyMappingTextFromIndex(indexForQuery);
     if (hobbyText) {
       const blocks = splitHobbyTextIntoProgramBlocks(hobbyText);
       if (blocks && blocks.length > 0) {
+        // If the doc isn't split-able (table-style OCR), try line-based scoring.
+        if (blocks.length === 1 && !blocks[0].label) {
+          const scored = scoreProgramsFromHobbyLines(hobbyText, qLower || q);
+          if (scored && scored.label) {
+            const evText = (Array.isArray(scored.evidence) && scored.evidence.length)
+              ? `\n\nContoh yang sejalan: ${scored.evidence.join('; ')}.`
+              : '';
+            return {
+              answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${scored.label}.\n\nAlasan: aktivitas yang kakak sebutkan paling selaras dengan profil minat pada ${scored.label}.${evText}`,
+              source: 'rag-major-recommendation-hoby-doc-lines'
+            };
+          }
+        }
+
+        const labeled = blocks.filter(b => b && b.label && b.text);
+        const tokens = tokenizeForRelevanceGuard(qLower || q);
+        if (labeled.length > 0 && tokens.length > 0) {
+          const lexScored = labeled.map(b => ({ b, cov: keywordCoverage(tokens, b.text) }));
+          lexScored.sort((a, b) => b.cov - a.cov);
+          const bestLex = lexScored[0];
+          const secondLex = lexScored[1];
+          const minCov = parseFloat(process.env.RAG_HOBY_DOC_MIN_COVERAGE || '0.22');
+          const margin = 0.08;
+          if (bestLex && bestLex.cov >= minCov && (!secondLex || (bestLex.cov - secondLex.cov) >= margin)) {
+            const ev = pickEvidenceLines(bestLex.b.text, qLower || q);
+            const evText = ev.length ? `\n\nContoh yang sejalan: ${ev.slice(0, 3).join('; ')}.` : '';
+            return {
+              answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${bestLex.b.label}.\n\nAlasan: hobi yang kakak sebutkan paling selaras dengan profil minat pada ${bestLex.b.label}.${evText}`,
+              source: 'rag-major-recommendation-hoby-doc-lex'
+            };
+          }
+        }
+
         const qEmb = await computeEmbedding(qLower || q);
-        const scored = [];
-        for (const b of blocks) {
+        const semScored = [];
+        for (const b of labeled.length ? labeled : blocks) {
           if (!b || !b.text) continue;
           const emb = await computeEmbedding(b.text);
-          scored.push({ b, score: cosineSimilarity(qEmb, emb) });
+          semScored.push({ b, score: cosineSimilarity(qEmb, emb) });
         }
-        scored.sort((a, b) => b.score - a.score);
+        semScored.sort((a, b) => b.score - a.score);
 
-        const best = scored[0];
+        const best = semScored[0];
         const minHobbyDoc = parseFloat(process.env.RAG_HOBY_DOC_MIN || '0.42');
         if (best && best.score >= minHobbyDoc && best.b && best.b.label) {
           const ev = pickEvidenceLines(best.b.text, qLower || q);
@@ -786,135 +913,13 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
     logger.warn({ err: e && e.message }, '[RAG] Hobby-file matching failed');
   }
 
-  // Fallback: if no dedicated hobby-file mapping, scan full index for indicator phrases
-  try {
-    const fullIndexAll = loadIndex();
-    if (Array.isArray(fullIndexAll) && fullIndexAll.length > 0) {
-      const aggAll = fullIndexAll.map(it => String(it.chunk || '')).join('\n').toLowerCase();
-      if (aggAll) {
-        const programsAll = [
-          { key: 'bd', label: 'Bisnis Digital', indicators: ['bisnis digital', 'digital marketing', 'analisis pasar', 'pemasaran digital', 'e-commerce', 'monetisasi'] },
-          { key: 'si', label: 'Sistem Informasi', indicators: ['sistem informasi', 'analisis data', 'dashboard', 'basis data', 'analisis bisnis'] },
-          { key: 'ti', label: 'Teknologi Informasi', indicators: ['teknologi informasi', 'pemrograman', 'machine learning', 'data engineering', 'software'] },
-          { key: 'sk', label: 'Sistem Komputer', indicators: ['sistem komputer', 'embedded', 'mikrokontroler', 'perangkat keras', 'iot', 'merakit', 'komputer', 'pc'] }
-        ];
-
-        const scoresAll = programsAll.map(p => ({ p, score: 0 }));
-        const qTokens = (qLower.match(/\b[\p{L}0-9]{4,}\b/gu) || []).map(t => t.toLowerCase());
-        for (const s of scoresAll) {
-          for (const ind of s.p.indicators) {
-            if (aggAll.includes(ind)) {
-              if (qLower.includes(ind)) s.score += 4;
-              else s.score += 1;
-            }
-          }
-          for (const tk of qTokens) {
-            if (aggAll.includes(tk)) s.score += 0.25;
-          }
-        }
-        scoresAll.sort((a, b) => b.score - a.score);
-        if (scoresAll[0] && scoresAll[0].score > 1 && (scoresAll[0].score - (scoresAll[1] ? scoresAll[1].score : 0) >= 0.5)) {
-          const best = scoresAll[0].p;
-          const reasons = {
-            bd: 'hobi terkait pemasaran digital, analisis pasar, atau pembuatan konten — cocok dengan kompetensi Bisnis Digital.',
-            si: 'hobi terkait pengolahan data, pembuatan dashboard, dan analisis bisnis — cocok dengan Sistem Informasi.',
-            ti: 'hobi terkait pemrograman, infrastruktur, atau machine learning — cocok dengan Teknologi Informasi.',
-            sk: 'hobi terkait perangkat keras, embedded, atau IoT — cocok dengan Sistem Komputer.'
-          };
-          const reason = reasons[best.key] || '';
-          return {
-            answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${best.label} (${best.key.toUpperCase()}).\n\nAlasan: ${reason}`,
-            source: 'rag-major-recommendation-index-fallback'
-          };
-        }
-      }
-    }
-  } catch (e) {
-    logger.warn({ err: e && e.message }, '[RAG] Hobby-index fallback failed');
-  }
-
-  // Dynamic semantic matching: build centroids per-prodi from index embeddings
-  try {
-    const idx = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
-    const programDefs = [
-      { key: 'bd', label: 'Bisnis Digital', re: /\b(bd|bisnis\s+digital)\b/i },
-      { key: 'si', label: 'Sistem Informasi', re: /\b(si|sistem\s+informasi)\b/i },
-      { key: 'ti', label: 'Teknologi Informasi', re: /\b(ti|teknologi\s+informasi)\b/i },
-      { key: 'sk', label: 'Sistem Komputer', re: /\b(sk|sistem\s+komputer)\b/i }
-    ];
-
-    const centroids = [];
-    for (const pd of programDefs) {
-      const chunks = idx.filter(it => it && it.chunk && (pd.re.test(it.chunk) || (it.filename && pd.re.test(String(it.filename)))));
-      if (!chunks || chunks.length === 0) continue;
-      const firstEmb = chunks.find(c => Array.isArray(c.embedding) && c.embedding.length > 0);
-      const dim = firstEmb ? firstEmb.embedding.length : 0;
-      if (!dim) continue;
-      const sum = new Array(dim).fill(0);
-      let count = 0;
-      for (const c of chunks) {
-        let emb = Array.isArray(c.embedding) && c.embedding.length === dim ? c.embedding : null;
-        if (!emb) {
-          try { emb = await computeEmbedding(String(c.chunk || '')); } catch (err) { emb = null; }
-        }
-        if (!emb || !Array.isArray(emb) || emb.length !== dim) continue;
-        for (let i = 0; i < dim; i++) sum[i] += emb[i];
-        count++;
-      }
-      if (count === 0) continue;
-      const centroid = sum.map(v => v / count);
-      centroids.push({ key: pd.key, label: pd.label, centroid, chunks });
-    }
-
-    if (centroids.length > 0) {
-      const qEmb = await computeEmbedding(qLower || q);
-      const scoresC = centroids.map(c => ({ c, score: cosineSimilarity(qEmb, c.centroid) }));
-      scoresC.sort((a, b) => b.score - a.score);
-      const best = scoresC[0];
-      const minMatch = parseFloat(process.env.RAG_MAJOR_MATCH_MIN || '0.45');
-      if (best && best.score >= minMatch) {
-        // supporting evidence: pick top chunks from that program
-        const supporting = best.c.chunks
-          .map(ch => ({ ch, score: Array.isArray(ch.embedding) ? cosineSimilarity(qEmb, ch.embedding) : 0 }))
-          .sort((a, b) => b.score - a.score)
-          .slice(0, 2);
-
-        const evidence = supporting.map(s => {
-          const txt = String(s.ch.chunk || '');
-          const snippet = txt.replace(/\s+/g, ' ').trim();
-          return snippet.length > 160 ? snippet.slice(0, 160) + '…' : snippet;
-        });
-
-        const reason = `Kecocokan semantik terhadap ${best.c.label} (skor ${best.score.toFixed(2)}) berdasarkan isi materi.`;
-        const answer = `Prodi yang paling cocok untuk hobi tersebut adalah ${best.c.label}.\n\nAlasan: ${reason}\nBukti: ${evidence.join(' | ')}`;
-        return { answer, source: 'rag-major-recommendation-centroid' };
-      }
-    }
-  } catch (err) {
-    logger.warn({ err: err && err.message }, '[RAG] Hobby-centroid matching failed');
-  }
-
-  const lines = [];
-  if (aboutMarketAnalysis && !aboutContentCreation) {
-    lines.push('Kalau kakak suka analisis pasar atau riset pasar online, prodi yang relevan biasanya:');
-    lines.push('');
-    lines.push('- Bisnis Digital (BD): fokus pada strategi pasar digital, riset pasar online, pemasaran digital, monetisasi konten. Cocok jika lebih ke sisi pemasaran/insight pasar.');
-    lines.push('- Sistem Informasi (SI): cocok jika kakak lebih suka analisis data, membangun dashboard, pengolahan data, dan pengambilan keputusan berbasis data.');
-    lines.push('- Teknologi Informasi (TI): jika fokus ke aspek teknis/data engineering atau machine learning untuk analisis yang lebih mendalam.');
-    lines.push('');
-    lines.push('Kakak lebih condong ke pemasaran/insight pasar (BD) atau analisis data/teknis (SI/TI)? Balas: BD / SI / TI.');
-  } else {
-    lines.push('Kalau kakak suka bikin konten (mis. Instagram), yang paling nyambung biasanya:');
-    lines.push('');
-    lines.push('- BD (Bisnis Digital): konten, branding, social media, digital marketing');
-    lines.push('- SI/TI: kalau lebih ke bikin aplikasi/website & sisi teknisnya');
-    lines.push('- SK: kalau lebih suka hardware, jaringan, IoT');
-    lines.push('');
-    lines.push('Kakak lebih condong yang mana? Balas: BD / SI / TI / SK.');
-  }
-
+  // If we got here, we can't confidently pick a major from signals or the hobby mapping.
+  // Avoid throwing this to the generic/LLM layer (it can drift to the wrong major).
+  // Ask for 1–2 concrete activity examples so we can match reliably.
   return {
-    answer: lines.join('\n').trim(),
+    answer:
+      'Biar aku bisa cocokin jurusan yang paling pas, hobinya lebih sering ngapain ya? ' +
+      'Cukup balas 2–3 contoh aktivitas spesifik (mis. "jualan online", "edit video", "ngoding", "analisis data", "merakit elektronik").',
     source: 'rag-major-recommendation'
   };
 }
