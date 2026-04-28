@@ -1684,6 +1684,45 @@ function chooseRagFollowUp(question, answer) {
   return 'Mau saya jelaskan lagi bagian lain?';
 }
 
+function getRagStyle() {
+  const toneRaw = (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || '').toString().trim().toLowerCase();
+  const enableFriendlyTone = ['casual', 'santai', 'friendly'].includes(toneRaw);
+  const formalTone = ['formal', 'resmi', 'baku'].includes(toneRaw);
+
+  if (formalTone && !enableFriendlyTone) {
+    return 'FORMAL';
+  } else if (enableFriendlyTone) {
+    return 'SANTAI';
+  } else {
+    return 'SEMI';
+  }
+}
+
+function extractHintsFromChunks(retrievedDocs) {
+  if (!Array.isArray(retrievedDocs)) return '';
+
+  const hints = new Set();
+  const hintKeywords = {
+    biaya: /\b(biaya|uang|dpp|spp|ukt|potongan|diskon|beasiswa|uang kuliah)\b/i,
+    jadwal: /\b(jadwal|tanggal|waktu|kapan|deadline|pengumuman|registrasi|testing|ujian)\b/i,
+    beasiswa: /\b(beasiswa|potongan|diskon|prestasi|akademik|non-akademik|bidikmisi)\b/i,
+    prodi: /\b(prodi|program studi|jurusan|fakultas|departemen)\b/i,
+    syarat: /\b(syarat|persyaratan|kelulusan|nilai|ipk|ijazah|transkrip)\b/i,
+    fasilitas: /\b(fasilitas|asrama|perpustakaan|laboratorium|wifi|kantin)\b/i
+  };
+
+  for (const doc of retrievedDocs) {
+    const text = (doc && typeof doc.chunk === 'string') ? doc.chunk : '';
+    for (const [hint, regex] of Object.entries(hintKeywords)) {
+      if (regex.test(text)) {
+        hints.add(hint);
+      }
+    }
+  }
+
+  return Array.from(hints).join(',');
+}
+
 function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   if (!answer || typeof answer !== 'string') return answer;
 
@@ -4127,7 +4166,9 @@ async function query(question, topK = 3, options = null) {
     const ragTimeoutMsRaw = parseInt(process.env.OPENAI_RAG_TIMEOUT_MS || process.env.OPENAI_TIMEOUT_MS || '20000', 10);
     const ragTimeoutMs = (Number.isFinite(ragTimeoutMsRaw) && ragTimeoutMsRaw > 0) ? ragTimeoutMsRaw : 20000;
     const aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, ragModel, { timeoutMs: ragTimeoutMs });
-    const aiResult = await aiEngine.getRagAnswer(questionForAnswer, context);
+    const assistHints = extractHintsFromChunks(top);
+    const ragStyle = getRagStyle();
+    const aiResult = await aiEngine.getRagAnswer(questionForAnswer, context, ragStyle, assistHints);
 
     // If the AI call failed, try lexical fallback as a last resort before giving up
     if (!aiResult || aiResult.success === false) {
@@ -4245,4 +4286,4 @@ function getIndexPath() {
   return INDEX_PATH;
 }
 
-module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage, formatRagAnswer, removeTrainingFromIndex, getIndexPath };
+module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage, formatRagAnswer, removeTrainingFromIndex, getIndexPath, extractHintsFromChunks, getRagStyle };

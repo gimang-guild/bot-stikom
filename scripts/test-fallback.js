@@ -7,7 +7,7 @@ require('dotenv').config({ path: '.env.production' });
     const engine = new AIReplyEngine('dummy-key-for-test');
 
     const question = 'Saya Prodi Sistem Informasi, kapan saya mulai kuliah semester genap tahun akademik 2025/2026?';
-    const result = await engine.getRagAnswer(question, '');
+    const result = await engine.getRagAnswer(question, '', 'SEMI', '');
 
     console.log('=== Fallback test result ===');
     console.log(result.reply);
