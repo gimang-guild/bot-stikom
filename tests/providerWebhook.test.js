@@ -360,8 +360,8 @@ describe('Provider webhook', () => {
     expect(res.body.source).toBe('fallback');
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n').toLowerCase();
-    expect(sentText).toMatch(/ulang|kirim ulang|tulis ulang/);
-    expect(sentText).toMatch(/admin/);
+    expect(sentText).toMatch(/tulis|tuliskan|spesifik/);
+    expect(sentText).toMatch(/hubungi\s+admin|\badmin\b/);
   });
 
   test('outbound image marker ([[image:...]]) triggers sendImage + sends remaining text', async () => {
@@ -1471,6 +1471,59 @@ describe('Provider webhook', () => {
     const s2 = sessionStore.get(chatId);
     expect(s2).toBeTruthy();
     expect(s2.data && s2.data.pendingAdmissionApplicantType).toBeUndefined();
+  });
+
+  test('hobby clarification follow-up: short activity reply is treated as continuation (no generic fallback)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-hobby-followup';
+
+    const rag = require('../src/engine/ragEngine');
+    const clarifyPrompt =
+      'Biar aku bisa cocokin jurusan yang paling pas, hobinya lebih sering ngapain ya? ' +
+      'Cukup balas 2–3 contoh aktivitas spesifik (mis. "jualan online", "edit video", "ngoding", "analisis data", "merakit elektronik").';
+
+    // 1) First message returns the clarification prompt.
+    rag.query.mockResolvedValueOnce({ success: true, answer: clarifyPrompt, source: 'rag-major-recommendation', contexts: [] });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Anak saya suka hobi random, cocok jurusan apa ya?' })
+      .expect(200);
+
+    const s1 = sessionStore.get(chatId);
+    expect(s1).toBeTruthy();
+    expect(s1.data && s1.data.pendingHobbyExamples).toBeTruthy();
+
+    // 2) User replies with a short activity-only message (no question mark).
+    provider.sendMessage.mockClear();
+    rag.query.mockClear();
+
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Yang paling cocok: Sistem Komputer. Alasannya: banyak aktivitasnya nyambung ke perangkat/robotik.',
+      source: 'rag-major-recommendation',
+      contexts: []
+    });
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'membuat robot' })
+      .expect(200);
+
+    expect(rag.query).toHaveBeenCalled();
+    const calledQ = String((rag.query.mock.calls[0] && rag.query.mock.calls[0][0]) || '');
+    expect(calledQ).toMatch(/Hobi\/aktivitas\s*:\s*membuat\s+robot/i);
+    expect(calledQ).toMatch(/jurusan|prodi|program\s+studi/i);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Sistem\s+Komputer/i);
+    expect(sentText).not.toMatch(/belum\s+bisa\s+jawab/i);
+
+    const s2 = sessionStore.get(chatId);
+    expect(s2).toBeTruthy();
+    expect(s2.data && s2.data.pendingHobbyExamples).toBeUndefined();
   });
 
   test('schedule shorthand: "jadwal lengkapnya 2 a" is answered deterministically (Gelombang II A)', async () => {

@@ -786,7 +786,7 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   const aboutMarketAnalysis = /(analisis\s+pasar|riset\s+pasar|market\s+research|analisis\s+data|data\s+analis|data\s+science|business\s+analytics)/i.test(qLower);
 
   // Additional: hardware / merakit -> Sistem Komputer
-  const aboutHardware = /(merakit|rakit|komputer\b|pc\b|hardware|perangkat\s+keras|embedded|iot|mikrokontroler)/i.test(qLower);
+  const aboutHardware = /(merakit|rakit|komputer\b|pc\b|hardware|perangkat\s+keras|embedded|iot|mikrokontroler|robot|robotik|robotics)/i.test(qLower);
 
   // For hobby→prodi questions, we want to handle random hobbies too (not only content/market/hardware).
   // Keep the specific heuristics below, but don't block the more general hobby-doc matching.

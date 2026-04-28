@@ -172,6 +172,16 @@ module.exports = function (provider) {
   function autoToneOutboundText(input) {
     const raw = String(input || '');
     if (!raw.trim()) return raw;
+
+    // Some copy must be delivered verbatim (e.g., brand-approved templates).
+    // If BOT_AUTO_TONE is enabled, word-level replacements (Saya->aku, Anda->kamu)
+    // would change these messages.
+    const rawNorm = raw.replace(/\s+/g, ' ').trim().toLowerCase();
+    const shouldBypassAutoTone =
+      rawNorm.includes('tunggu sebentar ya, saya sedang mencari informasi yang tepat untuk anda') ||
+      /\[\s*💬\s*hubungi\s+admin\s*\]/i.test(raw);
+
+    if (shouldBypassAutoTone) return raw;
     if (!isAutoToneEnabled()) return raw;
 
     let out = raw.replace(/\r\n/g, '\n');
@@ -212,10 +222,7 @@ module.exports = function (provider) {
   }
 
   function buildFriendlyProcessingMessage() {
-    const tone = getBotToneConfig();
-    const open = tone.opening || 'Siap! Aku bantu ya 👍';
-    // Keep it short; avoid extra emojis to keep WhatsApp tidy.
-    return `${open}\nAku cek dulu ya, jawabannya nyusul sebentar.`.trim();
+    return 'Tunggu sebentar ya, saya sedang mencari informasi yang tepat untuk Anda ⏳';
   }
 
   function buildHandoverOfferMessage() {
@@ -3664,6 +3671,20 @@ module.exports = function (provider) {
     if (/misalnya\s*[:]?\s*.*\b(i{1,3}|iv|v|vi|vii|viii|ix|x|xi|xii|[1-9]|1[0-2])\s*[a-c]?\b/i.test(raw)) return true;
 
     return false;
+  }
+
+  function answerAsksHobbyActivityExamples(answerText) {
+    const raw = String(answerText || '').trim();
+    if (!raw) return false;
+    const t = raw.toLowerCase();
+
+    // We only set this flag for our own hobby→jurusan clarification prompt.
+    const mentionsJurusan = /\b(jurusan|prodi|program\s+studi)\b/i.test(t);
+    const mentionsAktivitas = /\baktivitas\b/i.test(t) || /\bngapain\b/i.test(t);
+    const asksExampleCount = /\b(2\s*[–\-]\s*3|2\s*sampai\s*3|dua\s*sampai\s*tiga)\b/i.test(t);
+    const mentionsContoh = /\bcontoh\b/i.test(t);
+
+    return mentionsJurusan && mentionsAktivitas && (asksExampleCount || mentionsContoh);
   }
 
   function looksLikeScheduleWaveSelectionReply(text) {
@@ -9104,6 +9125,31 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const isUltraShort = trimmed.length <= 24;
           const isReferential = /\b(itu|yang\s+tadi|yang\s+sebelumnya|lanjut|lanjutkan|terus|trus|detail|rincian)\b/i.test(trimmed);
 
+          // Special: if the bot just asked for 2–3 hobby/activity examples,
+          // treat the user's short activity reply (e.g. "membuat robot") as a continuation.
+          // Without this, the reply can miss RAG rules and fall back to the generic "belum bisa jawab".
+          try {
+            const pending = sessionData && sessionData.pendingHobbyExamples ? sessionData.pendingHobbyExamples : null;
+            const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
+            const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime())
+              ? ((now - pendingTs) / (1000 * 60)) <= 30
+              : false;
+
+            const shortActivityOnly = trimmed.length <= 80 &&
+              !/\b(jurusan|prodi|program\s+studi|cocok|cocoknya|cocokan|kuliah|masuk|ambil|rekomendasi|saran)\b/i.test(trimmed) &&
+              !isShortAffirmation(trimmed) &&
+              !isShortNegation(trimmed);
+
+            if (!ragOptions && pendingFresh && shortActivityOnly) {
+              const activity = trimmed;
+              const explicitQ = `Hobi/aktivitas: ${activity}\nPertanyaan: jurusan/prodi apa yang paling cocok (BD/SI/TI/SK)?`;
+              ragQuestion = explicitQ;
+              ragOptions = { answerQuestion: explicitQ, minScore: 0 };
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Hobby follow-up rewrite failed');
+          }
+
           if (isUltraShort && isShortComputeRequest(trimmed)) {
             const ctx = await getConversationContext(chatId);
             const computed = computeInitialEntryTotalFromLastBot(ctx.lastBot);
@@ -9447,6 +9493,23 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           await sendBotMessage(chatId, maybeAppendCostDetailOffer(text, ragResult.answer));
 
+          // If we just asked the user for 2–3 hobby/activity examples, remember it briefly
+          // so short replies like "membuat robot" are treated as continuations.
+          try {
+            if (answerAsksHobbyActivityExamples(ragResult.answer)) {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingHobbyExamples: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingHobbyExamples');
+          }
+
           // If the answer is a wave clarification prompt (e.g. "Anda ingin informasi apa untuk gelombang 2 B?"),
           // persist the wave so follow-ups like "jadwal pendaftaran" won't ask wave again.
           try {
@@ -9523,6 +9586,23 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
           } catch (e) {
             logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint from RAG answer');
+          }
+
+          // Clear hobby example pending flag once we produce a real (non-clarification) answer.
+          try {
+            if (sessionData && sessionData.pendingHobbyExamples && !answerAsksHobbyActivityExamples(ragResult.answer)) {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData };
+              delete newData.pendingHobbyExamples;
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pendingHobbyExamples');
           }
 
           return res.send({ ok: true, ragUsed: true });
@@ -9642,46 +9722,46 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // Fallback jika tidak ada data training atau RAG tidak menemukan jawaban
     const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
-    const tone = getBotToneConfig();
-    const shippedFormalRepeatHint = 'Boleh tolong ulangi pertanyaannya dengan sedikit lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)';
-    const shippedFormalAdminHint = 'Kalau mau dibantu admin/human agent, balas: ADMIN.';
-    const shippedFormalFallback = (
-      'Maaf kak, saya belum bisa menjawab pertanyaan itu.\n' +
-      shippedFormalRepeatHint + '\n' +
-      shippedFormalAdminHint
+    const shippedFallback = (
+      'Maaf, saya belum dapat menemukan jawaban yang tepat untuk pertanyaan tersebut 🙏\n\n' +
+      'Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan\n' +
+      'dengan lebih spesifik, misalnya:\n' +
+      '  - Nama program studi yang dimaksud\n' +
+      '  - Gelombang pendaftaran\n' +
+      '  - Topik yang ingin diketahui\n\n' +
+      'Atau jika ingin langsung berbicara dengan tim kami, di bawah ini 👇\n\n' +
+      '[ 💬 Hubungi Admin ]'
     );
-
-    const repeatHint = tone.enabled
-      ? 'Boleh tulis ulang pertanyaannya agak lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)'
-      : shippedFormalRepeatHint;
-    const adminHint = tone.enabled
-      ? 'Kalau mau, aku sambungkan ke admin/human agent, balas: ADMIN.'
-      : shippedFormalAdminHint;
-
-    const defaultFallback = tone.enabled
-      ? (
-        'Maaf ya, aku belum bisa jawab pertanyaan itu.\n' +
-        repeatHint + '\n' +
-        adminHint
-      )
-      : shippedFormalFallback;
 
     const baseFallback = (fallback && fallback.value) ? String(fallback.value || '').trim() : '';
     const baseNorm = baseFallback.replace(/\s+/g, ' ').trim();
-    const formalNorm = shippedFormalFallback.replace(/\s+/g, ' ').trim();
-    const shouldOverrideDefault = tone.enabled && baseNorm && baseNorm === formalNorm;
 
-    let out = (tone.enabled && (!baseFallback || shouldOverrideDefault))
-      ? defaultFallback
-      : (baseFallback || shippedFormalFallback);
+    // Backward compatibility: if the operator stored the legacy shipped fallback in DB,
+    // auto-upgrade to the new approved template.
+    const legacyFormalFallback = (
+      'Maaf kak, saya belum bisa menjawab pertanyaan itu.\n' +
+      'Boleh tolong ulangi pertanyaannya dengan sedikit lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)\n' +
+      'Kalau mau dibantu admin/human agent, balas: ADMIN.'
+    );
+    const legacyCasualFallback = (
+      'Maaf ya, aku belum bisa jawab pertanyaan itu.\n' +
+      'Boleh tulis ulang pertanyaannya agak lebih detail? (mis. sebutkan prodi, gelombang, atau topik yang dimaksud)\n' +
+      'Kalau mau, aku sambungkan ke admin/human agent, balas: ADMIN.'
+    );
+    const legacyNorms = [legacyFormalFallback, legacyCasualFallback]
+      .map((s) => String(s || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    const shouldUpgradeLegacy = baseNorm && legacyNorms.includes(baseNorm);
 
-    // Ensure recovery instruction is always present.
+    let out = (!baseFallback || shouldUpgradeLegacy) ? shippedFallback : baseFallback;
+
+    // Ensure guidance is always present (avoid DB-configured fallbacks that omit it).
     const outLower = out.toLowerCase();
-    if (!/(ulang|kirim\s+ulang|tulis\s+ulang)/i.test(outLower)) {
-      out = out.trim() + '\n\n' + repeatHint;
+    if (!/(tulis|tuliskan|lebih\s+spesifik|spesifik)/i.test(outLower)) {
+      out = out.trim() + '\n\n' + 'Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan dengan lebih spesifik.';
     }
     if (!/\badmin\b/i.test(outLower)) {
-      out = out.trim() + '\n' + adminHint;
+      out = out.trim() + '\n\n' + '[ 💬 Hubungi Admin ]';
     }
 
     await sendBotMessage(chatId, out);
