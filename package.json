@@ -22,7 +22,7 @@
     "prisma:generate": "prisma generate",
     "db:check:prod": "node scripts/checkDb.js --prod",
     "telegram:webhook": "node scripts/telegramWebhook.js",
-    "postinstall": "npx prisma generate",
+    "postinstall": "node scripts/postinstall.js",
     "generate:secrets": "node src/scripts/generateSecrets.js",
     "create:dummy-rbac-users": "node scripts/createDummyRbacUsers.js",
     "test": "jest"
@@ -61,6 +61,7 @@
   "devDependencies": {
     "@tailwindcss/cli": "^4.2.2",
     "jest": "^29.7.0",
+    "patch-package": "^8.0.0",
     "supertest": "^6.3.4",
     "tailwindcss": "^4.2.2"
   }
