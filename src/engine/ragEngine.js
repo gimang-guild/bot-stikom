@@ -1651,21 +1651,40 @@ function cleanAnswerLanguage(answer) {
   return cleaned.trim();
 }
 
-function chooseRagFollowUp(answer) {
-  const q = String(answer || '').toLowerCase();
+function chooseRagFollowUp(question, answer) {
+  const q = String(question || '').toLowerCase();
+  const a = String(answer || '').toLowerCase();
+
+  // Jika pertanyaan tentang beasiswa
   if (/(beasiswa|prestasi|ranking|potongan|dpp|kip|1k1s)/i.test(q)) {
     return 'Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?';
   }
+
+  // Jika pertanyaan tentang biaya
   if (/(biaya|spp|ukt|dpp|pembayaran|pendaftaran)/i.test(q)) {
     return 'Mau saya jelaskan juga komponen biaya lainnya atau potongan yang mungkin ada?';
   }
+
+  // Jika pertanyaan tentang jadwal/gelombang
   if (/(gelombang|jadwal|testing|pengumuman|registrasi ulang)/i.test(q)) {
     return 'Mau saya bantu jelaskan detail gelombang atau jadwalnya?';
   }
+
+  // Fallback berdasarkan jawaban
+  if (/(beasiswa|prestasi|ranking|potongan|dpp|kip|1k1s)/i.test(a)) {
+    return 'Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?';
+  }
+  if (/(biaya|spp|ukt|dpp|pembayaran|pendaftaran)/i.test(a)) {
+    return 'Mau saya jelaskan juga komponen biaya lainnya atau potongan yang mungkin ada?';
+  }
+  if (/(gelombang|jadwal|testing|pengumuman|registrasi ulang)/i.test(a)) {
+    return 'Mau saya bantu jelaskan detail gelombang atau jadwalnya?';
+  }
+
   return 'Mau saya jelaskan lagi bagian lain?';
 }
 
-function formatRagAnswer(answer, source, confidence = 'HIGH') {
+function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   if (!answer || typeof answer !== 'string') return answer;
 
   const trimmed = answer.trim();
@@ -1673,7 +1692,7 @@ function formatRagAnswer(answer, source, confidence = 'HIGH') {
 
   let output = trimmed;
   if (!hasFollowUp) {
-    output += `\n\n${chooseRagFollowUp(trimmed)}`;
+    output += `\n\n${chooseRagFollowUp(question, trimmed)}`;
   }
 
   return output.trim();
@@ -3929,7 +3948,7 @@ async function query(question, topK = 3, options = null) {
       if (currentOpen && currentOpen.answer) {
         return {
           success: true,
-          answer: formatRagAnswer(cleanAnswerLanguage(currentOpen.answer), currentOpen.source || 'rag-current-open-waves', 'HIGH'),
+          answer: formatRagAnswer(cleanAnswerLanguage(currentOpen.answer), currentOpen.source || 'rag-current-open-waves', 'HIGH', question),
           source: currentOpen.source || 'rag-current-open-waves',
           contexts: top,
           confidenceScore: confidenceScoreTop
@@ -3948,7 +3967,7 @@ async function query(question, topK = 3, options = null) {
           const listed = waves.map(formatWaveKeyForDisplay).filter(Boolean).join(', ');
           return {
             success: true,
-            answer: formatRagAnswer(`Gelombang PMB yang tersedia: ${listed}.\n\nKakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")`, 'rag-wave-list', 'HIGH'),
+            answer: formatRagAnswer(`Gelombang PMB yang tersedia: ${listed}.\n\nKakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")`, 'rag-wave-list', 'HIGH', question),
             source: 'rag-wave-list',
             contexts: top,
             confidenceScore: confidenceScoreTop
@@ -3957,7 +3976,7 @@ async function query(question, topK = 3, options = null) {
 
         return {
           success: true,
-          answer: formatRagAnswer('Gelombang PMB dibagi per gelombang. Kakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")', 'rag-wave-list', 'HIGH'),
+          answer: formatRagAnswer('Gelombang PMB dibagi per gelombang. Kakak mau cek gelombang yang mana? (contoh: "2 B" / "Gelombang II B" / "Khusus")', 'rag-wave-list', 'HIGH', question),
           source: 'rag-wave-list',
           contexts: top,
           confidenceScore: confidenceScoreTop
@@ -3979,7 +3998,8 @@ async function query(question, topK = 3, options = null) {
 \n- Potongan biaya pendaftaran
 \n- Biaya pendaftaran (tanpa potongan)`,
             'rag-clarify-wave',
-            'HIGH'
+            'HIGH',
+            question
           ),
           source: 'rag-clarify-wave',
           contexts: top,
@@ -3996,7 +4016,7 @@ async function query(question, topK = 3, options = null) {
       if (scheduleOverview) {
         return {
           success: true,
-          answer: formatRagAnswer(cleanAnswerLanguage(scheduleOverview.answer), scheduleOverview.source, 'HIGH'),
+          answer: formatRagAnswer(cleanAnswerLanguage(scheduleOverview.answer), scheduleOverview.source, 'HIGH', question),
           source: scheduleOverview.source,
           contexts: top,
           confidenceScore: confidenceScoreTop
@@ -4007,7 +4027,7 @@ async function query(question, topK = 3, options = null) {
       if (schedule) {
         return {
           success: true,
-          answer: formatRagAnswer(cleanAnswerLanguage(schedule.answer), schedule.source, 'HIGH'),
+          answer: formatRagAnswer(cleanAnswerLanguage(schedule.answer), schedule.source, 'HIGH', question),
           source: schedule.source,
           contexts: top,
           confidenceScore: confidenceScoreTop
@@ -4022,7 +4042,7 @@ async function query(question, topK = 3, options = null) {
     if (structured) {
       return {
         success: true,
-        answer: formatRagAnswer(structured.answer, structured.source, 'HIGH'),
+        answer: formatRagAnswer(structured.answer, structured.source, 'HIGH', question),
         source: structured.source,
         contexts: top,
         confidenceScore: confidenceScoreTop
@@ -4034,7 +4054,7 @@ async function query(question, topK = 3, options = null) {
     if (feeBreakdown) {
       return {
         success: true,
-        answer: formatRagAnswer(cleanAnswerLanguage(feeBreakdown.answer), feeBreakdown.source, 'HIGH'),
+        answer: formatRagAnswer(cleanAnswerLanguage(feeBreakdown.answer), feeBreakdown.source, 'HIGH', question),
         source: feeBreakdown.source,
         contexts: top,
         confidenceScore: confidenceScoreTop
@@ -4054,7 +4074,7 @@ async function query(question, topK = 3, options = null) {
     if (scholarship) {
       return {
         success: true,
-        answer: formatRagAnswer(cleanAnswerLanguage(scholarship.answer), scholarship.source, 'HIGH'),
+        answer: formatRagAnswer(cleanAnswerLanguage(scholarship.answer), scholarship.source, 'HIGH', question),
         source: scholarship.source,
         contexts: top,
         confidenceScore: confidenceScoreTop
