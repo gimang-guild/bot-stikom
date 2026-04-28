@@ -1643,10 +1643,18 @@ function cleanAnswerLanguage(answer) {
   cleaned = cleaned.replace(/\([^)]*sesuai[^)]*dokumen[^)]*\)/gi, '');
 
   // Rapikan spasi berlebih yang mungkin muncul setelah penghapusan
-  // Hanya kompres spasi dan tab, biarkan newline tetap sebagai pemisah paragraf.
+  // Pastikan spasi setelah tanda baca seperti comma/semicolon/colon.
+  cleaned = cleaned.replace(/([,;:])([^\s])/g, '$1 $2');
+  // Tambahkan spasi pada kasus kata yang terhubung tanpa pemisah
+  // Contoh: "KomputerBermain" -> "Komputer Bermain".
+  cleaned = cleaned.replace(/([a-z0-9])([A-Z][a-z])/g, '$1 $2');
   cleaned = cleaned.replace(/\s+:/g, ':');
   cleaned = cleaned.replace(/[ \t]{2,}/g, ' ');
   cleaned = cleaned.replace(/\n\s+/g, '\n');
+
+  cleaned = cleaned.replace(/\u00A0/g, ' ');
+  cleaned = cleaned.replace(/\s+([,;.!?])/g, '$1');
+  cleaned = cleaned.replace(/([,;.!?])(?!\s|$)/g, '$1 ');
 
   return cleaned.trim();
 }
@@ -1654,6 +1662,11 @@ function cleanAnswerLanguage(answer) {
 function chooseRagFollowUp(question, answer) {
   const q = String(question || '').toLowerCase();
   const a = String(answer || '').toLowerCase();
+
+  // Jika pertanyaan tentang akademik/perkuliahan
+  if (/(akademik|perkuliahan|kuliah|semester|kalender|krs|uts|uas|libur|cuti|jadwal\s*kuliah)/i.test(q)) {
+    return 'Mau saya bantu jelaskan juga info akademik lainnya (jadwal/kalendar/semester)?';
+  }
 
   // Jika pertanyaan tentang beasiswa
   if (/(beasiswa|prestasi|ranking|potongan|dpp|kip|1k1s)/i.test(q)) {
@@ -1681,7 +1694,82 @@ function chooseRagFollowUp(question, answer) {
     return 'Mau saya bantu jelaskan detail gelombang atau jadwalnya?';
   }
 
+  if (/(akademik|perkuliahan|kuliah|semester|kalender|krs|uts|uas|libur|cuti|jadwal\s*kuliah)/i.test(a)) {
+    return 'Mau saya bantu jelaskan juga info akademik lainnya (jadwal/kalendar/semester)?';
+  }
+
   return 'Mau saya jelaskan lagi bagian lain?';
+}
+
+function ensureThreePartFlow(answer, question, style = null) {
+  const raw = String(answer || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return raw;
+
+  // Split by double newline blocks (the RAG prompt mandates this).
+  const blocks = raw
+    .split(/\n{2,}/)
+    .map(b => String(b || '').trim())
+    .filter(Boolean);
+
+  const last = blocks.length ? blocks[blocks.length - 1] : '';
+  const first = blocks.length ? blocks[0] : '';
+
+  const isFollowUpBlock = (b) => {
+    const t = String(b || '').trim();
+    if (!t) return false;
+    // A follow-up is expected to be a question.
+    if (t.endsWith('?')) return true;
+    return /^mau\s+saya\b/i.test(t) || /^apakah\b/i.test(t);
+  };
+
+  const isHeaderBlock = (b) => {
+    const t = String(b || '').trim();
+    if (!t) return false;
+    // Header should be short and not a list.
+    if (t.includes('\n')) return false;
+    if (t.length > 170) return false;
+    if (/^\s*(?:-|•|\d+[.)])\s+/.test(t)) return false;
+    if (/^\[\s*(?:✅|❌|ya|tidak)/i.test(t)) return false;
+    return true;
+  };
+
+  const pickedStyle = style || getRagStyle();
+  const buildHeader = () => {
+    const q = String(question || '').trim();
+    const qLower = q.toLowerCase();
+
+    const topic =
+      /(biaya|pembayaran|dpp|spp|ukt|keuangan|diskon|potongan|beasiswa)/i.test(qLower) ? 'biaya' :
+      /(akademik|perkuliahan|kuliah|semester|kalender|krs|uts|uas|libur|cuti|jadwal\s*kuliah)/i.test(qLower) ? 'akademik' :
+      /(gelombang|jadwal|pendaftaran|registrasi|testing|pengumuman)/i.test(qLower) ? 'jadwal' :
+      '';
+
+    if (pickedStyle === 'FORMAL') {
+      if (topic === 'biaya') return 'Baik, berikut informasi terkait biaya.';
+      if (topic === 'akademik') return 'Baik, berikut informasi terkait akademik.';
+      if (topic === 'jadwal') return 'Baik, berikut informasi terkait jadwal.';
+      return 'Baik, berikut informasi yang dapat saya sampaikan.';
+    }
+
+    if (topic === 'biaya') return 'Siap, aku bantu jelaskan soal biaya.';
+    if (topic === 'akademik') return 'Siap, aku bantu jelaskan info akademik.';
+    if (topic === 'jadwal') return 'Siap, aku bantu jelaskan soal jadwal.';
+    return 'Siap, aku bantu jawab ya.';
+  };
+
+  const hasHeader = isHeaderBlock(first) && !isFollowUpBlock(first);
+  const hasFollowUp = isFollowUpBlock(last);
+
+  let header = hasHeader ? first : buildHeader();
+  let followUp = hasFollowUp ? last : chooseRagFollowUp(question, raw);
+
+  // Body: everything in between (or the full raw if we had neither header nor follow-up).
+  let bodyBlocks = blocks.slice();
+  if (hasHeader) bodyBlocks = bodyBlocks.slice(1);
+  if (hasFollowUp && bodyBlocks.length) bodyBlocks = bodyBlocks.slice(0, -1);
+
+  const body = bodyBlocks.length ? bodyBlocks.join('\n\n').trim() : raw;
+  return [header.trim(), body.trim(), followUp.trim()].filter(Boolean).join('\n\n').trim();
 }
 
 function getRagStyle() {
@@ -1727,14 +1815,8 @@ function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   if (!answer || typeof answer !== 'string') return answer;
 
   const trimmed = answer.trim();
-  const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|mau .*info|mau .*tahu)\b/i.test(trimmed);
-
-  let output = trimmed;
-  if (!hasFollowUp) {
-    output += `\n\n${chooseRagFollowUp(question, trimmed)}`;
-  }
-
-  return output.trim();
+  const structured = ensureThreePartFlow(trimmed, question, getRagStyle());
+  return cleanAnswerLanguage(structured);
 }
 
 function wrapRagResult(answer, source, confidence = 'HIGH') {
@@ -3917,7 +3999,12 @@ async function query(question, topK = 3, options = null) {
 
             return {
               success: true,
-              answer: cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
+              answer: formatRagAnswer(
+                cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
+                'rag-lexical-fallback',
+                'HIGH',
+                question
+              ),
               source: 'rag-lexical-fallback',
               contexts: [{
                 id: best.it.id,
@@ -4210,7 +4297,12 @@ async function query(question, topK = 3, options = null) {
 
             return {
               success: true,
-              answer: cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
+              answer: formatRagAnswer(
+                cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
+                'rag-lexical-fallback',
+                'HIGH',
+                question
+              ),
               source: 'rag-lexical-fallback',
               contexts: [{
                 id: best.it.id,
@@ -4266,8 +4358,8 @@ async function query(question, topK = 3, options = null) {
       logger.warn({ err: e.message }, '[RAG] Failed to append wave summary');
     }
 
-    // Final cleanup bahasa agar jawaban lebih natural untuk user
-    finalAnswer = cleanAnswerLanguage(finalAnswer);
+    // Final: enforce 3-part flow (header -> body -> follow-up) for all answers.
+    finalAnswer = formatRagAnswer(finalAnswer, aiResult.model || 'ai', 'HIGH', question);
 
     return {
       success: true,

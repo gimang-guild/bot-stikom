@@ -51,6 +51,17 @@ function buildRagSourceChunks(context) {
   return summary ? summary : 'ringkasan context';
 }
 
+function normalizeAnswerFormatting(text) {
+  if (!text || typeof text !== 'string') return text;
+
+  let out = text.replace(/\u00A0/g, ' ');
+  out = out.replace(/[ \t]{2,}/g, ' ');
+  out = out.replace(/\s+([,;.!?])/g, '$1');
+  out = out.replace(/([,;.!?])(?!\s|$)/g, '$1 ');
+  out = out.replace(/\n[ \t]+/g, '\n');
+  return out.trim();
+}
+
 function cleanRagStructure(reply) {
   if (!reply || typeof reply !== 'string') return reply;
 
@@ -88,7 +99,7 @@ function cleanRagStructure(reply) {
     text = cleanBody + '\n\n' + cleanQuestion;
   }
 
-  return text.trim();
+  return normalizeAnswerFormatting(text);
 }
 
 function ensureRagFooter(reply, context, confidence = 'HIGH') {
@@ -101,7 +112,7 @@ function ensureRagFooter(reply, context, confidence = 'HIGH') {
     text += '\n\nMau saya jelaskan lagi bagian lain?';
   }
 
-  return text.trim();
+  return normalizeAnswerFormatting(text);
 }
 
 // Map pertanyaan ke bagian/departemen yang relevan (simple heuristics)
@@ -201,6 +212,7 @@ class AIReplyEngine {
     let basePrompt = `${subject} adalah ${identity} yang helpful, ramah, dan profesional.
 ${subject} menjawab pertanyaan dengan singkat, jelas, dan relevan.
 Hindari informasi yang tidak perlu.
+Gunakan spasi yang rapi setelah tanda baca. Jika menulis daftar dalam satu baris, pisahkan item dengan titik koma.
 
 ${tone.botName ? `Nama asisten: ${tone.botName}.` : ''}
 
