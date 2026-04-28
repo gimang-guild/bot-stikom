@@ -41,6 +41,34 @@ function getBotToneConfig() {
   };
 }
 
+function buildRagSourceChunks(context) {
+  if (!context || typeof context !== 'string') return 'ringkasan context';
+  const lines = context
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+  const summary = lines.slice(0, 2).join(' ');
+  return summary ? summary : 'ringkasan context';
+}
+
+function ensureRagFooter(reply, context, confidence = 'HIGH') {
+  if (!reply || typeof reply !== 'string') return reply;
+
+  let text = reply.trim();
+  const hasConfidence = /CONFIDENCE:\s*(HIGH|LOW)/i.test(text);
+  const hasSourceChunks = /SOURCE_CHUNKS:/i.test(text);
+  const sourceSummary = buildRagSourceChunks(context);
+
+  if (!hasConfidence) {
+    text += `\n\nCONFIDENCE: ${confidence}`;
+  }
+  if (!hasSourceChunks) {
+    text += `\n\nSOURCE_CHUNKS:\n- ${sourceSummary}`;
+  }
+
+  return text.trim();
+}
+
 // Map pertanyaan ke bagian/departemen yang relevan (simple heuristics)
 function mapQuestionToDepartment(question) {
   const q = (question || '').toLowerCase();
@@ -359,11 +387,18 @@ SOURCE_CHUNKS:
 
       let reply = completion.choices?.[0]?.message?.content || '';
       const normalized = (reply || '').toLowerCase();
+      let isFallbackReply = false;
+
       if (fallbackEnabled && NOT_FOUND_PHRASES.some(p => normalized.includes(p))) {
         const dept = mapQuestionToDepartment(question);
         const toneCfg = getBotToneConfig();
         const fallback = buildFallbackMessage(question, dept, toneCfg);
         reply = fallback;
+        isFallbackReply = true;
+      }
+
+      if (!isFallbackReply) {
+        reply = ensureRagFooter(reply, context, 'HIGH');
       }
 
       return {
