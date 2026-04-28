@@ -9486,6 +9486,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 await sendBotMessage(chatId, web.answer);
                 return res.send({ ok: true, source: 'web_search_fallback_after_rag', intent: web.intent || null });
               }
+              if (web && !web.ok) {
+                logger.info({ reason: web.reason || null, policy: web.policy || null, intent: web.intent || null }, '[Provider] Web fallback after RAG returned no answer');
+              }
             }
           } catch (e) {
             logger.warn({ err: e.message }, '[Provider] Web fallback after RAG failed');
@@ -9680,6 +9683,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           await sendBotMessage(chatId, web.answer);
           shouldCountAsBotFail = false;
           return res.send({ ok: true, source: 'web_search_fallback', intent: web.intent });
+        }
+        if (web && !web.ok) {
+          logger.info({ reason: web.reason || null, policy: web.policy || null, intent: web.intent || null }, '[Provider] Web search fallback returned no answer');
         }
       } catch (e) {
         logger.warn({ err: e.message }, '[Provider] Web search fallback failed');

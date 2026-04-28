@@ -1,17 +1,100 @@
+const axios = require('axios');
 const { URL } = require('url');
 const logger = require('../logger');
 
 const {
   normalizeUrl,
-  hostAllowed,
-  fetchHtml,
   htmlToText,
-  fetchRobotsTxt,
   parseContentSignal,
   extractTitle
 } = require('./webIngest');
 
 const cacheByHost = new Map(); // host -> { atMs, pages: [{ url, title, text }] }
+
+function isObviouslyPrivateHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (!h) return true;
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+  // IP-literal basic blocks (best-effort; does not resolve DNS)
+  if (/^(10\.|192\.168\.|169\.254\.)/.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+  if (h.startsWith('0.') || h === '0.0.0.0') return true;
+  return false;
+}
+
+function webSearchHostAllowed(urlObj) {
+  const hostname = String(urlObj && urlObj.hostname ? urlObj.hostname : '').toLowerCase();
+  if (isObviouslyPrivateHost(hostname)) return false;
+  // For web fallback, do NOT depend on TRAINING_URL_ALLOWLIST.
+  // This feature has its own allowlist (WEB_SEARCH_ALLOWLIST) and should keep working
+  // even when training URL ingest is locked down.
+  return hostInAllowlist(hostname);
+}
+
+async function fetchHtmlWebSearch(urlObj) {
+  const timeoutMs = parseInt(process.env.URL_INGEST_TIMEOUT_MS || '15000', 10);
+  const maxBytes = parseInt(process.env.URL_INGEST_MAX_BYTES || String(2 * 1024 * 1024), 10);
+  const maxRedirects = parseInt(process.env.URL_INGEST_MAX_REDIRECTS || '3', 10);
+  const followRedirects = String(process.env.URL_INGEST_FOLLOW_REDIRECTS || 'true').toLowerCase() !== 'false';
+  const safeMaxRedirects = Number.isFinite(maxRedirects) && maxRedirects >= 0 && maxRedirects <= 10 ? maxRedirects : 3;
+
+  const headers = {
+    'User-Agent': process.env.URL_INGEST_USER_AGENT || 'system_wa-bot/1.0 (+web-fallback)'
+  };
+
+  const requestOnce = async (u) => {
+    return await axios.get(u.toString(), {
+      timeout: timeoutMs,
+      maxContentLength: maxBytes,
+      maxBodyLength: maxBytes,
+      responseType: 'text',
+      headers,
+      // Prevent axios from auto-following redirects so we can validate each hop.
+      maxRedirects: 0,
+      validateStatus: (s) => s >= 200 && s < 400
+    });
+  };
+
+  let current = urlObj;
+  for (let i = 0; i <= (followRedirects ? safeMaxRedirects : 0); i++) {
+    if (!webSearchHostAllowed(current)) {
+      throw new Error('Host not allowed');
+    }
+
+    const resp = await requestOnce(current);
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers ? resp.headers.location : null;
+      if (!loc) throw new Error('Redirect without Location header');
+      if (!followRedirects) throw new Error('Redirects disabled');
+
+      const next = new URL(String(loc), current);
+      if (!/^https?:$/.test(next.protocol)) throw new Error('Only http/https URLs are allowed');
+      next.hash = '';
+
+      if (i === safeMaxRedirects) throw new Error('Too many redirects');
+      current = next;
+      continue;
+    }
+
+    return String(resp.data || '');
+  }
+
+  throw new Error('Failed to fetch URL');
+}
+
+async function fetchRobotsTxtWebSearch(siteUrl) {
+  const base = new URL(siteUrl);
+  base.pathname = '/robots.txt';
+  base.search = '';
+  base.hash = '';
+
+  try {
+    return await fetchHtmlWebSearch(base);
+  } catch (e) {
+    return '';
+  }
+}
 
 function hostInAllowlist(hostname) {
   const allowlist = String(process.env.WEB_SEARCH_ALLOWLIST || 'www.stikom-bali.ac.id')
@@ -32,7 +115,7 @@ async function isSearchAllowedByRobots(siteUrl) {
     u.search = '';
     u.hash = '';
 
-    const robots = await fetchRobotsTxt(u.toString());
+    const robots = await fetchRobotsTxtWebSearch(u.toString());
     const signal = parseContentSignal(robots);
 
     // If explicitly disallowed, block.
@@ -379,7 +462,7 @@ async function loadPagesIndex(seedUrl, question) {
 
     try {
       const pu = normalizeUrl(nextUrl);
-      const html = await fetchHtml(pu);
+      const html = await fetchHtmlWebSearch(pu);
       const text = htmlToText(html);
       pages.push({ url: pu.toString(), title: extractTitle(html) || '', text });
 
@@ -464,7 +547,7 @@ async function webSearchFallbackAnswer(question, options = null) {
     return { ok: false, reason: 'invalid_seed_url' };
   }
 
-  if (!hostAllowed(parsed) || !hostInAllowlist(parsed.hostname)) {
+  if (isObviouslyPrivateHost(parsed.hostname) || !hostInAllowlist(parsed.hostname)) {
     return { ok: false, reason: 'host_not_allowed' };
   }
 
@@ -476,7 +559,7 @@ async function webSearchFallbackAnswer(question, options = null) {
   try {
     // For contact/location, try quick scan on seed page first.
     if (intent === 'contact' || intent === 'location' || intent === 'phone' || intent === 'email') {
-      const html = await fetchHtml(parsed);
+      const html = await fetchHtmlWebSearch(parsed);
       const text = htmlToText(html);
       const snippets = extractRelevantSnippets(text, intent, question);
       if (snippets.length) {
@@ -488,7 +571,7 @@ async function webSearchFallbackAnswer(question, options = null) {
 
     // For academics/about, quick scan seed page too (navigation/menu often contains the relevant items).
     if (intent === 'academics' || intent === 'about') {
-      const html = await fetchHtml(parsed);
+      const html = await fetchHtmlWebSearch(parsed);
       const text = htmlToText(html);
       const snippets = extractRelevantSnippets(text, intent, question);
       if (snippets.length) {
