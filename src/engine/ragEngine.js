@@ -1690,7 +1690,7 @@ function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   const trimmed = answer.trim();
   const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|mau .*info|mau .*tahu)\b/i.test(trimmed);
 
-  let output = trimmed;
+  let output = `Assistant: ${trimmed}`;
   if (!hasFollowUp) {
     output += `\n\n${chooseRagFollowUp(question, trimmed)}`;
   }
