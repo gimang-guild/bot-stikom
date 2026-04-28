@@ -615,8 +615,14 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   // If we have a training file that maps hobbies to programs (hobi-sesuai-program-studi),
   // prefer to consult it and pick the strongest matching program.
   try {
-    if (indexForQuery && Array.isArray(indexForQuery) && indexForQuery.length > 0) {
-      const hobbyFileChunks = indexForQuery.filter(it => it && it.filename && /hobi[-_]?sesuai|hobi-sesuai-program/i.test(String(it.filename).toLowerCase()));
+      if (indexForQuery && Array.isArray(indexForQuery) && indexForQuery.length > 0) {
+        const hobbyFileRe = /\b(hobi|hoby|hobi[-_]?sesuai|hobi-sesuai-program)\b/i;
+        const hobbyFileChunks = indexForQuery.filter(it => {
+          if (!it) return false;
+          const fn = it.filename ? String(it.filename) : '';
+          const ck = it.chunk ? String(it.chunk) : '';
+          return (fn && hobbyFileRe.test(fn)) || (ck && hobbyFileRe.test(ck));
+        });
       if (hobbyFileChunks && hobbyFileChunks.length > 0) {
         const agg = hobbyFileChunks.map(it => String(it.chunk || '')).join('\n\n').toLowerCase();
 
