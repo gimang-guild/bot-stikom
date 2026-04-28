@@ -545,7 +545,7 @@ function tryStructuredAccreditationAnswer(question, indexForQuery) {
   };
 }
 
-function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
+async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
   const currentQ = extractCurrentUserQuestionText(rawQuestion);
   const q = String(currentQ || '').trim();
   if (!q) return null;
@@ -713,6 +713,67 @@ function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQuery) {
     }
   } catch (e) {
     logger.warn({ err: e && e.message }, '[RAG] Hobby-index fallback failed');
+  }
+
+  // Dynamic semantic matching: build centroids per-prodi from index embeddings
+  try {
+    const idx = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
+    const programDefs = [
+      { key: 'bd', label: 'Bisnis Digital', re: /\b(bd|bisnis\s+digital)\b/i },
+      { key: 'si', label: 'Sistem Informasi', re: /\b(si|sistem\s+informasi)\b/i },
+      { key: 'ti', label: 'Teknologi Informasi', re: /\b(ti|teknologi\s+informasi)\b/i },
+      { key: 'sk', label: 'Sistem Komputer', re: /\b(sk|sistem\s+komputer)\b/i }
+    ];
+
+    const centroids = [];
+    for (const pd of programDefs) {
+      const chunks = idx.filter(it => it && it.chunk && (pd.re.test(it.chunk) || (it.filename && pd.re.test(String(it.filename)))));
+      if (!chunks || chunks.length === 0) continue;
+      const firstEmb = chunks.find(c => Array.isArray(c.embedding) && c.embedding.length > 0);
+      const dim = firstEmb ? firstEmb.embedding.length : 0;
+      if (!dim) continue;
+      const sum = new Array(dim).fill(0);
+      let count = 0;
+      for (const c of chunks) {
+        let emb = Array.isArray(c.embedding) && c.embedding.length === dim ? c.embedding : null;
+        if (!emb) {
+          try { emb = await computeEmbedding(String(c.chunk || '')); } catch (err) { emb = null; }
+        }
+        if (!emb || !Array.isArray(emb) || emb.length !== dim) continue;
+        for (let i = 0; i < dim; i++) sum[i] += emb[i];
+        count++;
+      }
+      if (count === 0) continue;
+      const centroid = sum.map(v => v / count);
+      centroids.push({ key: pd.key, label: pd.label, centroid, chunks });
+    }
+
+    if (centroids.length > 0) {
+      const qEmb = await computeEmbedding(qLower || q);
+      const scoresC = centroids.map(c => ({ c, score: cosineSimilarity(qEmb, c.centroid) }));
+      scoresC.sort((a, b) => b.score - a.score);
+      const best = scoresC[0];
+      const minMatch = parseFloat(process.env.RAG_MAJOR_MATCH_MIN || '0.45');
+      if (best && best.score >= minMatch) {
+        // supporting evidence: pick top chunks from that program
+        const supporting = best.c.chunks
+          .map(ch => ({ ch, score: Array.isArray(ch.embedding) ? cosineSimilarity(qEmb, ch.embedding) : 0 }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 2);
+
+        const evidence = supporting.map(s => {
+          const txt = String(s.ch.chunk || '');
+          const snippet = txt.replace(/\s+/g, ' ').trim();
+          return snippet.length > 160 ? snippet.slice(0, 160) + '…' : snippet;
+        });
+
+        const reason = `Kecocokan semantik terhadap ${best.c.label} (skor ${best.score.toFixed(2)}) berdasarkan isi materi.`;
+        const answer = `Prodi yang paling cocok untuk hobi tersebut adalah ${best.c.label}.\n\nAlasan: ${reason}\nBukti: ${evidence.join(' | ')}`;
+        return { answer, source: 'rag-major-recommendation-centroid' };
+      }
+    }
+  } catch (err) {
+    logger.warn({ err: err && err.message }, '[RAG] Hobby-centroid matching failed');
   }
 
   const lines = [];
@@ -3588,7 +3649,7 @@ async function query(question, topK = 3, options = null) {
     // Deterministic rule: program/jurusan recommendation for social-media content questions.
     // This is guidance and should not depend on retrieval.
     try {
-      const majorFit = tryStructuredProgramRecommendationAnswer(question, indexForQuery);
+      const majorFit = await tryStructuredProgramRecommendationAnswer(question, indexForQuery);
       if (majorFit && majorFit.answer) {
         return { success: true, answer: cleanAnswerLanguage(majorFit.answer), source: majorFit.source, contexts: [] };
       }
