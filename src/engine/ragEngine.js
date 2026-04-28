@@ -1729,7 +1729,7 @@ function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   const trimmed = answer.trim();
   const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|mau .*info|mau .*tahu)\b/i.test(trimmed);
 
-  let output = `Assistant: ${trimmed}`;
+  let output = trimmed;
   if (!hasFollowUp) {
     output += `\n\n${chooseRagFollowUp(question, trimmed)}`;
   }
@@ -4268,11 +4268,6 @@ async function query(question, topK = 3, options = null) {
 
     // Final cleanup bahasa agar jawaban lebih natural untuk user
     finalAnswer = cleanAnswerLanguage(finalAnswer);
-
-    // Wrap with Assistant: header untuk konsistensi format
-    if (!finalAnswer.startsWith('Assistant:')) {
-      finalAnswer = `Assistant: ${finalAnswer}`;
-    }
 
     return {
       success: true,

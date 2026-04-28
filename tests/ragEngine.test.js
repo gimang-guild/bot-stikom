@@ -20,7 +20,7 @@ describe('ragEngine helpers', () => {
   test('formatRagAnswer does not insert explicit Follow-up label', () => {
     const { formatRagAnswer } = require('../src/engine/ragEngine');
     const result = formatRagAnswer('Biaya pendaftaran: Rp 500.000.', 'rag-test', 'HIGH', 'Berapa biaya pendaftaran?');
-    expect(result).toContain('Assistant:');
+    expect(result).not.toContain('Assistant:');
     expect(result).not.toContain('Follow-up:');
     expect(result).not.toMatch(/CONFIDENCE:\s*(HIGH|LOW)/i);
     expect(result).not.toMatch(/SOURCE_CHUNKS:/i);
@@ -30,7 +30,7 @@ describe('ragEngine helpers', () => {
   test('formatRagAnswer uses context-specific follow-up for scholarship answers', () => {
     const { formatRagAnswer } = require('../src/engine/ragEngine');
     const result = formatRagAnswer('Ada beberapa jenis beasiswa/potongan yang tersedia.', 'rag-test', 'HIGH', 'Apa saja beasiswa yang tersedia?');
-    expect(result).toContain('Assistant:');
+    expect(result).not.toContain('Assistant:');
     expect(result).toContain('Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?');
   });
 });
