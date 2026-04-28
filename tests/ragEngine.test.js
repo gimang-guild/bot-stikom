@@ -184,6 +184,30 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).toMatch(/HELP/i);
   });
 
+  test('dual/double degree discount question returns only DPP discount list (no UTB/DNUI/HELP)', async () => {
+    const res = await query('kalau biaya untuk double degree apakah ada potongan biaya?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-dual-degree-dpp-discount');
+
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/Potongan\s+DPP/i);
+    expect(answer).toMatch(/Gelombang\s+Khusus/i);
+    expect(answer).toMatch(/Gelombang\s+I\b/i);
+    expect(answer).toMatch(/Gelombang\s+II\b/i);
+    expect(answer).toMatch(/Gelombang\s+III\b/i);
+    expect(answer).toMatch(/Gelombang\s+IV\b/i);
+    expect(answer).toMatch(/Rp\.?\s*3\.000\.000/i);
+    expect(answer).toMatch(/Rp\.?\s*2\.000\.000/i);
+    expect(answer).toMatch(/Rp\.?\s*1\.500\.000/i);
+    expect(answer).toMatch(/Rp\.?\s*1\.000\.000/i);
+    expect(answer).toMatch(/Rp\.?\s*500\.000/i);
+
+    // Must not mention specific partner universities in this UX.
+    expect(answer).not.toMatch(/UTB\b/i);
+    expect(answer).not.toMatch(/DNUI\b/i);
+    expect(answer).not.toMatch(/HELP\b/i);
+  });
+
   test('current wave question returns currently open waves (realtime by date)', async () => {
     // 2026-04-01 in WITA (UTC+8) => 2026-04-01T04:00:00Z
     jest.useFakeTimers();

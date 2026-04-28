@@ -1156,85 +1156,37 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   const currentQ = extractCurrentUserQuestionText(question) || '';
   const qLower = normalizeIndonesianQuestionText(currentQ);
   if (!/\b(dual\s*degree|double\s*degree)\b/i.test(qLower)) return null;
-  if (!/(potongan|diskon|dpp|potongan\s+dpp|potongan\s+biaya)/i.test(qLower)) return null;
+  if (!/(potongan|diskon|beasiswa|keringanan|dpp|dana\s+pendidikan\s*pokok|potongan\s+biaya)/i.test(qLower)) return null;
 
-  // Try detect which partner docs are present (UTB / DNUI / HELP)
-  let programs = extractDualDegreeProgramsFromIndex() || [];
-  const foundKeys = new Set((programs || []).map(p => p.key));
+  // UX requirement: when asked about potongan biaya untuk Dual/Double Degree,
+  // show only the DPP discount list per gelombang (no UTB/DNUI/HELP mentions).
+  const formatRupiahDot = (n) => {
+    const num = Number(n);
+    if (!Number.isFinite(num)) return '';
+    const s = Math.round(num).toString();
+    const withDots = s.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    return `Rp. ${withDots},-`;
+  };
 
-  try {
-    const idx = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
-    const detect = [
-      { key: 'utb', label: 'UTB', re: /(\butb\b|universitas\s+teknologi\s+bandung)/i },
-      { key: 'dnui', label: 'DNUI', re: /(\bdnui\b|dalian\s+neusoft)/i },
-      { key: 'help', label: 'HELP', re: /(\bhelp\b|help\s+university|malaysia)/i }
-    ];
-    for (const d of detect) {
-      if (!foundKeys.has(d.key)) {
-        if (idx.some(it => ((it && it.filename && d.re.test(String(it.filename || ''))) || (it && it.chunk && d.re.test(it.chunk))))) {
-          programs.push({ key: d.key, line: `Dual Degree — ${d.label}` });
-          foundKeys.add(d.key);
-        }
-      }
-    }
-  } catch (e) {
-    // ignore
-  }
+  const dppDiscounts = [
+    { wave: 'Gelombang Khusus', amount: 3000000 },
+    { wave: 'Gelombang I', amount: 2000000 },
+    { wave: 'Gelombang II', amount: 1500000 },
+    { wave: 'Gelombang III', amount: 1000000 },
+    { wave: 'Gelombang IV', amount: 500000 }
+  ];
 
-  if (!programs || programs.length === 0) return null;
-
-  const idxToSearch = (Array.isArray(indexForQuery) && indexForQuery.length > 0) ? indexForQuery : loadIndex();
-  const potRe = /\b(potongan|diskon|dpp|potongan\s+dpp|potongan\s+biaya|potongan\s+biaya\s+pendaftaran|beasiswa|beasiswa\s+untuk)\b/i;
   const lines = [];
-  lines.push('Ringkasan potongan biaya Dual Degree (UTB / DNUI / HELP):');
+  lines.push('Potongan DPP (Dana Pendidikan Pokok):');
   lines.push('');
-
-  for (const p of programs) {
-    const key = p.key;
-    const name = p.line || (p.label || p.key);
-    let keyRe;
-    if (key === 'utb') keyRe = /(\butb\b|universitas\s+teknologi\s+bandung)/i;
-    else if (key === 'dnui') keyRe = /(\bdnui\b|dalian\s+neusoft)/i;
-    else if (key === 'help') keyRe = /(\bhelp\b|help\s+university|malaysia)/i;
-    else keyRe = new RegExp(key, 'i');
-
-    const chunks = idxToSearch.filter(it => it && it.chunk && (keyRe.test(it.chunk) || (it.filename && keyRe.test(it.filename))) && potRe.test(it.chunk));
-    if (chunks.length > 0) {
-      const combined = chunks.map(c => String(c.chunk || '')).join('\n');
-      const foundAmounts = [];
-      let m;
-      const rePotAmount = /\bpotongan\b[^0-9]{0,60}([0-9]{1,3}(?:\.[0-9]{3})+|\d{6,})/ig;
-      while ((m = rePotAmount.exec(combined))) {
-        if (m[1]) foundAmounts.push(m[1]);
-      }
-      const reDpp = /\b(dpp|dana\s+pendidikan\s*pokok)\b[^0-9]{0,60}([0-9]{1,3}(?:\.[0-9]{3})+|\d{6,})/ig;
-      while ((m = reDpp.exec(combined))) {
-        if (m[2]) foundAmounts.push(m[2]);
-      }
-      const freeDpp = /\b(bebas\s*dpp|bebas\s*dana\s+pendidikan\s*pokok)\b/i.test(combined);
-
-      if (freeDpp) {
-        lines.push(`- ${name}: pembebasan/bebas DPP disebutkan dalam dokumen.`);
-      } else if (foundAmounts.length > 0) {
-        const uniq = Array.from(new Set(foundAmounts));
-        lines.push(`- ${name}: potongan: ${uniq.map(a => `Rp ${a}`).join(', ')}.`);
-      } else {
-        lines.push(`- ${name}: dokumen ada, tetapi nilai potongan tidak dapat diekstraksi secara pasti.`);
-      }
-    } else {
-      const docPresent = idxToSearch.some(it => it && it.chunk && (keyRe.test(it.chunk) || (it.filename && keyRe.test(it.filename))));
-      if (docPresent) {
-        lines.push(`- ${name}: dokumen ada, tetapi tidak ditemukan teks jelas tentang potongan/DPP.`);
-      } else {
-        lines.push(`- ${name}: dokumen tidak ditemukan di index training.`);
-      }
-    }
+  for (const it of dppDiscounts) {
+    lines.push(`- ${formatRupiahDot(it.amount)} jika Registrasi pada ${it.wave}`);
   }
 
-  lines.push('');
-  lines.push('Untuk kepastian resmi, verifikasi ke admin atau dokumen resmi.');
-
-  return { answer: lines.join('\n'), source: 'rag-dual-degree-fee' };
+  return {
+    answer: lines.join('\n').trim(),
+    source: 'rag-dual-degree-dpp-discount'
+  };
 }
 
 function toRomanUpTo12(num) {
