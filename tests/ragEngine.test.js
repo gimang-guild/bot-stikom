@@ -16,6 +16,13 @@ describe('ragEngine helpers', () => {
     expect(cleaned).not.toMatch(/di tabel/i);
     expect(cleaned).not.toMatch(/di konteks/i);
   });
+
+  test('formatRagAnswer does not insert explicit Follow-up label', () => {
+    const { formatRagAnswer } = require('../src/engine/ragEngine');
+    const result = formatRagAnswer('Biaya pendaftaran: Rp 500.000.', 'rag-test', 'HIGH');
+    expect(result).not.toContain('Follow-up:');
+    expect(result).toContain('Mau saya jelaskan lagi bagian lain?');
+  });
 });
 
 describe('ragEngine schedule overview guard', () => {

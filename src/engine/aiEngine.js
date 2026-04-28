@@ -317,7 +317,8 @@ Struktur WAJIB:
 → gunakan emoji seperlunya (🎓 💰 📅 📌)
 
 3. FOLLOW-UP (WAJIB)
-→ ajukan 1-2 pertanyaan lanjutan yang relevan
+→ akhiri dengan 1-2 pertanyaan lanjutan natural
+→ JANGAN tulis literal "Follow-up:" di jawaban
 → bantu arahkan user ke topik berikutnya
 
 Contoh:

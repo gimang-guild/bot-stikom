@@ -1673,7 +1673,7 @@ function formatRagAnswer(answer, source, confidence = 'HIGH') {
   output += trimmed;
 
   if (!hasFollowUp) {
-    output += '\n\nFollow-up: Mau saya jelaskan lagi bagian lain?';
+    output += '\n\nMau saya jelaskan lagi bagian lain?';
   }
 
   output += `\n\nCONFIDENCE: ${confidence}\n\nSOURCE_CHUNKS:\n- ${sourceChunk}`;
@@ -4226,4 +4226,4 @@ function getIndexPath() {
   return INDEX_PATH;
 }
 
-module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage, removeTrainingFromIndex, getIndexPath };
+module.exports = { ingestTrainingData, query, computeEmbedding, chunkText, cleanAnswerLanguage, formatRagAnswer, removeTrainingFromIndex, getIndexPath };
