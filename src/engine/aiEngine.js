@@ -51,6 +51,46 @@ function buildRagSourceChunks(context) {
   return summary ? summary : 'ringkasan context';
 }
 
+function cleanRagStructure(reply) {
+  if (!reply || typeof reply !== 'string') return reply;
+
+  let text = reply.trim();
+
+  // 1. Hapus metadata
+  text = text.replace(/\n?CONFIDENCE:\s*(HIGH|LOW|MEDIUM)/gi, '');
+  text = text.replace(/\n?SOURCE_CHUNKS:\s*[\s\S]*?(?=\n\n|\n[A-Z]|$)/gi, '');
+
+  // 2. Bersihkan double spaces dan excessive newlines
+  text = text.replace(/\n{3,}/g, '\n\n');
+  text = text.replace(/ {2,}/g, ' ');
+
+  // 3. Pastikan follow-up question terpisah (pada baris terakhir)
+  // Deteksi pertanyaan follow-up (akhir dengan ?)
+  const lines = text.split('\n');
+  let lastQuestion = -1;
+  
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].trim().endsWith('?')) {
+      lastQuestion = i;
+      break;
+    }
+  }
+
+  if (lastQuestion > 0) {
+    // Ada pertanyaan follow-up yang ditemukan
+    const bodyLines = lines.slice(0, lastQuestion);
+    const questionLines = lines.slice(lastQuestion);
+    
+    // Pastikan separator \n\n sebelum pertanyaan
+    let cleanBody = bodyLines.join('\n').trim();
+    let cleanQuestion = questionLines.join('\n').trim();
+    
+    text = cleanBody + '\n\n' + cleanQuestion;
+  }
+
+  return text.trim();
+}
+
 function ensureRagFooter(reply, context, confidence = 'HIGH') {
   if (!reply || typeof reply !== 'string') return reply;
 
@@ -313,71 +353,53 @@ SANTAI:
 - Emoji lebih fleksibel (2–5)
 
 =====================
-HEADER (VARIATIF)
+STRUKTUR JAWABAN (WAJIB - 3 BAGIAN TERPISAH)
 =====================
-Buat 1 kalimat pembuka natural & variatif (jangan selalu sama).
-- Ambil topik dari pertanyaan + CONTEXT
-- 1 kalimat saja
-- Jangan copy mentah pertanyaan
-- Jika tidak jelas:
-  "🎓 Informasi terkait kampus yang kamu tanyakan."
 
-Contoh gaya:
-- "🎓 Kamu ingin tahu tentang [topik] ya."
-- "🎓 Sepertinya kamu sedang mencari informasi tentang [topik]."
-- "🎓 Baik, saya bantu jelaskan mengenai [topik]."
-- "🎓 Berikut informasi terkait [topik] yang kamu tanyakan."
+BAGIAN 1: HEADER PEMBUKA (1 kalimat)
+- Tidak perlu "Assistant:" (akan ditambah system)
+- Natural, variatif, ambil topik dari pertanyaan
+- Contoh:
+  SANTAI: "🎓 Kamu ingin tahu tentang biaya pendaftaran ya."
+  FORMAL: "📋 Informasi terkait biaya pendaftaran dapat saya jelaskan."
+  SEMI: "💡 Baik, saya bantu jelaskan tentang biaya pendaftaran."
+
+BAGIAN 2: JAWABAN UTAMA (2-5 baris)
+- Mulai baris baru setelah header
+- Ringkas, jelas, berbasis CONTEXT 100%
+- Gunakan bullet (•) jika ada multiple items
+- Format:
+  • Item 1: deskripsi
+  • Item 2: deskripsi
+  
+  Atau untuk paragraf pendek:
+  Penjelasan singkat 1-2 baris.
+
+BAGIAN 3: FOLLOW-UP (1-2 kalimat)
+- Mulai di baris baru, terpisah dari jawaban utama
+- Gunakan separator: "\n\n" sebelumnya
+- Pertanyaan natural, bukan pernyataan
+- HARUS relevan dengan isi jawaban, TIDAK BOLEH generik
+
+CONTOH FORMAT LENGKAP:
+---
+🎓 Kamu ingin tahu biaya pendaftaran ya.
+
+Biaya pendaftaran untuk tahun 2026 adalah:
+• DPP (Uang Muka): Rp 500.000
+• Bayar saat mendaftar secara online
+
+Mau saya jelaskan juga biaya kuliah per semester atau ada pilihan potongan biaya?
+---
 
 =====================
-JAWABAN UTAMA
+ATURAN KETAT
 =====================
-- Berdasarkan CONTEXT
-- Ringkas & jelas
-- Gunakan bullet jika perlu (maks 5)
-- Hindari paragraf panjang
-
-=====================
-EMOJI ADAPTIVE
-=====================
-Gunakan emoji relevan:
-🎓 akademik | 💰 biaya | 📅 jadwal | 📌 info penting | 📝 proses
-
-Aturan:
-- Jangan spam
-- Sesuaikan STYLE
-
-=====================
-CONTEXT-AWARE ASSIST (WAJIB)
-=====================
-Buat 1–2 pertanyaan lanjutan yang:
-- BERDASARKAN isi CONTEXT yang benar-benar digunakan
-- Relevan dengan poin yang baru dijelaskan (jangan generik)
-- Mengarahkan user ke langkah berikutnya yang paling masuk akal
-
-Sumber ide:
-- Gunakan kata kunci dari CONTEXT atau SOURCE_CHUNKS
-- Jika tersedia, gunakan ASSIST_HINTS: {assist_hints}
-
-Contoh (sesuaikan dengan isi):
-- Jika konteks berisi biaya → tanyakan beasiswa / skema pembayaran
-- Jika konteks berisi jadwal → tanyakan cara daftar / syarat
-- Jika konteks berisi prodi → tanyakan kurikulum / prospek / biaya
-- Jika konteks berisi pendaftaran → tanyakan berkas / alur berikutnya
-
-Gaya mengikuti STYLE:
-FORMAL:
-- "Apakah Anda juga ingin mengetahui [topik lanjutan yang relevan]?"
-
-SEMI:
-- "Mau saya bantu jelaskan juga [topik lanjutan yang relevan]?"
-
-SANTAI:
-- "Mau sekalian aku jelasin [topik lanjutan yang relevan] juga?"
-
-Aturan:
-- Maksimal 1–2 kalimat
-- Jangan mengulang pertanyaan yang sama
-- Jangan keluar dari CONTEXT
+- PISAHKAN dengan \n\n (double newline) antara bagian
+- Follow-up HARUS pertanyaan (tanda ?)
+- Jangan copy literal pertanyaan user
+- Jangan ada "CONFIDENCE:", "SOURCE_CHUNKS:", atau metadata
+- Max 1 emoji per baris
 
 =====================
 CONTEXT
@@ -434,6 +456,10 @@ SOURCE_CHUNKS:
 
 
       let reply = completion.choices?.[0]?.message?.content || '';
+      
+      // Clean dan struktur jawaban agar sesuai format 3-bagian
+      reply = cleanRagStructure(reply);
+      
       const normalized = (reply || '').toLowerCase();
       let isFallbackReply = false;
 

@@ -266,21 +266,48 @@ app.use((req, res, next) => {
   next();
 });
 
+// 3.5a. Public static assets for CSS / JS / images
+const projectRoot = path.join(__dirname, '..');
+const publicDir = path.join(projectRoot, 'public');
+const publicCssDir = path.join(publicDir, 'css');
+const publicJsDir = path.join(publicDir, 'js');
+const publicImgDir = path.join(publicDir, 'img');
+
+try {
+  if (!fs.existsSync(publicCssDir)) fs.mkdirSync(publicCssDir, { recursive: true });
+  if (!fs.existsSync(publicJsDir)) fs.mkdirSync(publicJsDir, { recursive: true });
+  if (!fs.existsSync(publicImgDir)) fs.mkdirSync(publicImgDir, { recursive: true });
+} catch (e) {
+  // ignore
+}
+
+app.use(express.static(publicDir, {
+  index: false,
+  maxAge: isProduction ? '1h' : 0,
+  setHeaders: (res, filePath) => {
+    try { res.setHeader('X-Content-Type-Options', 'nosniff'); } catch (e) { /* ignore */ }
+    if (filePath.endsWith('.html')) {
+      try { res.setHeader('Cache-Control', 'no-cache'); } catch (e) { /* ignore */ }
+      return;
+    }
+    try { res.setHeader('Cache-Control', isProduction ? 'public, max-age=3600' : 'no-cache'); } catch (e) { /* ignore */ }
+  }
+}));
+
 // 3.5. Serve static files (admin panel HTML)
 // NOTE: Avoid serving the entire project root as static files in production.
 // We only expose the admin panel HTML explicitly.
-const projectRoot = path.join(__dirname, '..');
 const adminPanelPath = path.join(projectRoot, 'admin-panel.html');
-const adminPanelCssPath = path.join(projectRoot, 'admin-panel.css');
-const adminPanelJsPath = path.join(projectRoot, 'admin-panel.js');
+const adminPanelCssPath = path.join(publicCssDir, 'admin-panel.css');
+const adminPanelJsPath = path.join(publicJsDir, 'admin-panel.js');
+const legacyAdminPanelPath = path.join(projectRoot, 'admin-panel-legacy.html');
+const legacyAdminPanelCssPath = path.join(publicCssDir, 'admin-panel-legacy.css');
 
 // v0 Next.js UI (static export) output directory
 const adminUiOutDir = path.join(projectRoot, 'admin-ui', 'out');
 const hasAdminUiOut = fs.existsSync(path.join(adminUiOutDir, 'index.html'));
 
-const legacyAdminPanelPath = path.join(projectRoot, 'admin-panel-legacy.html');
-const legacyAdminPanelCssPath = path.join(projectRoot, 'admin-panel-legacy.css');
-
+// v0 UI uses sidebar links like /dashboard, /keyword, etc.
 if (hasAdminUiOut) {
   // Serve exported Next.js assets (_next, icons, etc)
   app.use(express.static(adminUiOutDir, {
@@ -483,9 +510,10 @@ if (enableProviderForwarder && !provider.__providerForwarderAttached) {
   provider.on('message', async (msg) => {
     try {
       const axios = require('axios');
+      const internalHost = process.env.INTERNAL_PROVIDER_HOST || '127.0.0.1';
       const internalPort = process.env.PORT || 4000;
       const providerToken = (process.env.PROVIDER_WEBHOOK_TOKEN || '').toString().trim();
-      await axios.post(`http://localhost:${internalPort}/provider/webhook`, {
+      await axios.post(`http://${internalHost}:${internalPort}/provider/webhook`, {
         chatId: msg.chatId,
         text: msg.text,
         messageId: msg.messageId,

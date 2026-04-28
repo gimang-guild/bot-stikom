@@ -378,10 +378,11 @@ async function watiWebhookHandler(req, res) {
 
     // Forward to internal provider route
     try {
+      const internalHost = process.env.INTERNAL_PROVIDER_HOST || '127.0.0.1';
       const internalPort = process.env.PORT || 4000;
       const timeoutMs = parseInt(process.env.WATI_FORWARD_TIMEOUT_MS || '60000', 10);
       const providerToken = (process.env.PROVIDER_WEBHOOK_TOKEN || '').toString().trim();
-      await axios.post(`http://localhost:${internalPort}/provider/webhook`, {
+      await axios.post(`http://${internalHost}:${internalPort}/provider/webhook`, {
         chatId: phone,
         text,
         messageId,

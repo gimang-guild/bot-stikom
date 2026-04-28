@@ -4269,6 +4269,11 @@ async function query(question, topK = 3, options = null) {
     // Final cleanup bahasa agar jawaban lebih natural untuk user
     finalAnswer = cleanAnswerLanguage(finalAnswer);
 
+    // Wrap with Assistant: header untuk konsistensi format
+    if (!finalAnswer.startsWith('Assistant:')) {
+      finalAnswer = `Assistant: ${finalAnswer}`;
+    }
+
     return {
       success: true,
       answer: finalAnswer,
