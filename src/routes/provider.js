@@ -2473,11 +2473,18 @@ module.exports = function (provider) {
     const optionCount = options && typeof options === 'object' ? Object.keys(options).length : 0;
     if (optionCount < 2) return null;
 
+    const isRootWelcomeMenu = looksLikeNumericWelcomeMenu(raw);
+    console.log('[buildNumberedPromptContext] Parsed:', {
+      optionCount,
+      isRootWelcomeMenu,
+      preview: raw.slice(0, 100)
+    });
+
     return {
       ts: new Date().toISOString(),
       text: raw,
       optionCount,
-      isRootWelcomeMenu: looksLikeNumericWelcomeMenu(raw)
+      isRootWelcomeMenu
     };
   }
 
@@ -4698,6 +4705,14 @@ module.exports = function (provider) {
 
     try {
       const promptContext = buildNumberedPromptContext(outboundText);
+      if (promptContext) {
+        console.log('[sendBotMessageRaw] Numbered prompt context:', {
+          chatId,
+          isRootWelcomeMenu: promptContext.isRootWelcomeMenu,
+          optionCount: promptContext.optionCount,
+          preview: String(promptContext.text || '').slice(0, 80)
+        });
+      }
       if (promptContext && !promptContext.isRootWelcomeMenu) {
         const currentState = session ? session.state : 'root';
         const newData = {
@@ -4709,6 +4724,7 @@ module.exports = function (provider) {
           create: { chatId, state: currentState, data: newData },
           update: { state: currentState, data: newData }
         });
+        console.log('[sendBotMessageRaw] SAVED numbered prompt context to session');
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Failed to persist numbered prompt context');
@@ -6985,47 +7001,73 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // If the user sends just a number but the last bot message was NOT the welcome menu
     // and also not a numbered-choice prompt, prefer re-showing the welcome menu.
     // This prevents accidental hijacking (e.g., user says "1" after receiving a schedule answer).
+    // IMPORTANT: Skip this if there's an active non-root numbered prompt context (let generic handler process it).
     try {
       if (!contextualNumericHandled) {
         const selection = getNumericMenuSelection(text);
         const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
-        const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
-        const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
-          ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
-          : false;
-
-        if (selection && sessionData && sessionData.numericMenuActive && menuFresh) {
+        
+        // Check if there's a non-root numbered prompt context (e.g., submenu) that should be processed
+        let hasActiveSubmenuContext = false;
+        if (sessionData && sessionData.numberedPromptContext) {
+          const ctx = sessionData.numberedPromptContext;
+          if (ctx && !ctx.isRootWelcomeMenu && isFreshNumberedPromptContext(ctx, now, ttlHours)) {
+            hasActiveSubmenuContext = true;
+            console.log('[BareNumericReshow] Skipping: active non-root prompt context found (will let generic handler process)');
+          }
+        }
+        
+        // Also check if we can parse a non-root context from lastBot
+        if (!hasActiveSubmenuContext && selection) {
           const lastBot = await getLastBotMessage(sessionData, chatId);
-          // Only apply re-show logic when we have a last bot message to judge context.
-          // If lastBot is missing (older sessions/tests), skip this block so the normal
-          // numeric menu handler can process the selection.
-          if (!lastBot) {
-            // Do nothing; continue to numeric-menu handler below.
-          } else {
-            const lastWasWelcomeMenu = looksLikeNumericWelcomeMenu(lastBot);
-            const lastWasChoicePrompt = looksLikeNumberedChoicePrompt(lastBot);
+          if (lastBot && !looksLikeNumericWelcomeMenu(lastBot)) {
+            const parsed = buildNumberedPromptContext(lastBot);
+            if (parsed && !parsed.isRootWelcomeMenu && isFreshNumberedPromptContext(parsed, now, ttlHours)) {
+              hasActiveSubmenuContext = true;
+              console.log('[BareNumericReshow] Skipping: non-root context parsed from lastBot (will let generic handler process)');
+            }
+          }
+        }
 
-            if (!lastWasWelcomeMenu && !lastWasChoicePrompt) {
-              if (welcomeSetting && welcomeSetting.value) {
-                // Refresh shownAt so menu remains selectable.
-                try {
-                  const currentState = session ? session.state : 'root';
-                  const newData = { ...(sessionData || {}), numericMenuActive: true, numericMenuShownAt: now.toISOString() };
-                  await prisma.session.upsert({
-                    where: { chatId },
-                    create: { chatId, state: currentState, data: newData },
-                    update: { state: currentState, data: newData }
-                  });
-                } catch (e) {
-                  logger.warn({ err: e.message }, '[Provider] Failed to refresh numericMenuShownAt');
+        if (selection && sessionData && sessionData.numericMenuActive) {
+          const shownAt = sessionData && sessionData.numericMenuShownAt ? new Date(sessionData.numericMenuShownAt) : null;
+          const menuFresh = shownAt && !Number.isNaN(shownAt.getTime())
+            ? ((now - shownAt) / (1000 * 60 * 60)) <= ttlHours
+            : false;
+
+          if (menuFresh && !hasActiveSubmenuContext) {
+            const lastBot = await getLastBotMessage(sessionData, chatId);
+            // Only apply re-show logic when we have a last bot message to judge context.
+            // If lastBot is missing (older sessions/tests), skip this block so the normal
+            // numeric menu handler can process the selection.
+            if (!lastBot) {
+              // Do nothing; continue to numeric-menu handler below.
+            } else {
+              const lastWasWelcomeMenu = looksLikeNumericWelcomeMenu(lastBot);
+              const lastWasChoicePrompt = looksLikeNumberedChoicePrompt(lastBot);
+
+              if (!lastWasWelcomeMenu && !lastWasChoicePrompt) {
+                if (welcomeSetting && welcomeSetting.value) {
+                  // Refresh shownAt so menu remains selectable.
+                  try {
+                    const currentState = session ? session.state : 'root';
+                    const newData = { ...(sessionData || {}), numericMenuActive: true, numericMenuShownAt: now.toISOString() };
+                    await prisma.session.upsert({
+                      where: { chatId },
+                      create: { chatId, state: currentState, data: newData },
+                      update: { state: currentState, data: newData }
+                    });
+                  } catch (e) {
+                    logger.warn({ err: e.message }, '[Provider] Failed to refresh numericMenuShownAt');
+                  }
+
+                  await sendBotMessage(chatId, welcomeSetting.value);
+                  return res.send({ ok: true, source: 'numeric_menu_reshow' });
                 }
 
-                await sendBotMessage(chatId, welcomeSetting.value);
-                return res.send({ ok: true, source: 'numeric_menu_reshow' });
+                await sendBotMessage(chatId, 'Siap, kak. Kakak mau pilih menu utama?\nKetik: "menu" untuk melihat pilihan, atau tulis pertanyaan lengkapnya ya.');
+                return res.send({ ok: true, source: 'numeric_menu_need_context' });
               }
-
-              await sendBotMessage(chatId, 'Siap, kak. Kakak mau pilih menu utama?\nKetik: "menu" untuk melihat pilihan, atau tulis pertanyaan lengkapnya ya.');
-              return res.send({ ok: true, source: 'numeric_menu_need_context' });
             }
           }
         }
@@ -7041,21 +7083,28 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (!contextualNumericHandled) {
         const selection = getNumericMenuSelection(text);
         if (selection) {
+          console.log('[GenericSubmenuHandler] Numeric selection detected:', { chatId, selection });
           const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
           let promptContext = sessionData && sessionData.numberedPromptContext ? sessionData.numberedPromptContext : null;
+          console.log('[GenericSubmenuHandler] From session:', { hasContext: !!promptContext, isRootWelcomeMenu: promptContext?.isRootWelcomeMenu });
           if (promptContext && !isFreshNumberedPromptContext(promptContext, now, ttlHours)) {
+            console.log('[GenericSubmenuHandler] Context expired, clearing');
             promptContext = null;
           }
 
           if (!promptContext) {
+            console.log('[GenericSubmenuHandler] Trying to parse from lastBotMessage');
             const lastBot = await getLastBotMessage(sessionData, chatId);
             const parsed = buildNumberedPromptContext(lastBot);
+            console.log('[GenericSubmenuHandler] Parsed from lastBot:', { hasParsed: !!parsed, isRootWelcomeMenu: parsed?.isRootWelcomeMenu });
             if (parsed && !parsed.isRootWelcomeMenu && isFreshNumberedPromptContext(parsed, now, ttlHours)) {
               promptContext = parsed;
+              console.log('[GenericSubmenuHandler] Using parsed context from lastBot');
             }
           }
 
           if (promptContext && !promptContext.isRootWelcomeMenu) {
+            console.log('[GenericSubmenuHandler] Processing non-root submenu context');
             const options = parseNumberedOptionsFromBotMessage(promptContext.text || '');
             const chosen = options && options[selection] ? String(options[selection]).trim() : '';
             const optionCount = options && typeof options === 'object' ? Object.keys(options).length : 0;
@@ -7067,6 +7116,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 chatId,
                 selection,
                 optionCount,
+                chosen,
                 contextPreview: String(promptContext.text || '').slice(0, 120)
               });
 
