@@ -1710,10 +1710,41 @@ function ensureThreePartFlow(answer, question, style = null) {
   if (!raw) return raw;
 
   // Split by double newline blocks (the RAG prompt mandates this).
-  const blocks = raw
+  let blocks = raw
     .split(/\n{2,}/)
     .map(b => String(b || '').trim())
     .filter(Boolean);
+
+  // If everything is in one block but ends with a follow-up question, try
+  // to split the final question off (some rule-based outputs embed the
+  // follow-up on the same paragraph). This avoids duplicating body+followup
+  // when we later reconstruct header/body/follow-up.
+  if (blocks.length === 1) {
+    const single = blocks[0];
+    if (/\?$/.test(single)) {
+      const lastNewline = single.lastIndexOf('\n');
+      if (lastNewline >= 0) {
+        const tail = single.slice(lastNewline + 1).trim();
+        if (tail && /\?$/.test(tail) && tail.length <= 240) {
+          const head = single.slice(0, lastNewline).trim();
+          blocks = [];
+          if (head) blocks.push(head);
+          if (tail) blocks.push(tail);
+        } else {
+          const lastDouble = single.lastIndexOf('\n\n');
+          if (lastDouble >= 0) {
+            const head2 = single.slice(0, lastDouble).trim();
+            const tail2 = single.slice(lastDouble + 2).trim();
+            if (tail2 && /\?$/.test(tail2)) {
+              blocks = [];
+              if (head2) blocks.push(head2);
+              if (tail2) blocks.push(tail2);
+            }
+          }
+        }
+      }
+    }
+  }
 
   const last = blocks.length ? blocks[blocks.length - 1] : '';
   const first = blocks.length ? blocks[0] : '';
@@ -1971,8 +2002,9 @@ function tryStructuredScheduleAnswer(question, top) {
           : `${choicesArr.slice(0, -1).join(', ')}, atau ${choicesArr[choicesArr.length - 1]}`;
       out.push(`Kakak mau ambil ${choices}?`);
 
+      const rawAnswer = out.join('\n').trim();
       return {
-        answer: out.join('\n').trim(),
+        answer: rawAnswer,
         source: 'rag-schedule-rule-grouped'
       };
     }
@@ -4357,7 +4389,14 @@ async function query(question, topK = 3, options = null) {
     }
 
     // Final cleanup bahasa agar jawaban lebih natural untuk user
-    finalAnswer = formatRagAnswer(finalAnswer, aiResult.model || 'ai', 'HIGH', question);
+    // Jika AI sudah mengembalikan reply yang sudah ter-format (`isStructured`),
+    // hindari mem-format ulang untuk mencegah duplikasi.
+    if (!(aiResult && aiResult.isStructured)) {
+      finalAnswer = formatRagAnswer(finalAnswer, aiResult.model || 'ai', 'HIGH', question);
+    } else {
+      // AI sudah melakukan struktur 3-bagian; lakukan minimal language cleanup saja
+      finalAnswer = cleanAnswerLanguage(finalAnswer);
+    }
 
     return {
       success: true,

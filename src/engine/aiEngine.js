@@ -335,6 +335,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         return {
           success: true,
           reply: fallbackEmpty,
+          isStructured: true,
           model: this.model,
           usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
         };
@@ -495,6 +496,7 @@ SOURCE_CHUNKS:
       return {
         success: true,
         reply,
+        isStructured: true,
         model: this.model,
         usage: {
           promptTokens: completion.usage?.prompt_tokens,
