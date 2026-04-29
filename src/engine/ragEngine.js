@@ -1584,6 +1584,57 @@ function tryStructuredProgramRegistrationFeeAnswer(rawQuestion) {
   };
 }
 
+// Jika user menanyakan "pendaftaran <prodi>", tampilkan menu singkat pilihan informasi
+// (Biaya / Jadwal PMB / Syarat & dokumen / Kontak PMB) supaya tidak langsung mengirim
+// potongan dokumen panjang ketika user hanya ingin opsi.
+function tryStructuredProgramRegistrationMenuAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion);
+  const q = String(currentQ || '').trim();
+  if (!q) return null;
+  const qLower = q.toLowerCase();
+
+  if (!/\bpendaftaran\b/i.test(qLower)) return null;
+
+  // If user already asks for detailed fee or detailed components, let the fee handler run.
+  if (/(biaya|rincian|detail|berapa|dpp|pendaftaran|per\s*semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) return null;
+
+  const detectProgram = () => {
+    if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(qLower)) return { program: 'Sistem Komputer', key: 'sk' };
+    if (/sistem\s+informasi|\bprodi\s*si\b|\bjurusan\s*si\b/i.test(qLower)) return { program: 'Sistem Informasi', key: 's1' };
+    if (/teknologi\s+informasi|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(qLower)) return { program: 'Teknologi Informasi', key: 's1' };
+    if (/bisnis\s+digital|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(qLower)) return { program: 'Bisnis Digital', key: 's1' };
+
+    if (/\b(prodi|program\s+studi|jurusan)\b/i.test(qLower)) {
+      const m = /\b(ti|si|bd|sk)\b/i.exec(qLower);
+      if (m && m[1]) {
+        const code = m[1].toLowerCase();
+        if (code === 'sk') return { program: 'Sistem Komputer', key: 'sk' };
+        if (code === 'si') return { program: 'Sistem Informasi', key: 's1' };
+        if (code === 'ti') return { program: 'Teknologi Informasi', key: 's1' };
+        if (code === 'bd') return { program: 'Bisnis Digital', key: 's1' };
+      }
+    }
+
+    return null;
+  };
+
+  const prog = detectProgram();
+  if (!prog) return null;
+
+  const lines = [];
+  lines.push(`Siap, untuk Prodi ${prog.program},`);
+  lines.push('Kakak mau info yang mana?');
+  lines.push('');
+  lines.push('- Biaya (pendaftaran/DPP/semester/skema cicilan)');
+  lines.push('- Jadwal PMB');
+  lines.push('- Syarat & dokumen');
+  lines.push('- Kontak PMB');
+  lines.push('');
+  lines.push('Balas misalnya: "biaya" atau "rincian biaya".');
+
+  return { answer: lines.join('\n'), source: 'rag-program-registration-menu' };
+}
+
 // Bersihkan beberapa frasa yang kurang nyaman dibaca user
 function cleanAnswerLanguage(answer) {
   if (!answer || typeof answer !== 'string') return answer;
@@ -3894,6 +3945,15 @@ async function query(question, topK = 3, options = null) {
 
     // Deterministic rule: short question "biaya pendaftaran prodi SI/TI/BD/SK" should return a short answer.
     // Avoids WhatsApp send failures due to overly long breakdown answers.
+    try {
+      const regMenu = tryStructuredProgramRegistrationMenuAnswer(question);
+      if (regMenu && regMenu.answer) {
+        return wrapRagResult(cleanAnswerLanguage(regMenu.answer), regMenu.source || 'rag-program-registration-menu', 'HIGH', question);
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Program registration-menu early rule failed');
+    }
+
     try {
       const feeReg = tryStructuredProgramRegistrationFeeAnswer(question);
       if (feeReg && feeReg.answer) {
