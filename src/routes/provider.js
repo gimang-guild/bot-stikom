@@ -7110,7 +7110,55 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const optionCount = options && typeof options === 'object' ? Object.keys(options).length : 0;
 
             if (chosen && selection >= 1 && selection <= optionCount) {
-              text = chosen;
+              const directQuery = inferWelcomeMenuDirectQueryFromLabel(chosen);
+              const effective = inferWelcomeMenuEffectiveSelectionFromLabel(chosen);
+              if (directQuery) {
+                text = directQuery;
+                console.log('[GenericSubmenuHandler] Converted submenu label to direct query', { chatId, selection, chosen, directQuery });
+              } else if (effective === 'handover' || labelLooksLikeAdminHandover(chosen)) {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, handoverOffered: true, handoverOfferedAt: now.toISOString() };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+                await sendBotMessage(chatId, buildHandoverOfferMessage());
+                return res.send({ ok: true, source: 'generic_submenu_handover', selection, chosen });
+              } else if (effective === 'location' || labelLooksLikeCampusLocation(chosen)) {
+                const question = 'Berikan lokasi/alamat kampus ITB STIKOM Bali (Denpasar/Renon, Jimbaran, Abiansemal) dan kontak singkat jika ada.';
+                let answer = null;
+                if (isRagEnabled()) {
+                  if (hasActiveTrainingData || allowIndexFallbackNoDb) {
+                    const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+                    const ragResult = await ragQueryWithEval(chatId, question, topK, { answerQuestion: question, minScore: 0 });
+                    if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
+                  }
+                }
+                if (!answer) {
+                  try {
+                    const enableWeb = String(process.env.ENABLE_WEB_SEARCH_FALLBACK || 'false').toLowerCase() === 'true';
+                    if (enableWeb) {
+                      const web = await webSearchFallbackAnswer('Lokasi dan alamat kampus ITB STIKOM Bali (Denpasar/Renon, Jimbaran, Abiansemal) beserta kontak', {
+                        seedUrl: process.env.WEB_SEARCH_SEED_URL || 'https://www.stikom-bali.ac.id/id/'
+                      });
+                      if (web && web.ok && web.answer) answer = web.answer;
+                    }
+                  } catch (e) {
+                    logger.warn({ err: e.message }, '[Provider] Location web fallback failed');
+                  }
+                }
+                if (!answer) {
+                  answer = 'Untuk lokasi kampus, kakak ingin yang mana: Denpasar/Renon, Jimbaran, atau Abiansemal? Nanti saya kirim alamat & kontak yang tersedia.';
+                }
+                await sendBotMessage(chatId, answer);
+                return res.send({ ok: true, source: 'generic_submenu_location', selection, chosen });
+              } else {
+                text = `Tolong jelaskan tentang: ${chosen}`;
+                console.log('[GenericSubmenuHandler] Routed submenu label as generic topic', { chatId, selection, chosen });
+              }
+
               contextualNumericHandled = true;
               console.log('[ProviderRoute] Generic numbered submenu selection applied', {
                 chatId,
