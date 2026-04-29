@@ -2974,7 +2974,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
 
 }
 
-function tryStructuredFeeBreakdownAnswer(question, top) {
+function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   if (!question) return null;
   const currentQ = extractCurrentUserQuestionText(question);
   const qLower = String(currentQ || '').toLowerCase();
@@ -3017,6 +3017,15 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   // which must not override the user's current intent (e.g., HELP).
   const qAllLower = String(question || '').toLowerCase();
   const qProgramLower = String(currentQ || '').toLowerCase();
+  const conversationContext = String(opts && typeof opts.conversationContext === 'string' ? opts.conversationContext : '').toLowerCase();
+  const topText = Array.isArray(top)
+    ? top.map(item => String(item && item.chunk ? item.chunk : '')).join('\n')
+    : '';
+  const topTrainingIds = new Set(
+    Array.isArray(top)
+      ? top.map(item => item && item.trainingId ? String(item.trainingId) : '').filter(Boolean)
+      : []
+  );
 
   const detectProgramKey = (textLower, opts = null) => {
     if (!textLower) return null;
@@ -3067,6 +3076,27 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
     }
   }
 
+  if (!programKey && conversationContext) {
+    programKey = detectProgramKey(conversationContext, { allowDualDegree: true, allowLooseProgramCode: true });
+  }
+
+  if (!programKey && topText) {
+    programKey = detectProgramKey(topText, { allowDualDegree: true, allowLooseProgramCode: true });
+  }
+
+  // When the current question is too generic (e.g. just "biaya"), prefer the
+  // current retrieval context before scanning the whole index. This keeps the
+  // answer tied to the file currently being discussed in chat.
+  const currentQuestionLooksGenericCost =
+    /^(biaya|rincian\s+biaya|detail\s+biaya|komponen\s+biaya|biaya\s+lainnya|lainnya)$/i.test(qLower.trim()) ||
+    (qLower.trim().length <= 12 && /(biaya|rincian|detail|komponen)/i.test(qLower));
+  const topLooksFeeRelated = /(biaya|pendaftaran|dpp|semester|pendidikan|registrasi|pengalaman\s+industri|kaos|jas|almamater|potongan|cicil|cicilan)/i.test(topText);
+
+  let preferTopContext = false;
+  if (!programKey && currentQuestionLooksGenericCost && topTrainingIds.size > 0 && topLooksFeeRelated) {
+    preferTopContext = true;
+  }
+
   // If user mentions Dual Degree generically (without specifying UTB/DNUI/HELP),
   // ask which partner they mean because potongan biaya untuk Dual Degree tercantum
   // di dokumen UTB/DNUI/HELP masing-masing.
@@ -3091,7 +3121,13 @@ function tryStructuredFeeBreakdownAnswer(question, top) {
   const fullIndex = loadIndex();
   let candidates = [];
 
-  if (programKey) {
+  if (preferTopContext) {
+    candidates = fullIndex
+      .filter(item => item && topTrainingIds.has(String(item.trainingId || '')))
+      .map(item => (item && item.chunk ? String(item.chunk) : ''));
+  }
+
+  if (programKey && !candidates.length) {
     const keyRe =
       programKey === 'dnui'
         ? /(\bDNUI\b|DALIAN\s+NEUSOFT)/i
@@ -3837,7 +3873,7 @@ async function query(question, topK = 3, options = null) {
     // Deterministic rule: fee breakdown for UTB/DNUI/HELP should not depend on retrieval.
     // This prevents "Tidak ada jawaban" when strict/coverage guards reject the retrieved top-K.
     try {
-      const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null);
+      const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null, opts);
       if (feeBreakdownEarly && feeBreakdownEarly.answer) {
         return wrapRagResult(cleanAnswerLanguage(feeBreakdownEarly.answer), feeBreakdownEarly.source, 'HIGH', question);
       }
@@ -4211,7 +4247,7 @@ async function query(question, topK = 3, options = null) {
     }
 
     // Coba rule-based extraction untuk rangkuman rincian biaya (terutama dual degree)
-    const feeBreakdown = tryStructuredFeeBreakdownAnswer(question, top);
+    const feeBreakdown = tryStructuredFeeBreakdownAnswer(question, top, opts);
     if (feeBreakdown) {
       return {
         success: true,
