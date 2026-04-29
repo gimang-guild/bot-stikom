@@ -1496,7 +1496,7 @@ function tryStructuredCurrentOpenWavesAnswer(question) {
   return null;
 }
 
-function tryStructuredProgramRegistrationFeeAnswer(rawQuestion) {
+function tryStructuredProgramRegistrationFeeAnswer(rawQuestion, opts) {
   const currentQ = extractCurrentUserQuestionText(rawQuestion);
   const q = String(currentQ || '').trim();
   if (!q) return null;
@@ -1509,28 +1509,42 @@ function tryStructuredProgramRegistrationFeeAnswer(rawQuestion) {
   if (/(rincian|detail|komponen|dpp|semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) return null;
 
   // Detect program hint (S1 SI/TI/BD share one table; SK has its own table).
-  const detectProgram = () => {
-    if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(qLower)) return { program: 'Sistem Komputer', key: 'sk' };
-    if (/sistem\s+informasi|\bprodi\s*si\b|\bjurusan\s*si\b/i.test(qLower)) return { program: 'Sistem Informasi', key: 's1' };
-    if (/teknologi\s+informasi|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(qLower)) return { program: 'Teknologi Informasi', key: 's1' };
-    if (/bisnis\s+digital|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(qLower)) return { program: 'Bisnis Digital', key: 's1' };
+  const detectProgram = (sourceText) => {
+    const s = String(sourceText || qLower || '').toLowerCase();
+    if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(s)) return { program: 'Sistem Komputer', key: 'sk' };
+    if (/sistem\s+informasi|\bprodi\s*si\b|\bjurusan\s*si\b/i.test(s)) return { program: 'Sistem Informasi', key: 's1' };
+    if (/teknologi\s+informasi|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(s)) return { program: 'Teknologi Informasi', key: 's1' };
+    if (/bisnis\s+digital|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(s)) return { program: 'Bisnis Digital', key: 's1' };
+    if (/manajemen|\bprodi\s*manajemen\b|\bjurusan\s*manajemen\b/i.test(s)) return { program: 'Manajemen', key: 's1' };
+    if (/akuntansi|\bprodi\s*akuntansi\b|\bjurusan\s*akuntansi\b/i.test(s)) return { program: 'Akuntansi', key: 's1' };
+    if (/desain\s+komunikasi|dkv|desain komunikasi visual|\bprodi\s*desain\s*komunikasi\b/i.test(s)) return { program: 'Desain Komunikasi', key: 's1' };
+    if (/multimedia|\bprodi\s*multimedia\b|\bjurusan\s*multimedia\b/i.test(s)) return { program: 'Multimedia', key: 's1' };
 
     // Loose code parsing only when tied to program context.
-    if (/\b(prodi|program\s+studi|jurusan)\b/i.test(qLower)) {
-      const m = /\b(ti|si|bd|sk)\b/i.exec(qLower);
+    if (/\b(prodi|program\s+studi|jurusan)\b/i.test(s)) {
+      const m = /\b(ti|si|bd|sk|manajemen|akuntansi|dkv|multimedia)\b/i.exec(s);
       if (m && m[1]) {
         const code = m[1].toLowerCase();
         if (code === 'sk') return { program: 'Sistem Komputer', key: 'sk' };
         if (code === 'si') return { program: 'Sistem Informasi', key: 's1' };
         if (code === 'ti') return { program: 'Teknologi Informasi', key: 's1' };
         if (code === 'bd') return { program: 'Bisnis Digital', key: 's1' };
+        if (code === 'manajemen') return { program: 'Manajemen', key: 's1' };
+        if (code === 'akuntansi') return { program: 'Akuntansi', key: 's1' };
+        if (code === 'dkv') return { program: 'Desain Komunikasi', key: 's1' };
+        if (code === 'multimedia') return { program: 'Multimedia', key: 's1' };
       }
     }
 
     return null;
   };
 
-  const prog = detectProgram();
+  // Try detection from several sources: current question, opts.conversationContext, and opts.lastProgramHint
+  let prog = detectProgram(qLower);
+  const ctxText = opts && opts.conversationContext ? String(opts.conversationContext || '') : '';
+  if (!prog && ctxText) prog = detectProgram(ctxText.toLowerCase());
+  const hint = opts && opts.lastProgramHint ? String(opts.lastProgramHint || '') : '';
+  if (!prog && hint) prog = detectProgram(hint.toLowerCase());
   if (!prog) return null;
 
   const fullIndex = loadIndex();
@@ -3961,7 +3975,7 @@ async function query(question, topK = 3, options = null) {
     }
 
     try {
-      const feeReg = tryStructuredProgramRegistrationFeeAnswer(question);
+      const feeReg = tryStructuredProgramRegistrationFeeAnswer(question, opts);
       if (feeReg && feeReg.answer) {
         return wrapRagResult(cleanAnswerLanguage(feeReg.answer), feeReg.source || 'rag-program-fee-registration', 'HIGH', question);
       }
