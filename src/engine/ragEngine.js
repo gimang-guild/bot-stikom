@@ -1601,7 +1601,7 @@ function tryStructuredProgramRegistrationFeeAnswer(rawQuestion, opts) {
 // Jika user menanyakan "pendaftaran <prodi>", tampilkan menu singkat pilihan informasi
 // (Biaya / Jadwal PMB / Syarat & dokumen / Kontak PMB) supaya tidak langsung mengirim
 // potongan dokumen panjang ketika user hanya ingin opsi.
-function tryStructuredProgramRegistrationMenuAnswer(rawQuestion) {
+function tryStructuredProgramRegistrationMenuAnswer(rawQuestion, opts) {
   const currentQ = extractCurrentUserQuestionText(rawQuestion);
   const q = String(currentQ || '').trim();
   if (!q) return null;
@@ -1615,27 +1615,19 @@ function tryStructuredProgramRegistrationMenuAnswer(rawQuestion) {
   // treating them as detailed fee requests.
   if (/(biaya|rincian|detail|berapa|dpp|per\s*semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) return null;
 
-  const detectProgram = () => {
-    if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(qLower)) return { program: 'Sistem Komputer', key: 'sk' };
-    if (/sistem\s+informasi|\bprodi\s*si\b|\bjurusan\s*si\b/i.test(qLower)) return { program: 'Sistem Informasi', key: 's1' };
-    if (/teknologi\s+informasi|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(qLower)) return { program: 'Teknologi Informasi', key: 's1' };
-    if (/bisnis\s+digital|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(qLower)) return { program: 'Bisnis Digital', key: 's1' };
-
-    if (/\b(prodi|program\s+studi|jurusan)\b/i.test(qLower)) {
-      const m = /\b(ti|si|bd|sk)\b/i.exec(qLower);
-      if (m && m[1]) {
-        const code = m[1].toLowerCase();
-        if (code === 'sk') return { program: 'Sistem Komputer', key: 'sk' };
-        if (code === 'si') return { program: 'Sistem Informasi', key: 's1' };
-        if (code === 'ti') return { program: 'Teknologi Informasi', key: 's1' };
-        if (code === 'bd') return { program: 'Bisnis Digital', key: 's1' };
-      }
-    }
-
+  const detectProgram = (src) => {
+    const s = String(src || qLower || '').toLowerCase();
+    if (/\bprodi\b.*\bsk\b|\bsistem\s+komputer\b|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(s)) return { program: 'Sistem Komputer', key: 'sk' };
+    if (/\bprodi\b.*\bsi\b|\bsistem\s+informasi\b|\bprodi\s*si\b|\bjurusan\s*si\b/i.test(s)) return { program: 'Sistem Informasi', key: 's1' };
+    if (/\bprodi\b.*\bti\b|\bteknologi\s+informasi\b|\bprodi\s*ti\b|\bjurusan\s*ti\b/i.test(s)) return { program: 'Teknologi Informasi', key: 's1' };
+    if (/\bprodi\b.*\bbd\b|\bbisnis\s+digital\b|\bprodi\s*bd\b|\bjurusan\s*bd\b/i.test(s)) return { program: 'Bisnis Digital', key: 's1' };
     return null;
   };
 
-  const prog = detectProgram();
+  // Prefer detection from current user question; fallback to conversationContext only
+  let prog = detectProgram(qLower);
+  const ctxText = opts && opts.conversationContext ? String(opts.conversationContext || '').toLowerCase() : '';
+  if (!prog && ctxText) prog = detectProgram(ctxText);
   if (!prog) return null;
 
   const lines = [];
