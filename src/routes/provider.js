@@ -8596,6 +8596,24 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (looksLikePendaftaranProdi && !asksDetail) {
         const early = await ragQuery(text, parseInt(process.env.RAG_TOP_K || '3', 10), merged);
         if (early && early.success && early.answer) {
+          try {
+            // Persist a short-lived session flag so concurrent duplicate webhook
+            // handling or later rules won't resend the same program menu.
+            const currentState = session ? session.state : 'root';
+            const prevData = sessionData || {};
+            const newData = {
+              ...prevData,
+              pendingProgramInfoMenu: { ts: new Date().toISOString(), hint: text }
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramInfoMenu (early reg-menu)');
+          }
+
           await sendBotMessage(chatId, early.answer);
           return res.send({ ok: true, source: 'registration_menu_early' });
         }

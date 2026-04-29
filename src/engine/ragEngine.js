@@ -1596,7 +1596,10 @@ function tryStructuredProgramRegistrationMenuAnswer(rawQuestion) {
   if (!/\bpendaftaran\b/i.test(qLower)) return null;
 
   // If user already asks for detailed fee or detailed components, let the fee handler run.
-  if (/(biaya|rincian|detail|berapa|dpp|pendaftaran|per\s*semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) return null;
+  // Note: do NOT include "pendaftaran" here because this function should handle
+  // queries that mention "pendaftaran <prodi>" and offer choices instead of
+  // treating them as detailed fee requests.
+  if (/(biaya|rincian|detail|berapa|dpp|per\s*semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) return null;
 
   const detectProgram = () => {
     if (/sistem\s+komputer|\bprodi\s*sk\b|\bjurusan\s*sk\b/i.test(qLower)) return { program: 'Sistem Komputer', key: 'sk' };
@@ -1631,6 +1634,9 @@ function tryStructuredProgramRegistrationMenuAnswer(rawQuestion) {
   lines.push('- Kontak PMB');
   lines.push('');
   lines.push('Balas misalnya: "biaya" atau "rincian biaya".');
+  lines.push('');
+  // Recommend the most useful next action for most users
+  lines.push('Rekomendasi: Biaya — untuk melihat nilai pendaftaran cepat dan ringkasan komponen.');
 
   return { answer: lines.join('\n'), source: 'rag-program-registration-menu' };
 }
