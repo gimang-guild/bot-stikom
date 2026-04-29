@@ -8583,6 +8583,27 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Fee pre-handler failed');
     }
 
+    // Special-case: if user asks "pendaftaran <prodi>", prefer deterministic
+    // registration menu before running keyword rules to avoid duplicate fallback
+    // replies coming from both keyword DB and AI fallback. This mirrors
+    // tryStructuredProgramRegistrationMenuAnswer() in ragEngine but runs
+    // earlier to short-circuit keyword rules.
+    try {
+      const txt = String(text || '').trim();
+      const txtLower = txt.toLowerCase();
+      const looksLikePendaftaranProdi = /\bpendaftaran\b/i.test(txtLower) && /\b(sk|si|ti|bd|sistem komputer|sistem informasi|teknologi informasi|bisnis digital|jurusan|prodi|program studi)\b/i.test(txtLower);
+      const asksDetail = /(biaya|rincian|detail|berapa|dpp|per\s*semester|cicil|cicilan|skema\s+pembayaran)/i.test(txtLower);
+      if (looksLikePendaftaranProdi && !asksDetail) {
+        const early = await ragQuery(text, parseInt(process.env.RAG_TOP_K || '3', 10), merged);
+        if (early && early.success && early.answer) {
+          await sendBotMessage(chatId, early.answer);
+          return res.send({ ok: true, source: 'registration_menu_early' });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] registration-menu early path failed');
+    }
+
     // Keyword replies (exact / starts_with / contains / regex)
     // Use to short-circuit before RAG/AI to save credits.
     if (!envFlag('DISABLE_KEYWORD_RULES', false)) {
