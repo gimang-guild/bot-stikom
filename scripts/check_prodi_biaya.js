@@ -13,8 +13,31 @@
       const ans = (r && r.answer) ? String(r.answer).trim() : '';
       const isDup = !!ans.match(/^([\s\S]+)\1$/);
       const pendaftaranCount = (ans.match(/Pendaftaran/gi)||[]).length;
-      const hasTotal = /Total biaya|Biaya pendidikan per semester|UKT|Total biaya awal masuk/gi.test(ans);
-      results.push({prodi:p, source:r && r.source ? r.source : null, pendaftaranCount, hasTotal, duplicated:isDup, length: ans.length});
+      const hasExplicitTotal = /Total biaya|Biaya pendidikan per semester|UKT|Total biaya awal masuk/gi.test(ans);
+      const hasComputedTotal = /Total \(dihitung\)\s*:\s*Rp\s*[0-9.]+/i.test(ans);
+
+      // Fallback: try to compute total by summing all Rp values present in the answer
+      const moneyRe = /Rp\s*([0-9]{1,3}(?:\.[0-9]{3})+)/g;
+      let m; let sum = 0; const found = [];
+      while ((m = moneyRe.exec(ans)) !== null) {
+        const digits = m[1].replace(/\./g, '');
+        const n = parseInt(digits, 10);
+        if (Number.isFinite(n) && n > 0) { sum += n; found.push(n); }
+      }
+
+      const computedTotal = sum > 0 ? sum : null;
+      const hasTotal = hasExplicitTotal || hasComputedTotal || computedTotal !== null;
+
+      results.push({
+        prodi: p,
+        source: r && r.source ? r.source : null,
+        pendaftaranCount,
+        hasExplicitTotal,
+        hasComputedTotal,
+        computedTotal,
+        duplicated: isDup,
+        length: ans.length
+      });
     } catch (e) {
       results.push({prodi:p, error: String(e)});
     }

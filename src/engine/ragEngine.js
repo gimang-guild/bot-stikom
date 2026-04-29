@@ -3873,6 +3873,18 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
 
   const out = [opener, '', ...bullets];
   if (note) out.push('', note);
+  // If the source document doesn't include an explicit total, compute one from parsed rows
+  try {
+    const totalInt = sortedItems.reduce((sum, it) => sum + (parseMoneyToInt(it.amount) || 0), 0);
+    const mentionsTotalInSource = /total\s+biaya|total\s+awal\s+masuk|subtotal|subtotal\s+awal\s+masuk/i.test(noteText) || consolidatedItems.some(it => /\btotal\b/i.test(String(it.label || '')));
+    if (totalInt > 0 && !mentionsTotalInSource) {
+      const formatTotal = (n) => 'Rp ' + String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+      out.push('', `Total (dihitung): ${formatTotal(totalInt)}`);
+    }
+  } catch (e) {
+    // ignore computation errors and continue
+  }
+
   out.push('', 'Mau saya rangkum juga skema potongan per gelombangnya?');
 
   return {

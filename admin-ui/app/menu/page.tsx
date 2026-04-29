@@ -59,6 +59,7 @@ function menuLabelFromText(text: string) {
 export default function MenuPage() {
   const [items, setItems] = useState<MenuItem[] | null>(null)
   const [itemsError, setItemsError] = useState<string | null>(null)
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set())
   const [addOpen, setAddOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -268,6 +269,130 @@ export default function MenuPage() {
       status: 'active',
     }))
   }, [items])
+
+  const menuTree = useMemo(() => {
+    if (!items) return [] as Array<MenuItem & { children: Array<MenuItem & { children: any[] }> }>
+
+    const byId = new Map<string, MenuItem & { children: Array<MenuItem & { children: any[] }> }>()
+    for (const item of items) {
+      if (!item || !item.id) continue
+      byId.set(item.id, { ...item, children: [] })
+    }
+
+    const roots: Array<MenuItem & { children: Array<MenuItem & { children: any[] }> }> = []
+    for (const node of byId.values()) {
+      if (node.parentId && byId.has(node.parentId)) {
+        byId.get(node.parentId)!.children.push(node)
+      } else {
+        roots.push(node)
+      }
+    }
+
+    const sortNodes = (nodes: Array<MenuItem & { children: any[] }>) => {
+      nodes.sort((a, b) => {
+        const byOrder = (a.order || 0) - (b.order || 0)
+        if (byOrder !== 0) return byOrder
+        return menuLabelFromText(a.text).localeCompare(menuLabelFromText(b.text))
+      })
+      for (const node of nodes) sortNodes(node.children)
+    }
+
+    sortNodes(roots)
+    return roots
+  }, [items])
+
+  function toggleExpanded(menuId: string) {
+    const id = String(menuId || '').trim()
+    if (!id) return
+    setExpandedIds((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function renderMenuNode(node: MenuItem & { children: any[] }, depth = 0) {
+    const title = menuLabelFromText(node.text)
+    const hasChildren = Array.isArray(node.children) && node.children.length > 0
+    const isExpanded = expandedIds.has(node.id)
+
+    return (
+      <div key={node.id} className={depth > 0 ? 'pl-6' : ''}>
+        <Card
+          className={`p-6 transition-colors ${hasChildren ? 'cursor-pointer hover:bg-muted/50' : ''}`}
+          onClick={hasChildren ? () => toggleExpanded(node.id) : undefined}
+          role={hasChildren ? 'button' : undefined}
+          aria-expanded={hasChildren ? isExpanded : undefined}
+          tabIndex={hasChildren ? 0 : undefined}
+          onKeyDown={hasChildren ? (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              toggleExpanded(node.id)
+            }
+          } : undefined}
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-lg font-semibold truncate">{title}</h3>
+                  <p className="text-sm text-muted-foreground break-all">{node.key}</p>
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Badge variant="outline">order {node.order || 0}</Badge>
+                <Badge variant="outline">
+                  parent {node.parentId ? node.parentId.slice(0, 8) : '—'}
+                </Badge>
+                <Badge variant="outline">id {node.id.slice(0, 8)}</Badge>
+                {hasChildren ? (
+                  <Badge variant="outline">{node.children.length} sub-items</Badge>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <Badge variant="default">active</Badge>
+              <div className="flex gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    openEditDialog(node.id)
+                  }}
+                >
+                  <Edit2 className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    openDeleteDialog(node.id)
+                  }}
+                >
+                  <Trash2 className="h-4 w-4 text-red-500" />
+                </Button>
+              </div>
+              {hasChildren ? (
+                <ChevronRight className={`h-5 w-5 text-muted-foreground transition-transform ${isExpanded ? 'rotate-90' : ''}`} />
+              ) : null}
+            </div>
+          </div>
+        </Card>
+
+        {hasChildren && isExpanded ? (
+          <div className="mt-3 space-y-3">
+            {node.children.map((child) => renderMenuNode(child, depth + 1))}
+          </div>
+        ) : null}
+      </div>
+    )
+  }
 
   const parentOptions = useMemo(() => {
     const list = Array.isArray(items) ? items.slice() : []
@@ -519,66 +644,7 @@ export default function MenuPage() {
           </Card>
         ) : null}
 
-        {menuItems.map((item) => (
-          <Card
-            key={item.id}
-            className="p-6 hover:bg-muted/50 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex-1">
-                <div className="flex items-center gap-3">
-                  <div>
-                    <h3 className="text-lg font-semibold">{item.title}</h3>
-                    <p className="text-sm text-muted-foreground">{item.key}</p>
-                  </div>
-                </div>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <Badge variant="outline">order {item.order}</Badge>
-                  <Badge variant="outline">
-                    parent {item.parentId ? item.parentId.slice(0, 8) : '—'}
-                  </Badge>
-                  <Badge variant="outline">id {item.id.slice(0, 8)}</Badge>
-                  {item.submenu > 0 && (
-                    <Badge variant="outline">{item.submenu} sub-items</Badge>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3">
-                <Badge
-                  variant={item.status === 'active' ? 'default' : 'secondary'}
-                >
-                  {item.status}
-                </Badge>
-                <div className="flex gap-2">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={(e) => {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      openEditDialog(item.id)
-                    }}
-                  >
-                    <Edit2 className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={(e) => {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      openDeleteDialog(item.id)
-                    }}
-                  >
-                    <Trash2 className="h-4 w-4 text-red-500" />
-                  </Button>
-                </div>
-                <ChevronRight className="h-5 w-5 text-muted-foreground" />
-              </div>
-            </div>
-          </Card>
-        ))}
+        {menuTree.map((item) => renderMenuNode(item))}
       </div>
 
       <Card className="p-6 border-dashed">
