@@ -96,6 +96,9 @@ module.exports = function (provider) {
       if (Object.prototype.hasOwnProperty.call(sd, 'numericMenuShownAt')) delete sd.numericMenuShownAt;
       if (Object.prototype.hasOwnProperty.call(sd, 'lastNumericMenuSelection')) delete sd.lastNumericMenuSelection;
       if (Object.prototype.hasOwnProperty.call(sd, 'lastNumericMenuLabel')) delete sd.lastNumericMenuLabel;
+      if (Object.prototype.hasOwnProperty.call(sd, 'numberedPromptContext')) delete sd.numberedPromptContext;
+      if (Object.prototype.hasOwnProperty.call(sd, 'lastNumberedPromptSelection')) delete sd.lastNumberedPromptSelection;
+      if (Object.prototype.hasOwnProperty.call(sd, 'lastNumberedPromptLabel')) delete sd.lastNumberedPromptLabel;
     }
 
     return sd;
@@ -2462,6 +2465,31 @@ module.exports = function (provider) {
     return options;
   }
 
+  function buildNumberedPromptContext(message) {
+    const raw = String(message || '');
+    if (!raw.trim()) return null;
+
+    const options = parseNumberedOptionsFromBotMessage(raw);
+    const optionCount = options && typeof options === 'object' ? Object.keys(options).length : 0;
+    if (optionCount < 2) return null;
+
+    return {
+      ts: new Date().toISOString(),
+      text: raw,
+      optionCount,
+      isRootWelcomeMenu: looksLikeNumericWelcomeMenu(raw)
+    };
+  }
+
+  function isFreshNumberedPromptContext(context, nowValue, ttlHours = 24) {
+    if (!context || !context.ts) return false;
+    const ts = new Date(context.ts);
+    if (!ts || Number.isNaN(ts.getTime())) return false;
+    const nowMs = nowValue instanceof Date ? nowValue.getTime() : Date.now();
+    const ttlMs = Math.max(1, Number(ttlHours) || 24) * 60 * 60 * 1000;
+    return (nowMs - ts.getTime()) <= ttlMs;
+  }
+
   function augmentProgramStudyAnswer(answer) {
     const base = String(answer || '').trim();
     if (!base) return base;
@@ -2870,6 +2898,26 @@ module.exports = function (provider) {
     let source = '';
     if (lastBot && looksLikeNumericWelcomeMenu(lastBot)) source = lastBot;
     else if (!lastBot && welcomeSettingValue && looksLikeNumericWelcomeMenu(welcomeSettingValue)) source = welcomeSettingValue;
+    else if (welcomeSettingValue) {
+      const welcomeOpts = parseNumberedOptionsFromBotMessage(welcomeSettingValue);
+      const welcomeOptCount = welcomeOpts && typeof welcomeOpts === 'object' ? Object.keys(welcomeOpts).length : 0;
+      if (welcomeOptCount >= 2) {
+        const t = String(welcomeSettingValue || '').toLowerCase();
+        if (/(halo|selamat\s+datang|welcome|menu|double\s+degree|dual\s+degree|pmb|mahasiswa\s+baru)/i.test(t)) {
+          source = welcomeSettingValue;
+        }
+      }
+    }
+    if (!source && lastBot) {
+      const lastBotOpts = parseNumberedOptionsFromBotMessage(lastBot);
+      const lastBotOptCount = lastBotOpts && typeof lastBotOpts === 'object' ? Object.keys(lastBotOpts).length : 0;
+      if (lastBotOptCount >= 2) {
+        const t = String(lastBot || '').toLowerCase();
+        if (/(halo|selamat\s+datang|welcome|menu|double\s+degree|dual\s+degree|pmb|mahasiswa\s+baru)/i.test(t)) {
+          source = lastBot;
+        }
+      }
+    }
     else return '';
 
     const opts = parseNumberedOptionsFromBotMessage(source);
@@ -2894,12 +2942,20 @@ module.exports = function (provider) {
     // If the welcome menu is customized (e.g. PMB-specific options like "Cara Daftar"),
     // route by the option text instead of by the numeric selection.
     const isPmbContext = /(\bpmb\b|penerimaan\s+mahasiswa\s+baru|mahasiswa\s+baru|pendaftaran|\bdaftar\b)/i.test(t);
-    if (!isPmbContext) return null;
+    const isDualDegreeContext = /(dual\s*degree|double\s*degree|dalian|dnui|help\s+university)/i.test(t);
+    if (!isPmbContext && !isDualDegreeContext) return null;
 
     if (/(alur|cara\s+daftar|langkah|prosedur|tata\s+cara)/i.test(t)) return 'alur / cara daftar PMB';
     if (/(syarat|dokumen|berkas|persyaratan)/i.test(t)) return 'syarat dan dokumen PMB';
     if (/(jadwal|tanggal|deadline|penutupan|batas\s+waktu|sampai\s+kapan)/i.test(t)) return 'jadwal PMB';
     if (/(kontak|hubungi|whats?app|\bwa\b|telepon|telp|email)/i.test(t)) return 'kontak PMB';
+
+    if (isDualDegreeContext) {
+      if (/(help\s+university|malaysia)/i.test(t)) return 'Jelaskan program Double Degree HELP University, Malaysia';
+      if (/(dalian|dnui|neusoft|china)/i.test(t)) return 'Jelaskan program Double Degree Dalian Neusoft University of Information (DNUI), China';
+      if (/(keunggulan|unggulan|manfaat|plus|value)/i.test(t)) return 'Jelaskan keunggulan program Double Degree';
+      if (/(cara\s+daftar|alur|prosedur|pendaftaran)/i.test(t)) return 'Jelaskan cara daftar program Double Degree';
+    }
 
     return null;
   }
@@ -4639,6 +4695,25 @@ module.exports = function (provider) {
 
     const outboundText = sanitizeWhatsappText(autoToneOutboundText(extracted ? extracted.cleanedText : rawText));
     if (!String(outboundText || '').trim()) return;
+
+    try {
+      const promptContext = buildNumberedPromptContext(outboundText);
+      if (promptContext && !promptContext.isRootWelcomeMenu) {
+        const currentState = session ? session.state : 'root';
+        const newData = {
+          ...(sessionData || {}),
+          numberedPromptContext: promptContext
+        };
+        await prisma.session.upsert({
+          where: { chatId },
+          create: { chatId, state: currentState, data: newData },
+          update: { state: currentState, data: newData }
+        });
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Failed to persist numbered prompt context');
+    }
+
     if (OUTBOUND_TEXT_WINDOW_MS > 0) {
       const nowMs = Date.now();
       const prev = lastOutboundByChat.get(chatId);
@@ -6959,6 +7034,64 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Bare numeric re-show handler failed');
     }
 
+    // Generic numbered submenu selection:
+    // If the bot recently sent any numbered prompt that is NOT the main welcome menu,
+    // treat a bare numeric reply as selecting that submenu option.
+    try {
+      if (!contextualNumericHandled) {
+        const selection = getNumericMenuSelection(text);
+        if (selection) {
+          const ttlHours = parseInt(process.env.NUMERIC_MENU_TTL_HOURS || '24', 10);
+          let promptContext = sessionData && sessionData.numberedPromptContext ? sessionData.numberedPromptContext : null;
+          if (promptContext && !isFreshNumberedPromptContext(promptContext, now, ttlHours)) {
+            promptContext = null;
+          }
+
+          if (!promptContext) {
+            const lastBot = await getLastBotMessage(sessionData, chatId);
+            const parsed = buildNumberedPromptContext(lastBot);
+            if (parsed && !parsed.isRootWelcomeMenu && isFreshNumberedPromptContext(parsed, now, ttlHours)) {
+              promptContext = parsed;
+            }
+          }
+
+          if (promptContext && !promptContext.isRootWelcomeMenu) {
+            const options = parseNumberedOptionsFromBotMessage(promptContext.text || '');
+            const chosen = options && options[selection] ? String(options[selection]).trim() : '';
+            const optionCount = options && typeof options === 'object' ? Object.keys(options).length : 0;
+
+            if (chosen && selection >= 1 && selection <= optionCount) {
+              text = chosen;
+              contextualNumericHandled = true;
+              console.log('[ProviderRoute] Generic numbered submenu selection applied', {
+                chatId,
+                selection,
+                optionCount,
+                contextPreview: String(promptContext.text || '').slice(0, 120)
+              });
+
+              try {
+                const currentState = session ? session.state : 'root';
+                const newData = { ...(sessionData || {}) };
+                newData.lastNumberedPromptSelection = selection;
+                newData.lastNumberedPromptLabel = chosen;
+                delete newData.numberedPromptContext;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist generic numbered submenu selection');
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Generic numbered submenu handler failed');
+    }
+
     // Numeric welcome-menu selection (1-7)
     // Triggered only when the welcome message looks like a numbered menu and was recently shown.
     try {
@@ -7032,7 +7165,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         // Dynamic routing based on the actual welcome menu option text.
         // This prevents mismatches when welcome_message numbering is customized.
-        const welcomeLabel = resolveWelcomeMenuLabel(sessionData, welcomeSetting && welcomeSetting.value ? welcomeSetting.value : '', selection);
+        let welcomeLabel = resolveWelcomeMenuLabel(sessionData, welcomeSetting && welcomeSetting.value ? welcomeSetting.value : '', selection);
+        if (!welcomeLabel) {
+          const fallbackSource =
+            getLastBotMessageFromSessionData(sessionData) ||
+            (welcomeSetting && welcomeSetting.value ? String(welcomeSetting.value || '') : '');
+          if (fallbackSource) {
+            const fallbackOptions = parseNumberedOptionsFromBotMessage(fallbackSource);
+            const fallbackLabel = fallbackOptions && fallbackOptions[selection] ? String(fallbackOptions[selection]).trim() : '';
+            if (fallbackLabel) welcomeLabel = fallbackLabel;
+          }
+        }
 
         // If the label indicates a PMB-specific subtopic (e.g. "Cara Daftar"), rewrite the
         // message into a concrete query and continue normal processing (RAG/keyword/etc).
