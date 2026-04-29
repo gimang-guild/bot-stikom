@@ -1644,7 +1644,8 @@ function cleanAnswerLanguage(answer) {
 
   // Rapikan spasi berlebih yang mungkin muncul setelah penghapusan
   // Pastikan spasi setelah tanda baca seperti comma/semicolon/colon.
-  cleaned = cleaned.replace(/([,;:])([^\s])/g, '$1 $2');
+  // Hindari merusak format angka/jam seperti "500.000" atau "12:30".
+  cleaned = cleaned.replace(/([,;:])([^\s\n\d])/g, '$1 $2');
   // Tambahkan spasi pada kasus kata yang terhubung tanpa pemisah
   // Contoh: "KomputerBermain" -> "Komputer Bermain".
   cleaned = cleaned.replace(/([a-z0-9])([A-Z][a-z])/g, '$1 $2');
@@ -1654,7 +1655,10 @@ function cleanAnswerLanguage(answer) {
 
   cleaned = cleaned.replace(/\u00A0/g, ' ');
   cleaned = cleaned.replace(/\s+([,;.!?])/g, '$1');
-  cleaned = cleaned.replace(/([,;.!?])(?!\s|$)/g, '$1 ');
+  // Tambahkan spasi setelah tanda baca secara konservatif.
+  cleaned = cleaned.replace(/([,;:])([^\s\n\d])/g, '$1 $2');
+  cleaned = cleaned.replace(/([!?])([^\s\n])/g, '$1 $2');
+  cleaned = cleaned.replace(/([a-zà-ÿ])\.([A-Za-zÀ-ÿ])/g, '$1. $2');
 
   return cleaned.trim();
 }
@@ -1757,8 +1761,12 @@ function ensureThreePartFlow(answer, question, style = null) {
     return 'Siap, aku bantu jawab ya.';
   };
 
-  const hasHeader = isHeaderBlock(first) && !isFollowUpBlock(first);
   const hasFollowUp = isFollowUpBlock(last);
+  const headerCandidate = isHeaderBlock(first) && !isFollowUpBlock(first);
+  // Only treat the first block as a header when there's clearly room for a body.
+  // - If there is a follow-up block, we need at least 3 blocks (header + body + follow-up)
+  // - Otherwise, we need at least 2 blocks (header + body)
+  const hasHeader = headerCandidate && (hasFollowUp ? blocks.length >= 3 : blocks.length >= 2);
 
   let header = hasHeader ? first : buildHeader();
   let followUp = hasFollowUp ? last : chooseRagFollowUp(question, raw);
@@ -1819,10 +1827,10 @@ function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   return cleanAnswerLanguage(structured);
 }
 
-function wrapRagResult(answer, source, confidence = 'HIGH') {
+function wrapRagResult(answer, source, confidence = 'HIGH', question = null) {
   return {
     success: true,
-    answer: formatRagAnswer(answer, source, confidence),
+    answer: formatRagAnswer(answer, source, confidence, question),
     source,
     contexts: []
   };
@@ -3777,7 +3785,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const dualDegree = tryStructuredDualDegreeProgramsAnswer(question);
       if (dualDegree && dualDegree.answer) {
-        return wrapRagResult(cleanAnswerLanguage(dualDegree.answer), dualDegree.source, 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(dualDegree.answer), dualDegree.source, 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Dual-degree rule failed');
@@ -3788,7 +3796,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const dualDegreeFee = tryStructuredDualDegreeFeeAnswer ? tryStructuredDualDegreeFeeAnswer(question, indexForQuery) : null;
       if (dualDegreeFee && dualDegreeFee.answer) {
-        return wrapRagResult(cleanAnswerLanguage(dualDegreeFee.answer), dualDegreeFee.source, 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(dualDegreeFee.answer), dualDegreeFee.source, 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Dual-degree-fee rule failed');
@@ -3799,7 +3807,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null);
       if (feeBreakdownEarly && feeBreakdownEarly.answer) {
-        return wrapRagResult(cleanAnswerLanguage(feeBreakdownEarly.answer), feeBreakdownEarly.source, 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(feeBreakdownEarly.answer), feeBreakdownEarly.source, 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Fee-breakdown early rule failed');
@@ -3810,7 +3818,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const currentOpen = tryStructuredCurrentOpenWavesAnswer(extractCurrentUserQuestionText(question));
       if (currentOpen && currentOpen.answer) {
-        return wrapRagResult(cleanAnswerLanguage(currentOpen.answer), currentOpen.source || 'rag-current-open-waves', 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(currentOpen.answer), currentOpen.source || 'rag-current-open-waves', 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Current-open-waves early rule failed');
@@ -3821,7 +3829,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const feeReg = tryStructuredProgramRegistrationFeeAnswer(question);
       if (feeReg && feeReg.answer) {
-        return wrapRagResult(cleanAnswerLanguage(feeReg.answer), feeReg.source || 'rag-program-fee-registration', 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(feeReg.answer), feeReg.source || 'rag-program-fee-registration', 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Program registration-fee early rule failed');
@@ -3832,7 +3840,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const scholarshipEarly = tryStructuredScholarshipAnswer(question, ' ');
       if (scholarshipEarly && scholarshipEarly.answer) {
-        return wrapRagResult(cleanAnswerLanguage(scholarshipEarly.answer), scholarshipEarly.source || 'rag-scholarship-rule', 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(scholarshipEarly.answer), scholarshipEarly.source || 'rag-scholarship-rule', 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Scholarship early rule failed');
@@ -3842,7 +3850,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const rplEarly = tryStructuredRplAnswer(question);
       if (rplEarly && rplEarly.answer) {
-        return wrapRagResult(cleanAnswerLanguage(rplEarly.answer), rplEarly.source || 'rag-rpl', 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(rplEarly.answer), rplEarly.source || 'rag-rpl', 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] RPL early rule failed');
@@ -3853,7 +3861,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const campusAccEarly = tryStructuredCampusAccreditationAnswer(question, indexForQuery);
       if (campusAccEarly && campusAccEarly.answer) {
-        return wrapRagResult(cleanAnswerLanguage(campusAccEarly.answer), campusAccEarly.source, 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(campusAccEarly.answer), campusAccEarly.source, 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Campus-accreditation early rule failed');
@@ -3863,7 +3871,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const accred = tryStructuredAccreditationAnswer(question, indexForQuery);
       if (accred && accred.answer) {
-        return wrapRagResult(cleanAnswerLanguage(accred.answer), accred.source || 'rag-accreditation', 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(accred.answer), accred.source || 'rag-accreditation', 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Accreditation early rule failed');
@@ -3874,7 +3882,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const majorFit = await tryStructuredProgramRecommendationAnswer(question, indexForQuery);
       if (majorFit && majorFit.answer) {
-        return wrapRagResult(cleanAnswerLanguage(majorFit.answer), majorFit.source, 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(majorFit.answer), majorFit.source, 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Major-recommendation rule failed');
@@ -3884,7 +3892,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const overview = tryStructuredProgramOverviewAnswer(question);
       if (overview && overview.answer) {
-        return wrapRagResult(cleanAnswerLanguage(overview.answer), overview.source, 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(overview.answer), overview.source, 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Program-overview rule failed');
@@ -3894,7 +3902,7 @@ async function query(question, topK = 3, options = null) {
     try {
       const comp = tryStructuredProgramComparisonAnswer(question);
       if (comp && comp.answer) {
-        return wrapRagResult(cleanAnswerLanguage(comp.answer), comp.source, 'HIGH');
+        return wrapRagResult(cleanAnswerLanguage(comp.answer), comp.source, 'HIGH', question);
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Program-comparison rule failed');
@@ -3999,12 +4007,7 @@ async function query(question, topK = 3, options = null) {
 
             return {
               success: true,
-              answer: formatRagAnswer(
-                cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
-                'rag-lexical-fallback',
-                'HIGH',
-                question
-              ),
+              answer: formatRagAnswer(cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`), 'rag-lexical-fallback', 'HIGH', question),
               source: 'rag-lexical-fallback',
               contexts: [{
                 id: best.it.id,
@@ -4242,7 +4245,7 @@ async function query(question, topK = 3, options = null) {
       logger.error('[RAG] OPENAI_API_KEY tidak dikonfigurasi, tidak bisa memanggil OpenAI');
       return {
         success: true,
-        answer: 'Maaf, engine AI belum dikonfigurasi (OPENAI_API_KEY kosong), jadi saya belum bisa menjawab saat ini.',
+        answer: formatRagAnswer('Maaf, engine AI belum dikonfigurasi (OPENAI_API_KEY kosong), jadi saya belum bisa menjawab saat ini.', 'rag-no-ai', 'HIGH', question),
         source: 'rag-no-ai',
         contexts: top,
         confidenceScore: confidenceScoreTop
@@ -4297,12 +4300,7 @@ async function query(question, topK = 3, options = null) {
 
             return {
               success: true,
-              answer: formatRagAnswer(
-                cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`),
-                'rag-lexical-fallback',
-                'HIGH',
-                question
-              ),
+              answer: formatRagAnswer(cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`), 'rag-lexical-fallback', 'HIGH', question),
               source: 'rag-lexical-fallback',
               contexts: [{
                 id: best.it.id,
@@ -4358,7 +4356,7 @@ async function query(question, topK = 3, options = null) {
       logger.warn({ err: e.message }, '[RAG] Failed to append wave summary');
     }
 
-    // Final: enforce 3-part flow (header -> body -> follow-up) for all answers.
+    // Final cleanup bahasa agar jawaban lebih natural untuk user
     finalAnswer = formatRagAnswer(finalAnswer, aiResult.model || 'ai', 'HIGH', question);
 
     return {

@@ -57,7 +57,12 @@ function normalizeAnswerFormatting(text) {
   let out = text.replace(/\u00A0/g, ' ');
   out = out.replace(/[ \t]{2,}/g, ' ');
   out = out.replace(/\s+([,;.!?])/g, '$1');
-  out = out.replace(/([,;.!?])(?!\s|$)/g, '$1 ');
+  // Add space after punctuation conservatively to avoid breaking numeric formats like 500.000 or 12:30
+  out = out.replace(/,([^\s\n\d])/g, ', $1');
+  out = out.replace(/;([^\s\n])/g, '; $1');
+  out = out.replace(/:([^\s\n\d])/g, ': $1');
+  out = out.replace(/([!?])([^\s\n])/g, '$1 $2');
+  out = out.replace(/([a-zà-ÿ])\.([A-Za-zÀ-ÿ])/g, '$1. $2');
   out = out.replace(/\n[ \t]+/g, '\n');
   return out.trim();
 }
