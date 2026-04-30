@@ -829,6 +829,8 @@ module.exports = function (provider) {
   let cachedS1PendaftaranDiscountsMtimeMs = 0;
   let cachedPendaftaranDiscountsByProgram = null;
   let cachedPendaftaranDiscountsByProgramMtimeMs = 0;
+  let cachedDppScholarshipsByProgram = null;
+  let cachedDppScholarshipsByProgramMtimeMs = 0;
   let cachedBundledIndexCorpus = null;
   let cachedBundledIndexCorpusMtimeMs = 0;
   let cachedCampusLocations = null;
@@ -1591,6 +1593,144 @@ module.exports = function (provider) {
     }
   }
 
+      function extractDppScholarshipsFromBundledIndex(programKey = 's1') {
+        try {
+          if (!HAS_BUNDLED_RAG_INDEX) return null;
+
+          const key = String(programKey || 's1').toLowerCase().trim() || 's1';
+
+          const p = path.join(__dirname, '..', 'data', 'rag_index.json');
+          const st = fs.statSync(p);
+          const mtimeMs = st && st.mtimeMs ? st.mtimeMs : 0;
+
+          if (!cachedDppScholarshipsByProgram || cachedDppScholarshipsByProgramMtimeMs !== mtimeMs) {
+            cachedDppScholarshipsByProgram = {};
+            cachedDppScholarshipsByProgramMtimeMs = mtimeMs;
+          }
+
+          if (cachedDppScholarshipsByProgram && Object.prototype.hasOwnProperty.call(cachedDppScholarshipsByProgram, key)) {
+            return cachedDppScholarshipsByProgram[key];
+          }
+
+          const norm = getBundledIndexCorpus();
+          if (!norm || norm.length < 1000) {
+            cachedDppScholarshipsByProgram[key] = null;
+            return null;
+          }
+
+          const takeAround = (markerRe, window = 240000, stopAfterRe = null) => {
+            const m = markerRe.exec(norm);
+            if (!m) return null;
+            const start = Math.max(0, m.index);
+            let end = Math.min(norm.length, start + window);
+            if (stopAfterRe) {
+              const tail = norm.slice(start + m[0].length);
+              const stopM = stopAfterRe.exec(tail);
+              if (stopM && stopM.index >= 0) {
+                end = Math.min(end, start + m[0].length + stopM.index);
+              }
+            }
+            return norm.slice(start, end);
+          };
+
+          const s1Marker =
+            /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*INFORMASI|PROGRAMSTUDISISTEMINFORMASI)/i;
+          const skMarker =
+            /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,1200}(?:PROGRAM\s*STUDI\s*SISTEM\s*KOMPUTER|PROGRAMSTUDISISTEMKOMPUTER)/i;
+          const d3Marker =
+            /RINCIAN\s*BIAYA\s*PENDIDIKAN[\s\S]{0,1200}(?:KELAS\s*REGULER|KELASREGULER)[\s\S]{0,2000}(?:PROGRAM\s*STUDI\s*MANAJEMEN\s*INFORMATIKA|MANAGEMENT\s*INFORMATIKA|INFORMATIC\s*DIPLOMA)/i;
+          const s2Marker = /BIAYA\s*PENDIDIKAN\s*MAHASISWA\s*BARU\s*PASCASARJANA/i;
+          const utbMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:UNIVERSITAS\s*TEKNOLOGI\s*BANDUNG|\bUTB\b)/i;
+          const dnuiMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:DALIAN\s+NEUSOFT[\s\S]{0,1200}\bDNUI\b|\bDNUI\b)/i;
+          const helpMarker = /DUAL\s*DEGREE[\s\S]{0,1200}HELP\s+UNIVERSITY/i;
+
+          let markerRe = s1Marker;
+          let window = 240000;
+          let stopAfterRe = null;
+
+          if (key === 'sk') {
+            markerRe = skMarker;
+            window = 240000;
+          } else if (key === 'd3') {
+            markerRe = d3Marker;
+            window = 160000;
+          } else if (key === 's2') {
+            markerRe = s2Marker;
+            window = 160000;
+          } else if (key === 'utb') {
+            markerRe = utbMarker;
+            window = 160000;
+            stopAfterRe = /DUAL\s*DEGREE/i;
+          } else if (key === 'dnui') {
+            markerRe = dnuiMarker;
+            window = 200000;
+            stopAfterRe = /DUAL\s*DEGREE/i;
+          } else if (key === 'help') {
+            markerRe = helpMarker;
+            window = 200000;
+            stopAfterRe = /DUAL\s*DEGREE/i;
+          }
+
+          const section = takeAround(markerRe, window, stopAfterRe);
+          if (!section) {
+            cachedDppScholarshipsByProgram[key] = null;
+            return null;
+          }
+
+          // Locate Beasiswa / DPP scholarship subsection if present.
+          const beaIdx = section.search(/Beasiswa[\s\S]{0,60}(?:Dana\s*Pendidikan\s*Pokok|DPP|DanaPendidikanPokok)/i);
+          if (beaIdx < 0) {
+            cachedDppScholarshipsByProgram[key] = null;
+            return null;
+          }
+
+          let beaSection = section.slice(beaIdx, Math.min(section.length, beaIdx + 50000));
+          // Trim to next obvious header to avoid bleed.
+          const stopM = /(Bahasa\s+(?:Inggris|Mandarin)|Biaya\s*Pendidikan|Potongan\s*Biaya|Catatan|Keterangan)/i.exec(beaSection);
+          if (stopM && stopM.index > 0) beaSection = beaSection.slice(0, stopM.index);
+
+          const byWave = {};
+          const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+
+          const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
+          let match;
+          while ((match = regex.exec(beaSection)) !== null) {
+            const amountRaw = match[1] ? String(match[1]).trim() : '';
+            if (!amountRaw) continue;
+
+            // Search nearby for the wave label.
+            const start = Math.max(0, match.index - 140);
+            const tail = beaSection.slice(start, Math.min(beaSection.length, match.index + 140));
+            const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(tail) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(tail);
+            if (!waveMatch || !waveMatch[1]) continue;
+
+            let wave = String(waveMatch[1]).trim();
+            if (/khusus/i.test(wave)) {
+              wave = 'Khusus';
+            } else {
+              wave = wave.toUpperCase();
+              if (wave === '1') wave = 'I';
+              else if (wave === '2') wave = 'II';
+              else if (wave === '3') wave = 'III';
+              else if (wave === '4') wave = 'IV';
+            }
+
+            if (!allowedWaves.includes(wave)) continue;
+            if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
+
+            const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 250_000_000 });
+            if (!amt) continue;
+            byWave[wave] = amt;
+          }
+
+          const out = Object.keys(byWave).length > 0 ? { byWave } : null;
+          cachedDppScholarshipsByProgram[key] = out;
+          return out;
+        } catch (e) {
+          return null;
+        }
+      }
+
   function extractS1PendaftaranDiscountsFromBundledIndex() {
     return extractPendaftaranDiscountsFromBundledIndex('s1');
   }
@@ -1698,9 +1838,15 @@ module.exports = function (provider) {
       ? discountTable.alumniExtra
       : null;
 
+    const dppScholarTable = discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null;
+    const dppScholar = dppScholarTable && dppScholarTable.byWave && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, gel)
+      ? dppScholarTable.byWave[gel]
+      : null;
+
     let totalAfter = baseTotal;
     if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) totalAfter = Math.max(0, totalAfter - baseDiscount);
     if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) totalAfter = Math.max(0, totalAfter - alumniExtra);
+    if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) totalAfter = Math.max(0, totalAfter - dppScholar);
 
     const waveLabel = gel === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${gel}`;
     const headerPrefix = (discountKey === 's1' || discountKey === 'sk') ? 'Prodi' : 'Program';
@@ -1732,7 +1878,10 @@ module.exports = function (provider) {
     if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) {
       lines.push(`- Tambahan potongan alumni SMK TI/SMK Pandawa: -${formatRupiah(alumniExtra)}`);
     }
-    if ((baseDiscount && baseDiscount > 0) || (alumniExtra && alumniExtra > 0)) {
+    if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) {
+      lines.push(`- Beasiswa Dana Pendidikan Pokok (${waveLabel}): -${formatRupiah(dppScholar)}`);
+    }
+    if ((baseDiscount && baseDiscount > 0) || (alumniExtra && alumniExtra > 0) || (dppScholar && dppScholar > 0)) {
       lines.push(`Total awal masuk setelah potongan: ${formatRupiah(totalAfter)}`);
     }
 
@@ -9161,12 +9310,26 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // Try to extract a specific wave if user explicitly mentions it.
         let waveKey = null;
         try {
-          const compact = trimmed.replace(/\s+/g, '');
-          const hasWaveWord = /\b(gelombang|gel\.?|gbg|khusus|sisipan)\b/i.test(trimmed);
-          const looksLikeBareKey = /^([0-9]{1,2}|[ivx]{1,6})[a-c]$/i.test(compact) ||
-            /^(khusus|sisipan[0-9]{1,2})$/i.test(compact.toLowerCase());
-          const hasWaveToken = /\b([0-9]{1,2}|[ivx]{1,6})\s*[a-c]\b/i.test(trimmed);
-          if (hasWaveWord || looksLikeBareKey || hasWaveToken) waveKey = parseScheduleWaveKey(trimmed);
+            const compact = trimmed.replace(/\s+/g, '');
+            const hasWaveWord = /\b(gelombang|gel\.?|gbg|khusus|sisipan)\b/i.test(trimmed);
+            const looksLikeBareKey = /^([0-9]{1,2}|[ivx]{1,6})[a-c]$/i.test(compact) ||
+              /^(khusus|sisipan[0-9]{1,2})$/i.test(compact.toLowerCase());
+            const hasWaveToken = /\b([0-9]{1,2}|[ivx]{1,6})\s*[a-c]\b/i.test(trimmed);
+            if (hasWaveWord || looksLikeBareKey || hasWaveToken) waveKey = parseScheduleWaveKey(trimmed);
+
+          // Debug: log parsing outcome for schedule pre-keyword path
+          try {
+            logger.info({
+              text: String(text || '').slice(0, 200),
+              waveKey: waveKey || null,
+              waveKeyRaw: trimmed,
+              hasWaveWord,
+              looksLikeBareKey,
+              hasWaveToken
+            }, '[Provider] schedule pre-keyword parse result');
+          } catch (e) {
+            // ignore logging errors
+          }
         } catch (e) {
           waveKey = null;
         }
@@ -9184,6 +9347,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         // Case 1: user asked a specific wave (e.g., "gelombang II B" / "khusus").
         if (waveKeyNorm && !isRomanOnly) {
           const row = findRow(waveKeyNorm);
+          try {
+            logger.info({ waveKeyNorm, foundRow: !!row, foundRowKey: row && row.key ? row.key : null }, '[Provider] schedule pre-keyword findRow');
+          } catch (e) {}
           const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
           if (msg) {
             await sendBotMessage(chatId, msg);
@@ -9422,6 +9588,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           ? String(waveKeyOnly).trim().toUpperCase().replace(/\s{2,}/g, ' ')
           : null;
 
+        try {
+          logger.info({
+            trimmedWaveOnly: String(trimmedWaveOnly).slice(0, 120),
+            waveKeyOnly: waveKeyOnly || null,
+            waveKeyOnlyNorm,
+            isRomanOnly,
+            isSpecialWave,
+            hasLetter,
+            programMaybe: !!programMaybe,
+            mentionsCostOrDiscount: !!mentionsCostOrDiscount
+          }, '[Provider] bare-wave fast-path parse result');
+        } catch (e) {}
+
         const isRomanOnly = waveKeyOnlyNorm && /^[IVX]{1,6}$/.test(waveKeyOnlyNorm);
         const isSpecialWave = waveKeyOnlyNorm === 'KHUSUS' || /^SISIPAN\s+[0-9]{1,2}$/.test(String(waveKeyOnlyNorm || ''));
         const hasLetter = waveKeyOnlyNorm && /\b[A-C]\b/.test(waveKeyOnlyNorm);
@@ -9438,6 +9617,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (cal && Array.isArray(cal.rows) && cal.rows.length) {
             const normKey = (k) => String(k || '').trim().toUpperCase().replace(/\s{2,}/g, ' ');
             const row = cal.rows.find(r => normKey(r && r.key ? r.key : '') === normKey(waveKeyOnlyNorm)) || null;
+            try { logger.info({ waveKeyOnlyNorm, foundRow: !!row, foundRowKey: row && row.key ? row.key : null }, '[Provider] bare-wave findRow'); } catch (e) {}
             const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
             if (msg) {
               await sendBotMessage(chatId, msg);
