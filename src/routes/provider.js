@@ -3296,6 +3296,22 @@ module.exports = function (provider) {
     return false;
   }
 
+  function getWITAHourAndTime() {
+    // WITA = UTC+8 (Indonesia Tengah: Makassar, Bali, etc.)
+    // Current time adjusted to WITA timezone
+    const now = new Date();
+    const witaTime = new Date(now.getTime() + (8 * 60 * 60 * 1000) - (now.getTimezoneOffset() * 60 * 1000));
+    const hour = witaTime.getHours();
+
+    let time = 'malam'; // default
+    if (hour >= 5 && hour < 11) time = 'pagi';       // 05:00 - 10:59
+    else if (hour >= 11 && hour < 15) time = 'siang'; // 11:00 - 14:59
+    else if (hour >= 15 && hour < 18) time = 'sore';  // 15:00 - 17:59
+    // else malam (18:00 - 04:59)
+
+    return { hour, time };
+  }
+
   function extractGreetingTime(text) {
     const t = String(text || '')
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')
@@ -3322,7 +3338,13 @@ module.exports = function (provider) {
     const isIslamic = /\bassalamualaikum\b/.test(t) || /\bassalamu\s+alaikum\b/.test(t);
     const hasHaloWord = /\b(halo|hai|hi|hello)\b/.test(t) || /\bhal+o+\b/.test(t);
 
-    const time = extractGreetingTime(text);
+    let time = extractGreetingTime(text);
+    
+    // If no time detected in text, auto-detect from server WITA time
+    if (!time) {
+      const { time: serverTime } = getWITAHourAndTime();
+      time = serverTime;
+    }
 
     let opening;
     if (isIslamic) opening = "Wa'alaikumsalam, kak.";
@@ -3336,7 +3358,14 @@ module.exports = function (provider) {
   function fillWelcomeMessagePlaceholders(welcomeText, userText) {
     if (!welcomeText) return welcomeText;
     
-    const time = extractGreetingTime(userText);
+    let time = extractGreetingTime(userText);
+    
+    // If no time detected in text, auto-detect from server WITA time
+    if (!time) {
+      const { time: serverTime } = getWITAHourAndTime();
+      time = serverTime;
+    }
+
     if (!time) return welcomeText;
 
     // Replace "..." placeholder with the greeting time (pagi/siang/sore/malam)
