@@ -8967,16 +8967,110 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // **IMPORTANT**: Check schedule questions BEFORE keyword rules.
     // This ensures "jadwal gelombang 2C?" doesn't get caught by generic "jadwal" keyword rules.
-    // We want the fast-path deterministic response, not a generic keyword reply.
+    // If user requests a specific wave (e.g., "jadwal gelombang 2A"), return the detailed schedule for that wave only.
     if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
       logger.info({ text, gate: 'schedule_pre_keyword_check' }, '[Provider] Schedule fast-path check (pre-keyword)');
       const cal = extractAdmissionCalendarFromBundledIndex();
       if (cal && Array.isArray(cal.rows) && cal.rows.length) {
-        // Reuse the same fast-path logic that's at line 9200+
-        // For now, at least handle the overview case to avoid keyword-rule fallback
+        const trimmed = String(text || '').trim();
+
+        // Try to extract a specific wave if user explicitly mentions it.
+        let waveKey = null;
+        try {
+          const compact = trimmed.replace(/\s+/g, '');
+          const hasWaveWord = /\b(gelombang|gel\.?|gbg|khusus|sisipan)\b/i.test(trimmed);
+          const looksLikeBareKey = /^([0-9]{1,2}|[ivx]{1,6})[a-c]$/i.test(compact) ||
+            /^(khusus|sisipan[0-9]{1,2})$/i.test(compact.toLowerCase());
+          const hasWaveToken = /\b([0-9]{1,2}|[ivx]{1,6})\s*[a-c]\b/i.test(trimmed);
+          if (hasWaveWord || looksLikeBareKey || hasWaveToken) waveKey = parseScheduleWaveKey(trimmed);
+        } catch (e) {
+          waveKey = null;
+        }
+
+        const normKey = (k) => String(k || '').trim().toUpperCase().replace(/\s{2,}/g, ' ');
+        const findRow = (k) => {
+          const key = normKey(k);
+          if (!key) return null;
+          return cal.rows.find(r => normKey(r && r.key ? r.key : '') === key) || null;
+        };
+
+        const waveKeyNorm = waveKey ? normKey(waveKey) : null;
+        const isRomanOnly = waveKeyNorm && /^[IVX]{1,6}$/.test(waveKeyNorm);
+
+        // Case 1: user asked a specific wave (e.g., "gelombang II B" / "khusus").
+        if (waveKeyNorm && !isRomanOnly) {
+          const row = findRow(waveKeyNorm);
+          const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
+          if (msg) {
+            await sendBotMessage(chatId, msg);
+
+            // Best-effort: remember we're waiting for a schedule wave selection.
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword fast detail)');
+            }
+
+            return res.send({ ok: true, source: 'pmb_schedule_fast_pre_keyword', wave: waveKeyNorm });
+          }
+        }
+
+        // Case 2: user asked a base wave only (e.g., "gelombang II") -> show the sub-waves.
+        if (waveKeyNorm && isRomanOnly) {
+          const base = waveKeyNorm;
+          const grouped = cal.rows.filter(r => normKey(r && r.key ? r.key : '').startsWith(`${base} `));
+          if (grouped.length) {
+            const lines = [`Untuk Gelombang ${base}, masa pendaftarannya terbagi jadi:`, ''];
+            for (const r of grouped) {
+              if (!r || !r.key || !r.masaPendaftaran) continue;
+              lines.push(`- ${String(r.key).trim()}: ${r.masaPendaftaran}`);
+            }
+
+            const choicesArr = grouped.map(r => String(r.key || '').trim()).filter(Boolean);
+            const choices =
+              choicesArr.length <= 1
+                ? (choicesArr[0] || '')
+                : `${choicesArr.slice(0, -1).join(', ')}, atau ${choicesArr[choicesArr.length - 1]}`;
+
+            if (choices) {
+              lines.push('', `Kakak mau cek detail yang mana? (Balas: ${choices})`);
+            } else {
+              lines.push('', 'Kakak mau cek detail gelombang yang mana? (Contoh: "2 B" / "II B").');
+            }
+
+            await sendBotMessage(chatId, lines.join('\n').trim());
+
+            // Best-effort: remember we're waiting for a schedule wave selection.
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword fast grouped)');
+            }
+
+            return res.send({ ok: true, source: 'pmb_schedule_fast_grouped_pre_keyword', wave: base, choices: choicesArr });
+          }
+        }
+
+        // Case 3: schedule asked without specifying wave -> show overview and ask which wave.
         const overview = buildAdmissionCalendarOverviewMessage(cal);
         if (overview) {
           await sendBotMessage(chatId, overview);
+
+          // Best-effort: remember we're waiting for a schedule wave selection.
           try {
             const currentState = session ? session.state : 'root';
             const prevData = sessionData || {};
@@ -8987,8 +9081,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               update: { state: currentState, data: newData }
             });
           } catch (e) {
-            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword overview)');
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword fast overview)');
           }
+
           return res.send({ ok: true, source: 'pmb_schedule_fast_overview_pre_keyword' });
         }
       }
