@@ -341,6 +341,42 @@ function extractDualDegreeProgramsFromIndex() {
   return programs;
 }
 
+function extractFeeBreakdownFromIndex() {
+  const fullIndex = loadIndex();
+  if (!Array.isArray(fullIndex) || fullIndex.length === 0) return null;
+
+  // Search for comprehensive fee breakdown sections from the training data.
+  // Match sections with "RINCIAN BIAYA PENDIDIKAN" and contain detailed items.
+  const candidates = [];
+
+  for (const item of fullIndex) {
+    const chunk = String(item && item.chunk ? item.chunk : '');
+    if (!chunk) continue;
+
+    // Look for "RINCIAN BIAYA" header (indicates fee breakdown section)
+    if (!/rincian\s+biaya\s+(pendidikan|pendaftaran)/i.test(chunk)) continue;
+
+    // Verify it has actual fee items (lines with numbers and Rp amounts)
+    if (!/(pendaftaran|dpp|dana\s+pendidikan|biaya\s+kuliah|rp\s*[\d.,]+)/i.test(chunk)) continue;
+
+    // Quality score: prefer longer chunks with more complete fee info
+    const hasMultipleItems = (chunk.match(/(?:pendaftaran|dpp|dana\s+pendidikan|biaya\s+kuliah|almamater|pengalaman|industri)/gi) || []).length;
+    const score = chunk.length + (hasMultipleItems * 50);
+
+    candidates.push({
+      score: score,
+      chunk: chunk,
+      source: item.sourceFile || item.trainingId || 'training_data'
+    });
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Return the candidate with highest score (most complete fee breakdown)
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0];
+}
+
 function normalizeAccreditationProgramFromQuestion(qLower) {
   const q = String(qLower || '').toLowerCase();
   if (!q.trim()) return null;
@@ -1165,6 +1201,17 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   if (!/\b(dual\s*degree|double\s*degree)\b/i.test(qLower)) return null;
   if (!/(potongan|diskon|beasiswa|keringanan|dpp|dana\s+pendidikan\s*pokok|potongan\s+biaya)/i.test(qLower)) return null;
 
+  // Try to extract fee breakdown from training data first
+  const feeFromTraining = extractFeeBreakdownFromIndex();
+  if (feeFromTraining && feeFromTraining.chunk) {
+    // Return the fee breakdown from training data directly
+    return {
+      answer: feeFromTraining.chunk.trim(),
+      source: 'rag-dual-degree-fee-from-training'
+    };
+  }
+
+  // Fallback to hardcoded DPP discount list if training data doesn't have comprehensive fee info
   // UX requirement: when asked about potongan biaya untuk Dual/Double Degree,
   // show only the DPP discount list per gelombang (no UTB/DNUI/HELP mentions).
   const formatRupiahDot = (n) => {
@@ -1195,6 +1242,33 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
     answer: lines.join('\n').trim(),
     source: 'rag-dual-degree-dpp-discount'
   };
+}
+
+function tryStructuredFeeBreakdownAnswer(question) {
+  const currentQ = extractCurrentUserQuestionText(question) || '';
+  const qLower = normalizeIndonesianQuestionText(currentQ);
+
+  // Match any fee-related query
+  if (!/(biaya|rincian|dpp|pendaftaran|kuliah|beasiswa|potongan|pembayaran)/i.test(qLower)) {
+    return null;
+  }
+
+  // Try to extract rincian biaya from training data
+  const feeFromTraining = extractFeeBreakdownFromIndex();
+  if (feeFromTraining && feeFromTraining.chunk) {
+    // Clean up the chunk text for better readability
+    let text = feeFromTraining.chunk.trim();
+    // Keep first 1500 chars to avoid oversized responses
+    if (text.length > 1500) {
+      text = text.substring(0, 1500) + '\n\n...';
+    }
+    return {
+      answer: text,
+      source: 'rag-fee-breakdown-from-training'
+    };
+  }
+
+  return null;
 }
 
 function toRomanUpTo12(num) {
