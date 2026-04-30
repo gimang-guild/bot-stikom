@@ -9050,6 +9050,56 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Fee pre-handler failed');
     }
 
+    // Early fee+gelombang handler (pre-keyword):
+    // If the user explicitly mentions a cost-related word AND a program + gelombang
+    // are present in the same message, prefer answering with deterministic
+    // fee/total computation from the bundled index instead of falling through
+    // to schedule or keyword rules.
+    try {
+      const trimmedFeeEarly = String(text || '').trim();
+      const mentionsFeeWord = /\b(biaya|dpp|ukt|uang|pendaftaran|biaya\s+pendaftaran|biaya\s+pendidikan)\b/i.test(trimmedFeeEarly);
+      if (mentionsFeeWord && HAS_BUNDLED_RAG_INDEX) {
+        const programPick =
+          extractNonS1ProgramHint(trimmedFeeEarly) ||
+          extractNonS1ProgramHint(trimmedFeeEarly) ||
+          extractDualDegreeHint(trimmedFeeEarly) ||
+          parseS1ProgramChoice(trimmedFeeEarly) ||
+          extractProgramHint(trimmedFeeEarly) ||
+          (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+          null;
+
+        const gel = parseGelombang(trimmedFeeEarly);
+        if (programPick && gel) {
+          try {
+            const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(`${programPick} gelombang ${gel}`);
+            if (det && det.message) {
+              // Clear any pending total-cost flags so follow-ups aren't hijacked.
+              try {
+                const currentState = session ? session.state : 'root';
+                const clearedData = { ...(sessionData || {}) };
+                delete clearedData.pendingTotalCost;
+                delete clearedData.pendingFollowupChoice;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingTotalCost (early fee+gelombang)');
+              }
+
+              await sendBotMessage(chatId, det.message);
+              return res.send({ ok: true, source: 'deterministic_fee_pre_keyword', program: det.program, gelombang: det.gelombang });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] deterministic_fee_pre_keyword failed');
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Early fee+gelombang handler failed');
+    }
+
     // Special-case: if user asks "pendaftaran <prodi>", prefer deterministic
     // registration menu before running keyword rules to avoid duplicate fallback
     // replies coming from both keyword DB and AI fallback. This mirrors
