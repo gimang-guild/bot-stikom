@@ -5429,14 +5429,26 @@ module.exports = function (provider) {
           logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
         }
 
-        // Combine greeting + welcome message into one, with placeholder auto-filled.
+        // Combine greeting + welcome message, avoiding duplication.
+        // If welcome message already starts with greeting-like text, use it as-is.
+        // Otherwise, prepend the greeting reply.
         let combinedMessage = '';
         const greetingReply = buildGreetingReply(text);
         
         if (welcomeToSend) {
           // Fill placeholder "..." in welcome message with greeting time
           const filledWelcome = fillWelcomeMessagePlaceholders(welcomeToSend, text);
-          combinedMessage = greetingReply + '\n\n' + filledWelcome;
+          
+          // Check if welcome already starts with a greeting (to avoid duplication)
+          const welcomeStartsWithGreeting = /^(Halo|Selamat\s+(pagi|siang|sore|malam)|Wa'alaikumsalam)/i.test(filledWelcome);
+          
+          if (welcomeStartsWithGreeting) {
+            // Welcome already has greeting, use it as-is
+            combinedMessage = filledWelcome;
+          } else {
+            // Welcome doesn't have greeting, prepend the greeting reply
+            combinedMessage = greetingReply + '\n\n' + filledWelcome;
+          }
         } else {
           combinedMessage = greetingReply;
         }
