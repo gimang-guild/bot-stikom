@@ -2374,12 +2374,14 @@ module.exports = function (provider) {
     const maxOption = optionNums.length ? Math.max(...optionNums) : 0;
 
     // Many welcome menus also include an explicit instruction (but we can't rely on it).
-    const hasInstruction = /(pilih|silakan|sila)\s+.*(angka|nomor)|ketik\s+angka|balas\s+angka/i.test(m);
+    const hasInstruction = /(pilih|silakan|sila)\s+.*(?:angka|nomor|opsi|menu|informasi|pilihan|jawab)/i.test(m);
 
     // Avoid misclassifying smaller prompts (e.g. PMB submenu 1-4) as the main welcome menu.
-    // Treat as welcome menu only when it looks like a larger top-level menu (typically 1-6/7).
+    // Treat as welcome menu when it looks like a larger top-level menu, or when the message
+    // clearly asks the user to choose an option/information from a numbered list.
     if (optionLines >= 5) return true;
     if (optionLines >= 4 && maxOption >= 5) return true;
+    if (optionLines >= 4 && maxOption >= 4 && hasInstruction) return true;
     if (optionLines >= 3 && hasInstruction && maxOption >= 5) return true;
     return false;
   }
@@ -7213,6 +7215,20 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         if (selection && sessionData && sessionData.numericMenuActive && menuFresh && lastWasWelcomeMenu) {
+          // If the user is already inside a DB-driven submenu state (e.g. root.5)
+          // then let FSM handle the numbered reply first before the built-in welcome menu logic.
+          if (session && session.state && String(session.state).trim().toLowerCase() !== 'root') {
+            try {
+              const fsmReply = await handleFSM(chatId, String(selection));
+              if (fsmReply) {
+                await sendBotMessage(chatId, fsmReply);
+                return res.send({ ok: true, source: 'fsm_submenu_override', selection, state: session.state });
+              }
+            } catch (e) {
+              logger.warn({ err: e.message, state: session.state, selection }, '[Provider] FSM submenu override failed');
+            }
+          }
+
         // Backward-compatible numeric 7 still triggers handover even if labels weren't parsed.
         if (selection === 7) {
           // Offer handover (do not switch immediately), consistent with existing behavior.
