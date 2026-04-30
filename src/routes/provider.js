@@ -6013,6 +6013,96 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] Pending program-pick info menu handler failed');
     }
 
+    // Interactive total-cost starter:
+    // Handle direct user requests to calculate total payment. If program or gelombang
+    // are missing, ask for them and persist a short-lived pending flag so follow-ups
+    // are interpreted as answers. This complements existing pendingTotalCost handlers.
+    try {
+      const trimmedIntent = String(text || '').trim();
+      if (isTotalCostRequest(trimmedIntent)) {
+        const programInText = extractSpecificProgramHint(trimmedIntent) || extractProgramHint(trimmedIntent);
+        const programSession = sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null;
+        const program = programInText || programSession || null;
+        const gelFromText = parseGelombang(trimmedIntent);
+
+        // If user provided program AND gelombang in same message, try deterministic compute.
+        if (program && gelFromText) {
+          try {
+            const raw = `${program} gelombang ${gelFromText}`;
+            const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(raw);
+            if (det && det.message) {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingTotalCost;
+              try {
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingTotalCost (interactive deterministic)');
+              }
+
+              await sendBotMessage(chatId, det.message);
+              return res.send({ ok: true, source: 'interactive_deterministic_total', program: det.program, gelombang: det.gelombang });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Interactive deterministic total failed');
+          }
+        }
+
+        // If we have program but no gelombang, ask gelombang and persist pendingTotalCost.
+        if (program && !gelFromText) {
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = { ...(sessionData || {}), pendingTotalCost: { type: 's1_total', program: program, ts: new Date().toISOString() } };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+            sessionData.pendingTotalCost = newData.pendingTotalCost;
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingTotalCost (need gelombang)');
+          }
+
+          await sendBotMessage(
+            chatId,
+            'Siap, kak. Untuk menghitung totalnya, kakak masuk gelombang yang mana?\n' +
+            'Balas: Khusus / I / II / III / IV (atau tulis: "gelombang 1").'
+          );
+          return res.send({ ok: true, source: 'interactive_need_gelombang', program });
+        }
+
+        // If no program detected, ask for program and persist pendingTotalCost so next reply captures it.
+        if (!program) {
+          try {
+            const currentState = session ? session.state : 'root';
+            const newData = { ...(sessionData || {}), pendingTotalCost: { type: 's1_total', program: null, ts: new Date().toISOString() } };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+            sessionData.pendingTotalCost = newData.pendingTotalCost;
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingTotalCost (need program)');
+          }
+
+          await sendBotMessage(
+            chatId,
+            'Siap, kak. Untuk menghitung totalnya, kakak mau rincian biaya lengkap untuk program apa?\n' +
+            'Balas: SI / TI / BD / SK (S1), atau D3, atau S2.\n' +
+            'Kalau program Dual Degree, balas: UTB / DNUI / HELP.'
+          );
+          return res.send({ ok: true, source: 'interactive_need_program' });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] Interactive total-cost starter failed');
+    }
+
     // Pending total-cost computation:
     // If user previously asked to calculate total, and the bot asked for gelombang,
     // then a reply like "Gelombang 1" should trigger the computation instead of starting a new menu.
