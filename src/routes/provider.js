@@ -6569,6 +6569,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             } else {
             const waveKey = parseScheduleWaveKey(trimmed);
             const looksLikeWaveReply = looksLikeScheduleWaveSelectionReply(trimmed);
+            const wantsCost = /(biaya|dpp|tanpa\s+potongan|pembayaran|cicil|cicilan)/i.test(trimmed);
+            const wantsDiscount = /(potongan|diskon)/i.test(trimmed);
+            const programFromText = extractSpecificProgramHint(trimmed) || parseS1ProgramChoice(trimmed) || null;
 
             // If user answers "semua" / "semua gelombang" after we asked "gelombang yang mana?",
             // show the calendar overview (all waves) instead of asking again.
@@ -6619,11 +6622,41 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const acceptWave = (isSpecialWave || hasLetter) && (looksLikeWaveReply || isExplicitWaveWord);
 
             if (acceptWave && waveKey) {
-              // IMPORTANT: do not block on DB writes here.
-              // A slow upsert can exceed BOT_REPLY_TIMEOUT_MS (especially when BEHAVIOR=hard)
-              // and cause the real schedule answer to be suppressed.
-              if (waveKey === 'KHUSUS') text = 'jadwal gelombang khusus';
-              else text = `jadwal gelombang ${waveKey}`;
+              // If the user explicitly mentioned cost/discount or a program while we're
+              // waiting for a wave selection, prefer routing to the fee flow instead
+              // of treating the reply as a pure schedule selection.
+              if (wantsCost || wantsDiscount || programFromText) {
+                const base = waveKey === 'KHUSUS' ? 'khusus' : waveKey;
+                if (/tanpa\s+potongan/i.test(trimmed)) {
+                  text = `biaya pendaftaran gelombang ${base} tanpa potongan`;
+                } else if (wantsDiscount) {
+                  text = `potongan biaya pendaftaran gelombang ${base}`;
+                } else {
+                  text = `biaya pendaftaran gelombang ${base}`;
+                }
+
+                // Remember the program if the user mentioned it so downstream
+                // fee handlers can compute totals.
+                if (programFromText) {
+                  try {
+                    sessionData.lastProgramHint = programFromText;
+                    // Best-effort persist without blocking the reply path.
+                    prisma.session.upsert({
+                      where: { chatId },
+                      create: { chatId, state: session ? session.state : 'root', data: sessionData },
+                      update: { state: session ? session.state : 'root', data: sessionData }
+                    }).catch(() => {});
+                  } catch (e) {
+                    // ignore
+                  }
+                }
+              } else {
+                // IMPORTANT: do not block on DB writes here.
+                // A slow upsert can exceed BOT_REPLY_TIMEOUT_MS (especially when BEHAVIOR=hard)
+                // and cause the real schedule answer to be suppressed.
+                if (waveKey === 'KHUSUS') text = 'jadwal gelombang khusus';
+                else text = `jadwal gelombang ${waveKey}`;
+              }
             } else {
               // If the user asks a new topic (e.g. alur/syarat/info PMB), don't hijack.
               // Clear pending and continue normal processing.
