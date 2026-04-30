@@ -42,7 +42,8 @@ module.exports = function (provider) {
     if (!t) return false;
     // Keep strict to avoid hijacking real questions.
     // NOTE: do NOT include plain "help" here because it collides with dual-degree partner pick (HELP University).
-    return t === 'menu' || t === 'menu utama' || t === 'mulai' || t === 'start';
+    // Allow numeric '0' as a shortcut to return to main menu.
+    return t === 'menu' || t === 'menu utama' || t === 'mulai' || t === 'start' || t === '0';
   }
 
   function clearEphemeralSessionFlagsInPlace(sessionData, opts) {
