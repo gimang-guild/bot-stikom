@@ -3298,10 +3298,9 @@ module.exports = function (provider) {
 
   function getWITAHourAndTime() {
     // WITA = UTC+8 (Indonesia Tengah: Makassar, Bali, etc.)
-    // Current time adjusted to WITA timezone
-    const now = new Date();
-    const witaTime = new Date(now.getTime() + (8 * 60 * 60 * 1000) - (now.getTimezoneOffset() * 60 * 1000));
-    const hour = witaTime.getHours();
+    const nowUtc = new Date(Date.now());
+    const witaMs = nowUtc.getTime() + 8 * 60 * 60 * 1000;
+    const hour = new Date(witaMs).getUTCHours();
 
     let time = 'malam'; // default
     if (hour >= 5 && hour < 11) time = 'pagi';       // 05:00 - 10:59
