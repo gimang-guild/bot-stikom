@@ -3330,12 +3330,7 @@ module.exports = function (provider) {
     else if (time) opening = `Selamat ${time}, kak.`;
     else opening = 'Halo, kak.';
 
-    return (
-      opening +
-      '\n' +
-      'Silakan tanyakan apa yang ingin kakak ketahui tentang ITB STIKOM Bali ya.\n' +
-      'Contoh: PMB, biaya, program studi, jadwal, lokasi kampus, atau kontak PMB.'
-    );
+    return opening;
   }
 
   function fillWelcomeMessagePlaceholders(welcomeText, userText) {
