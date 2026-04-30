@@ -480,6 +480,7 @@ module.exports = function (provider) {
     const textRaw = typeof body.text === 'string' ? body.text : undefined;
     const parentIdRaw = Object.prototype.hasOwnProperty.call(body, 'parentId') ? body.parentId : undefined;
     const orderRaw = Object.prototype.hasOwnProperty.call(body, 'order') ? body.order : undefined;
+    const followupPromptRaw = typeof body.followupPrompt === 'string' ? body.followupPrompt : undefined;
 
     logger.info({ id }, '[PUT /admin/menu/:id] Update menu');
 
@@ -500,6 +501,11 @@ module.exports = function (provider) {
       const text = String(textRaw).trim();
       if (!text) return res.status(400).send({ error: 'Field text wajib diisi' });
       data.text = text;
+    }
+
+    if (typeof followupPromptRaw !== 'undefined') {
+      const prompt = String(followupPromptRaw).trim();
+      data.followupPrompt = prompt === '' ? null : prompt;
     }
 
     let nextParentId = existing.parentId;
@@ -551,7 +557,7 @@ module.exports = function (provider) {
   router.post('/menu', async (req, res, next) => {
   try {
     logger.info('[POST /admin/menu] Body diterima');
-    const { key, text, parentId, order } = req.body;
+    const { key, text, parentId, order, followupPrompt } = req.body;
     
     const validation = validateRequired({ key, text }, ['key', 'text']);
     if (!validation.valid) {
@@ -571,7 +577,16 @@ module.exports = function (provider) {
       nextOrder = (maxOrder || 0) + 1;
     }
 
-    const m = await prisma.menuItem.create({ data: { key, text, parentId: normalizedParentId, order: nextOrder } });
+    const followupPromptNorm = typeof followupPrompt === 'string' ? String(followupPrompt).trim() : '';
+    const m = await prisma.menuItem.create({ 
+      data: { 
+        key, 
+        text, 
+        parentId: normalizedParentId, 
+        order: nextOrder,
+        followupPrompt: followupPromptNorm === '' ? null : followupPromptNorm
+      } 
+    });
     await logAdminAction(req, 'create_menu_item', 'MenuItem', { id: m.id, key });
     logger.info({ id: m.id }, '[POST /admin/menu] Menu item berhasil dibuat');
     res.status(201).send(m);

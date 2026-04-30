@@ -58,8 +58,15 @@ async function handleFSM(chatId, text) {
     if (menu) {
       // Simpan state baru ke session
       await upsertSession(chatId, key);
+      
+      // Jika ada followupPrompt, append ke teks menu
+      let reply = menu.text || '';
+      if (menu.followupPrompt) {
+        reply = reply.trim() + '\n\n' + String(menu.followupPrompt).trim();
+      }
+      
       // Kembalikan teks yang telah disimpan untuk pilihan tersebut
-      return menu.text;
+      return reply;
     }
   }
 

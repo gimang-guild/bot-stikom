@@ -29,6 +29,7 @@ model MenuItem {
   text      String
   parentId  String?
   order     Int     @default(0)
+  followupPrompt String? // instruksi untuk explore menu lain, misal "untuk lebih tahu, ketik 3"
 }
 
 model Session {

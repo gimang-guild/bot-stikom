@@ -33,6 +33,7 @@ type MenuItem = {
   text: string
   parentId?: string | null
   order?: number
+  followupPrompt?: string | null
 }
 
 type MenuRow = {
@@ -71,11 +72,13 @@ export default function MenuPage() {
   const [formText, setFormText] = useState('')
   const [formOrder, setFormOrder] = useState('')
   const [formParentId, setFormParentId] = useState<string>('__root__')
+  const [formFollowupPrompt, setFormFollowupPrompt] = useState('')
 
   const [editKey, setEditKey] = useState('')
   const [editText, setEditText] = useState('')
   const [editOrder, setEditOrder] = useState('')
   const [editParentId, setEditParentId] = useState<string>('__root__')
+  const [editFollowupPrompt, setEditFollowupPrompt] = useState('')
   const [editError, setEditError] = useState<string | null>(null)
 
   const [deleteError, setDeleteError] = useState<string | null>(null)
@@ -136,9 +139,16 @@ export default function MenuPage() {
     setSaving(true)
     setError(null)
     try {
+      const followupPrompt = formFollowupPrompt.trim()
       await adminFetchJson('/admin/menu', {
         method: 'POST',
-        body: JSON.stringify({ key, text, order: orderNum ?? undefined, parentId }),
+        body: JSON.stringify({ 
+          key, 
+          text, 
+          order: orderNum ?? undefined, 
+          parentId,
+          followupPrompt: followupPrompt === '' ? undefined : followupPrompt
+        }),
       })
 
       setAddOpen(false)
@@ -146,6 +156,7 @@ export default function MenuPage() {
       setFormText('')
       setFormOrder('')
       setFormParentId('__root__')
+      setFormFollowupPrompt('')
       await refresh()
     } catch (e: any) {
       const body = e && e.bodyText ? String(e.bodyText) : ''
@@ -169,6 +180,7 @@ export default function MenuPage() {
     setEditText(String(current.text || ''))
     setEditOrder(typeof current.order === 'number' ? String(current.order) : '')
     setEditParentId(current.parentId ? String(current.parentId) : '__root__')
+    setEditFollowupPrompt(String(current.followupPrompt || ''))
     setEditError(null)
     setEditOpen(true)
   }
@@ -200,9 +212,16 @@ export default function MenuPage() {
     setSaving(true)
     setEditError(null)
     try {
+      const followupPrompt = editFollowupPrompt.trim()
       await adminFetchJson(`/admin/menu/${encodeURIComponent(id)}`, {
         method: 'PUT',
-        body: JSON.stringify({ key, text, order: typeof orderNum === 'number' ? orderNum : undefined, parentId }),
+        body: JSON.stringify({ 
+          key, 
+          text, 
+          order: typeof orderNum === 'number' ? orderNum : undefined, 
+          parentId,
+          followupPrompt: followupPrompt === '' ? undefined : followupPrompt
+        }),
       })
       setEditOpen(false)
       setEditingId(null)
@@ -488,6 +507,21 @@ export default function MenuPage() {
                   </p>
                 </div>
 
+                <div className="space-y-2">
+                  <Label htmlFor="menu-followup">Follow-up Prompt (optional)</Label>
+                  <Textarea
+                    id="menu-followup"
+                    value={formFollowupPrompt}
+                    onChange={(e) => setFormFollowupPrompt(e.target.value)}
+                    placeholder="Misal: 'Jika ingin tahu lebih lanjut, ketik 3'"
+                    className="!field-sizing-fixed max-h-32 overflow-y-auto"
+                    rows={3}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    Instruksi atau prompt yang ditambahkan di akhir teks menu ini untuk mendorong user explore submenu lain.
+                  </p>
+                </div>
+
                 {error ? (
                   <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive whitespace-pre-wrap">
                     {error}
@@ -571,6 +605,21 @@ export default function MenuPage() {
                   value={editOrder}
                   onChange={(e) => setEditOrder(e.target.value)}
                 />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-menu-followup">Follow-up Prompt (optional)</Label>
+                <Textarea
+                  id="edit-menu-followup"
+                  value={editFollowupPrompt}
+                  onChange={(e) => setEditFollowupPrompt(e.target.value)}
+                  placeholder="Misal: 'Jika ingin tahu lebih lanjut, ketik 3'"
+                  className="!field-sizing-fixed max-h-32 overflow-y-auto"
+                  rows={3}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Instruksi atau prompt yang ditambahkan di akhir teks menu ini untuk mendorong user explore submenu lain.
+                </p>
               </div>
 
               {editError ? (
