@@ -6482,7 +6482,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               return false;
             })();
 
-            if (wantsAllWaves && allowBundledIndex) {
+            if (wantsAllWaves && HAS_BUNDLED_RAG_INDEX) {
               const cal = extractAdmissionCalendarFromBundledIndex();
               const msg = cal ? buildAdmissionCalendarOverviewMessage(cal) : '';
               if (msg) {
@@ -9142,7 +9142,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // Fast-path: jadwal PMB/gelombang deterministically from bundled training.
     // Keeps schedule queries responsive under BOT_REPLY_TIMEOUT_MS + hard mode.
-    if (allowBundledIndex && isAdmissionScheduleQuestion(text)) {
+    if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
       const cal = extractAdmissionCalendarFromBundledIndex();
       if (cal && Array.isArray(cal.rows) && cal.rows.length) {
         const trimmed = String(text || '').trim();
