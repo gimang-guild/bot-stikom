@@ -3296,6 +3296,22 @@ module.exports = function (provider) {
     return false;
   }
 
+  function extractGreetingTime(text) {
+    const t = String(text || '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toLowerCase();
+
+    let time = null;
+    if (/\b(pagi|pgi|pg)\b/.test(t)) time = 'pagi';
+    else if (/\b(siang|siank|sang)\b/.test(t)) time = 'siang';
+    else if (/\b(sore)\b/.test(t)) time = 'sore';
+    else if (/\b(malam|mlm|malem)\b/.test(t)) time = 'malam';
+
+    return time;
+  }
+
   function buildGreetingReply(text) {
     const t = String(text || '')
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')
@@ -3306,11 +3322,7 @@ module.exports = function (provider) {
     const isIslamic = /\bassalamualaikum\b/.test(t) || /\bassalamu\s+alaikum\b/.test(t);
     const hasHaloWord = /\b(halo|hai|hi|hello)\b/.test(t) || /\bhal+o+\b/.test(t);
 
-    let time = null;
-    if (/\b(pagi|pgi|pg)\b/.test(t)) time = 'pagi';
-    else if (/\b(siang|siank|sang)\b/.test(t)) time = 'siang';
-    else if (/\b(sore)\b/.test(t)) time = 'sore';
-    else if (/\b(malam|mlm|malem)\b/.test(t)) time = 'malam';
+    const time = extractGreetingTime(text);
 
     let opening;
     if (isIslamic) opening = "Wa'alaikumsalam, kak.";
@@ -3324,6 +3336,18 @@ module.exports = function (provider) {
       'Silakan tanyakan apa yang ingin kakak ketahui tentang ITB STIKOM Bali ya.\n' +
       'Contoh: PMB, biaya, program studi, jadwal, lokasi kampus, atau kontak PMB.'
     );
+  }
+
+  function fillWelcomeMessagePlaceholders(welcomeText, userText) {
+    if (!welcomeText) return welcomeText;
+    
+    const time = extractGreetingTime(userText);
+    if (!time) return welcomeText;
+
+    // Replace "..." placeholder with the greeting time (pagi/siang/sore/malam)
+    // Capitalized for consistency
+    const capitalizedTime = time.charAt(0).toUpperCase() + time.slice(1);
+    return welcomeText.replace(/\.\.\./g, capitalizedTime);
   }
 
   function isShortAffirmation(text) {
@@ -5410,7 +5434,19 @@ module.exports = function (provider) {
           logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
         }
 
-        await sendBotMessage(chatId, welcomeToSend);
+        // Combine greeting + welcome message into one, with placeholder auto-filled.
+        let combinedMessage = '';
+        const greetingReply = buildGreetingReply(text);
+        
+        if (welcomeToSend) {
+          // Fill placeholder "..." in welcome message with greeting time
+          const filledWelcome = fillWelcomeMessagePlaceholders(welcomeToSend, text);
+          combinedMessage = greetingReply + '\n\n' + filledWelcome;
+        } else {
+          combinedMessage = greetingReply;
+        }
+
+        await sendBotMessage(chatId, combinedMessage);
 
         // Greeting: stop after welcome to avoid extra replies.
         // IMPORTANT: still upsert Chat.lastSeenAt so next message isn't treated as first-time.
