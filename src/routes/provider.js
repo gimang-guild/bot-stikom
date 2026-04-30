@@ -1954,13 +1954,22 @@ module.exports = function (provider) {
       if (cachedAdmissionCalendar && cachedAdmissionCalendarMtimeMs === mtimeMs) return cachedAdmissionCalendar;
 
       const raw = fs.readFileSync(p, 'utf-8');
-      if (!raw || raw.length < 1000) return null;
+      if (!raw || raw.length < 1000) {
+        logger.warn({ length: raw ? raw.length : 0 }, '[extractAdmissionCalendar] Raw file too short');
+        return null;
+      }
 
       // Turn JSON-escaped newlines into real newlines so regex is easier.
       const norm = raw.replace(/\\n/g, '\n').replace(/\\r/g, '\n');
 
-      if (!/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(norm)) return null;
-      if (!/GELOMBANG\s*\|\s*MASA\s+PENDAFTARAN\s*\|\s*TESTING\s*\|\s*PENGUMUMAN/i.test(norm)) return null;
+      if (!/KALENDER\s+PENDAFTARAN\s+MAHASISWA\s+BARU/i.test(norm)) {
+        logger.warn('[extractAdmissionCalendar] Missing calendar header');
+        return null;
+      }
+      if (!/GELOMBANG\s*\|\s*MASA\s+PENDAFTARAN\s*\|\s*TESTING\s*\|\s*PENGUMUMAN/i.test(norm)) {
+        logger.warn('[extractAdmissionCalendar] Missing column header');
+        return null;
+      }
 
       let academicYear = null;
       const ayMatch = /TAHUN\s+AJARAN\s*([0-9]{4}\s*\/\s*[0-9]{4})/i.exec(norm);
@@ -2000,7 +2009,9 @@ module.exports = function (provider) {
       const rowRegex = /(?:^|\n)\s*(KHUSUS|SISIPAN\s*[0-9]{1,2}|[IVX]{1,6}\s*[A-C])\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|\s*([^\n]*?s\s*\/\s*d[^\n]*)/gi;
       const bestByKey = new Map();
       let m;
+      let rowMatches = 0;
       while ((m = rowRegex.exec(norm)) !== null) {
+        rowMatches++;
         const key = canonicalizeWaveKey(m[1]);
         if (!key) continue;
 
@@ -2020,7 +2031,10 @@ module.exports = function (provider) {
       }
 
       const rows = Array.from(bestByKey.values());
-      if (!rows.length) return null;
+      logger.info({ rowMatches, uniqueWaves: rows.length, academicYear }, '[extractAdmissionCalendar] Parsing result');
+      if (!rows.length) {
+        logger.warn('[extractAdmissionCalendar] No valid rows extracted');
+        return null;
 
       const sortParts = (key) => {
         const k = String(key || '').toUpperCase().trim();
@@ -8950,6 +8964,35 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       logger.warn({ err: e.message }, '[Provider] registration-menu early path failed');
     }
 
+    // **IMPORTANT**: Check schedule questions BEFORE keyword rules.
+    // This ensures "jadwal gelombang 2C?" doesn't get caught by generic "jadwal" keyword rules.
+    // We want the fast-path deterministic response, not a generic keyword reply.
+    if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
+      logger.info({ text, gate: 'schedule_pre_keyword_check' }, '[Provider] Schedule fast-path check (pre-keyword)');
+      const cal = extractAdmissionCalendarFromBundledIndex();
+      if (cal && Array.isArray(cal.rows) && cal.rows.length) {
+        // Reuse the same fast-path logic that's at line 9200+
+        // For now, at least handle the overview case to avoid keyword-rule fallback
+        const overview = buildAdmissionCalendarOverviewMessage(cal);
+        if (overview) {
+          await sendBotMessage(chatId, overview);
+          try {
+            const currentState = session ? session.state : 'root';
+            const prevData = sessionData || {};
+            const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: newData },
+              update: { state: currentState, data: newData }
+            });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword overview)');
+          }
+          return res.send({ ok: true, source: 'pmb_schedule_fast_overview_pre_keyword' });
+        }
+      }
+    }
+
     // Keyword replies (exact / starts_with / contains / regex)
     // Use to short-circuit before RAG/AI to save credits.
     if (!envFlag('DISABLE_KEYWORD_RULES', false)) {
@@ -9087,7 +9130,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // This often happens right after we ask "gelombang yang mana?".
     // IMPORTANT: do NOT hijack explicit "gelombang 3a" messages here — those are ambiguous
     // (jadwal/potongan/biaya) and should go through the clarify-wave flow.
-    if (allowBundledIndex) {
+    if (HAS_BUNDLED_RAG_INDEX) {
       const trimmedWaveOnly = String(text || '').trim();
       const hasExplicitWaveWord = /\b(gelombang|gel\.?|gbg)\b/i.test(trimmedWaveOnly);
 
@@ -9143,7 +9186,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // Fast-path: jadwal PMB/gelombang deterministically from bundled training.
     // Keeps schedule queries responsive under BOT_REPLY_TIMEOUT_MS + hard mode.
     if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
+      logger.info({ text, HAS_BUNDLED_RAG_INDEX, isScheduleQn: isAdmissionScheduleQuestion(text) }, '[Provider] Schedule fast-path check');
       const cal = extractAdmissionCalendarFromBundledIndex();
+      logger.info({ calendarFound: !!cal, rowsCount: cal && Array.isArray(cal.rows) ? cal.rows.length : 0 }, '[Provider] Calendar extraction');
       if (cal && Array.isArray(cal.rows) && cal.rows.length) {
         const trimmed = String(text || '').trim();
 
