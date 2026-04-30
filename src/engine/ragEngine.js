@@ -1126,6 +1126,13 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
     return null;
   }
 
+  // If query already specifies a SPECIFIC Dual Degree program partner (UTB, DNUI, HELP, Malaysia, China, Bandung),
+  // don't show the generic program list — let the query proceed to RAG index lookup.
+  const hasSpecificPartner = /(utb|dnui|dalian|neusoft|help\s+university|malaysia|china|bandung|teknologi\s+bandung)/i.test(qLower);
+  if (hasSpecificPartner) {
+    return null;  // Let RAG index handle the specific query
+  }
+
   const programs = extractDualDegreeProgramsFromIndex();
   if (!programs || programs.length === 0) {
     // Fallback: user asked definition/what-is — provide a safe generic explanation
