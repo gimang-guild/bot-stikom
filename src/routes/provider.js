@@ -2035,6 +2035,7 @@ module.exports = function (provider) {
       if (!rows.length) {
         logger.warn('[extractAdmissionCalendar] No valid rows extracted');
         return null;
+      }
 
       const sortParts = (key) => {
         const k = String(key || '').toUpperCase().trim();
