@@ -1244,33 +1244,6 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   };
 }
 
-function tryStructuredFeeBreakdownAnswer(question) {
-  const currentQ = extractCurrentUserQuestionText(question) || '';
-  const qLower = normalizeIndonesianQuestionText(currentQ);
-
-  // Match any fee-related query
-  if (!/(biaya|rincian|dpp|pendaftaran|kuliah|beasiswa|potongan|pembayaran)/i.test(qLower)) {
-    return null;
-  }
-
-  // Try to extract rincian biaya from training data
-  const feeFromTraining = extractFeeBreakdownFromIndex();
-  if (feeFromTraining && feeFromTraining.chunk) {
-    // Clean up the chunk text for better readability
-    let text = feeFromTraining.chunk.trim();
-    // Keep first 1500 chars to avoid oversized responses
-    if (text.length > 1500) {
-      text = text.substring(0, 1500) + '\n\n...';
-    }
-    return {
-      answer: text,
-      source: 'rag-fee-breakdown-from-training'
-    };
-  }
-
-  return null;
-}
-
 function toRomanUpTo12(num) {
   const n = Number(num);
   if (!Number.isFinite(n) || n <= 0 || n > 12) return null;
