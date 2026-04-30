@@ -9060,7 +9060,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // This ensures "jadwal gelombang 2C?" doesn't get caught by generic "jadwal" keyword rules.
     // If user requests a specific wave (e.g., "jadwal gelombang 2A"), return the detailed schedule for that wave only.
     if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
-      logger.info({ text, gate: 'schedule_pre_keyword_check' }, '[Provider] Schedule fast-path check (pre-keyword)');
+      logger.info({
+        text,
+        gate: 'schedule_pre_keyword_check',
+        HAS_BUNDLED_RAG_INDEX,
+        isScheduleQn: isAdmissionScheduleQuestion(text),
+        sessionFlags: {
+          pendingScheduleWave: !!(sessionData && sessionData.pendingScheduleWave),
+          numericMenuActive: !!(sessionData && sessionData.numericMenuActive),
+          numericMenuShownAt: sessionData && sessionData.numericMenuShownAt ? sessionData.numericMenuShownAt : null
+        }
+      }, '[Provider] Schedule fast-path check (pre-keyword)');
       const cal = extractAdmissionCalendarFromBundledIndex();
       if (cal && Array.isArray(cal.rows) && cal.rows.length) {
         const trimmed = String(text || '').trim();
@@ -9373,7 +9383,16 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // Fast-path: jadwal PMB/gelombang deterministically from bundled training.
     // Keeps schedule queries responsive under BOT_REPLY_TIMEOUT_MS + hard mode.
     if (HAS_BUNDLED_RAG_INDEX && isAdmissionScheduleQuestion(text)) {
-      logger.info({ text, HAS_BUNDLED_RAG_INDEX, isScheduleQn: isAdmissionScheduleQuestion(text) }, '[Provider] Schedule fast-path check');
+      logger.info({
+        text,
+        HAS_BUNDLED_RAG_INDEX,
+        isScheduleQn: isAdmissionScheduleQuestion(text),
+        sessionFlags: {
+          pendingScheduleWave: !!(sessionData && sessionData.pendingScheduleWave),
+          numericMenuActive: !!(sessionData && sessionData.numericMenuActive),
+          numericMenuShownAt: sessionData && sessionData.numericMenuShownAt ? sessionData.numericMenuShownAt : null
+        }
+      }, '[Provider] Schedule fast-path check');
       const cal = extractAdmissionCalendarFromBundledIndex();
       logger.info({ calendarFound: !!cal, rowsCount: cal && Array.isArray(cal.rows) ? cal.rows.length : 0 }, '[Provider] Calendar extraction');
       if (cal && Array.isArray(cal.rows) && cal.rows.length) {
