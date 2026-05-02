@@ -6,7 +6,6 @@ const { AIReplyEngine } = require('./aiEngine');
 const logger = require('../logger');
 
 const DEFAULT_DATA_DIR = path.join(__dirname, '..', 'data');
-
 // Allow overriding index location for production persistence.
 // - RAG_INDEX_PATH: absolute or relative path to rag_index.json
 // - RAG_DATA_DIR: directory that will contain rag_index.json (ignored if RAG_INDEX_PATH set)
@@ -4224,7 +4223,7 @@ async function query(question, topK = 3, options = null) {
                 divisionKey: best.it.divisionKey
               }],
               confidenceScore: topScoreAll,
-              debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore, lexical: { hit: best.hit, tokens: best.tokens, score: best.score } }
+              debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore: topScoreAll, lexical: { hit: best.hit, tokens: best.tokens, score: best.score } }
             };
           }
         }
@@ -4517,7 +4516,7 @@ async function query(question, topK = 3, options = null) {
                 divisionKey: best.it.divisionKey
               }],
               confidenceScore: topScoreAll,
-              debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore, lexical: { hit: best.hit, tokens: best.tokens, score: best.score }, aiFailed: true }
+              debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore: topScoreAll, lexical: { hit: best.hit, tokens: best.tokens, score: best.score }, aiFailed: true }
             };
           }
         }
