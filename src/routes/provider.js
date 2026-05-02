@@ -492,6 +492,92 @@ module.exports = function (provider) {
       logger.warn({ err: e.message }, '[Provider] Failed to attach context image marker');
     }
 
+    try {
+      // If the retrieved answer is fee-related, post-process it to ensure
+      // - a scholarship list is always shown, and
+      // - when possible, convert an unstructured RAG answer into the
+      //   standardized 'rincian biaya' template used elsewhere.
+      if (ragResult && ragResult.success && ragResult.answer) {
+        const qForCheck = (opts && opts.answerQuestion) ? String(opts.answerQuestion || '').trim() : String(question || '').trim();
+        const looksLikeFee = /\b(biaya|rincian|pendaftaran|dpp|ukt|per\s*semester|biaya\s*pendidikan|potongan|diskon|gelombang|total\s+biaya)\b/i.test(qForCheck) || parseFeeDetailChoice(qForCheck);
+        if (looksLikeFee) {
+          try {
+            // Attempt to extract structured components from the RAG answer.
+            const extracted = extractFeeBasicsFromSection(String(ragResult.answer || ''));
+            const programHint = extractProgramHint(qForCheck) || extractProgramHint(opts && opts.answerQuestion ? opts.answerQuestion : question) || null;
+
+            if (extracted && (extracted.pendaftaran || extracted.dpp || extracted.semester || extracted.atribut1 || extracted.atribut2)) {
+              // Map program hint to feeBasics key expected by buildFastFeeAnswer
+              const prog = programHint || (opts && opts.program ? String(opts.program) : '') || '';
+              const p = String(prog || '').toLowerCase();
+              let programKey = 's1';
+              if (/sistem\s*komputer/i.test(p)) programKey = 'sk';
+              else if (/\bd3\b|diploma|manajemen\s*informatika/i.test(p)) programKey = 'd3';
+              else if (/\bs2\b|pascasarjana|magister|master/i.test(p)) programKey = 's2';
+              else if (/\butb\b/i.test(p)) programKey = 'utb';
+              else if (/\bdnui\b/i.test(p)) programKey = 'dnui';
+              else if (/\bhelp\b/i.test(p)) programKey = 'help';
+
+              const feeBasics = {};
+              feeBasics[programKey] = extracted;
+
+              const structured = buildFastFeeAnswer(programHint || prog || '', 'breakdown', feeBasics, {});
+              if (structured) {
+                ragResult.answer = structured;
+              } else {
+                // If we couldn't build a structured reply, append scholarships + final prompt.
+                const needsPostamble = !/Untuk meringankan biaya|Beasiswa KIP|Apakah Kakak ingin dijelaskan tentang\?/i.test(ragResult.answer);
+                if (needsPostamble) {
+                  const postamble = [
+                    'Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:',
+                    '* Beasiswa KIP',
+                    '* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)',
+                    '* Beasiswa Prestasi',
+                    '* Beasiswa Yayasan',
+                    '* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global',
+                    '* Kuliah Sambil Kerja di Luar Negeri',
+                    '',
+                    'Apakah Kakak ingin dijelaskan tentang?',
+                    '* Biaya perkuliahan program studi yang lainnya',
+                    '* Salah satu jenis beasiswa',
+                    '* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll',
+                    'Silahkan diketikkan.'
+                  ].join('\n');
+                  ragResult.answer = String(ragResult.answer || '').trim() + '\n\n' + postamble;
+                }
+              }
+            } else {
+              // No structured numbers found — just append scholarships + prompt if missing.
+              const needsPostamble = !/Untuk meringankan biaya|Beasiswa KIP|Apakah Kakak ingin dijelaskan tentang\?/i.test(ragResult.answer);
+              if (needsPostamble) {
+                const postamble = [
+                  'Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:',
+                  '* Beasiswa KIP',
+                  '* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)',
+                  '* Beasiswa Prestasi',
+                  '* Beasiswa Yayasan',
+                  '* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global',
+                  '* Kuliah Sambil Kerja di Luar Negeri',
+                  '',
+                  'Apakah Kakak ingin dijelaskan tentang?',
+                  '* Biaya perkuliahan program studi yang lainnya',
+                  '* Salah satu jenis beasiswa',
+                  '* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll',
+                  'Silahkan diketikkan.'
+                ].join('\n');
+                ragResult.answer = String(ragResult.answer || '').trim() + '\n\n' + postamble;
+              }
+            }
+          } catch (e) {
+            // Don't let post-processing failures break RAG — log and continue.
+            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] RAG fee post-processing failed');
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] RAG post-processing failed');
+    }
+
     await queueRagEvalItem(chatId, questionForDivision, divisionKey, ragResult);
     return ragResult;
   }
