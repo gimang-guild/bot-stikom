@@ -1783,6 +1783,11 @@ function chooseRagFollowUp(question, answer) {
   const q = String(question || '').toLowerCase();
   const a = String(answer || '').toLowerCase();
 
+  // If the question or answer is about UKM/Ormawa, offer a UKM-specific follow-up
+  if (/(\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b|\bnama\s+ukm\b|\bdaftar\s+ukm\b|\blist\s+ukm\b)/i.test(q) || /(\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b|\bnama\s+ukm\b|\bdaftar\s+ukm\b|\blist\s+ukm\b)/i.test(a)) {
+    return 'Mau saya tampilkan kontak pembina atau detail lain?';
+  }
+
   // Jika pertanyaan tentang akademik/perkuliahan
   if (/(akademik|perkuliahan|kuliah|semester|kalender|krs|uts|uas|libur|cuti|jadwal\s*kuliah)/i.test(q)) {
     return 'Mau saya bantu jelaskan juga info akademik lainnya (jadwal/kalendar/semester)?';
