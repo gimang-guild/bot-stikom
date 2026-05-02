@@ -4173,6 +4173,27 @@ async function query(question, topK = 3, options = null) {
     try {
       const qNorm = normalizeIndonesianQuestionText(question || '');
       if (/\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b/i.test(qNorm)) {
+        // If a precomputed, cleaned UKM list exists, prefer returning it
+        try {
+          const ukmListPath = path.join(__dirname, '..', 'data', 'ukm_list.json');
+          if (fs.existsSync(ukmListPath)) {
+            const raw = fs.readFileSync(ukmListPath, 'utf8');
+            const pre = JSON.parse(raw || '[]');
+            if (Array.isArray(pre) && pre.length > 0) {
+              const listText = pre.map((n, i) => `${i + 1}. ${String(n || '').trim()}`).join('\n');
+              return {
+                success: true,
+                answer: formatRagAnswer(cleanAnswerLanguage(`Ada ${pre.length} UKM/Ormawa di ITB STIKOM Bali (sumber: SK PEMBINA ORMAWA 2026):\n\n${listText}`), 'rag-ukm-list', 'HIGH', question),
+                source: 'rag-ukm-list',
+                contexts: [],
+                confidenceScore: topScoreAll,
+                debug: { ukm_precomputed: true }
+              };
+            }
+          }
+        } catch (e) {
+          // Fall back to lexical parsing below on any error
+        }
         let best = null;
         for (const s of scored) {
           const it = s && s.item ? s.item : null;
