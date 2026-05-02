@@ -4190,7 +4190,36 @@ async function query(question, topK = 3, options = null) {
         }
 
         if (best && best.hit >= 1) {
-          let snippet = String(best.it.chunk || '').replace(/\s+/g, ' ').trim();
+          const content = String(best.it.chunk || '');
+          // Split into lines and normalize spacing
+          const lines = content.split(/\r?\n/).map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+
+          // Prefer lines that explicitly mention UKM/ORMAWA or look like enumerated lists
+          const ukmCandidates = lines.filter(l => /\bukm\b/i.test(l) || /\bormawa\b/i.test(l) || /^\d+\s+ukm\b/i.test(l) || /^\d+\s+orma?wa\b/i.test(l));
+
+          const names = [];
+          for (const l of ukmCandidates) {
+            // Remove leading numbering and the literal 'UKM'/'ORMAWA'
+            let name = l.replace(/^\d+\.?\s*/,'').replace(/\bUKM\b[:\-\s]*/i,'').replace(/\bORMAWA\b[:\-\s]*/i,'').trim();
+            // Trim trailing qualifications like ', S.KOM.' keeping the main name
+            name = name.split(/,|\(| - |—/)[0].trim();
+            if (name && !names.includes(name)) names.push(name);
+          }
+
+          if (names.length > 0) {
+            const listText = names.map(n => `- ${n}`).join('\n');
+            return {
+              success: true,
+              answer: formatRagAnswer(cleanAnswerLanguage(`Ada beberapa UKM di ITB STIKOM Bali (sumber: ${best.it.filename || 'training data'}):\n\n${listText}\n\nMau saya tampilkan kontak pembina atau detail lain?`), 'rag-lexical-ukm-list', 'HIGH', question),
+              source: 'rag-lexical-ukm-list',
+              contexts: [{ id: best.it.id, score: best.s.score, chunk: best.it.chunk, trainingId: best.it.trainingId, filename: best.it.filename, divisionKey: best.it.divisionKey }],
+              confidenceScore: topScoreAll,
+              debug: { lexical_ukm: true }
+            };
+          }
+
+          // Fallback to original snippet if we couldn't parse a clean list
+          let snippet = content.replace(/\s+/g, ' ').trim();
           const hay = snippet.toLowerCase();
           const m = /\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b/i.exec(hay);
           if (m) {

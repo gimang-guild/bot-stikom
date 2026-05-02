@@ -1762,16 +1762,16 @@ module.exports = function (provider) {
   function looksLikeMustPayTotalQuestion(text) {
     const t = String(text || '').trim().toLowerCase();
     if (!t) return false;
-    if (t.length > 360) return false;
-    return (
-      /\bberapa\s+(?:yang\s+)?harus\s+di?bayar\b/i.test(t) ||
-      /\b(berapa|jadi)\b[\s\S]{0,80}\b(harus|perlu|butuh|diperlukan)\b[\s\S]{0,80}\b(bayar|dibayar|pembayaran)\b/i.test(t)
-    );
-  }
-
-  function buildDeterministicMustPayTotalAnswerFromBundledIndex(rawText) {
-    const trimmed = String(rawText || '').trim();
-    if (!trimmed) return null;
+    // Akademik & Kemahasiswaan
+    if (/(akademik\b|perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
+      // If the user is asking an informational question (contains interrogative/question words),
+      // or explicitly asks for names/list of UKM, let the message fall through to RAG
+      // instead of immediately prompting for admin contact.
+      if (/\b(apa|apakah|adakah|bagaimana|dimana|di\s?mana|kapan|kenapa|mengapa|siapa|berapa|informasi|detail|cara|penjelasan|syarat|persyaratan|ketentuan|nama\s+ukm|nama-?nama\s+ukm|daftar\s+ukm|list\s+ukm|sebutkan\s+ukm|nama\s+ormawa)\b/i.test(t)) {
+        return null;
+      }
+      return 1;
+    }
     if (!HAS_BUNDLED_RAG_INDEX) return null;
 
     const normalizedPick = normalizeProgramSelectionText(trimmed);
