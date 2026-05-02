@@ -574,8 +574,94 @@ module.exports = function (provider) {
                 }
 
                 if (Array.isArray(rows) && rows.length > 0) {
+                  // helper: parse per-wave pendaftaran discounts from raw training content
+                  const parsePendaftaranDiscountsFromText = (txt) => {
+                    try {
+                      if (!txt || !String(txt).trim()) return null;
+                      const lower = String(txt);
+                      const potIdx = lower.search(/potongan\s*biaya\s*pendaftaran/i);
+                      if (potIdx < 0) return null;
+                      const potSection = lower.slice(potIdx, Math.min(lower.length, potIdx + 8000));
+                      const byWave = {};
+                      const regex1 = /Rp\s*[.,]*\s*([0-9][0-9.,\s]{0,30})/gi;
+                      let match1;
+                      while ((match1 = regex1.exec(potSection)) !== null) {
+                        const amountRaw = match1[1] ? String(match1[1]).trim() : '';
+                        if (!amountRaw) continue;
+                        // search for nearby wave label
+                        const start = Math.max(0, match1.index - 80);
+                        const ctx = potSection.slice(start, Math.min(potSection.length, match1.index + 120));
+                        const waveM = /gelombang\s*(khusus|[0-9ivx]+)/i.exec(ctx) || /(khusus|i|ii|iii|iv|v|vi)/i.exec(ctx);
+                        if (!waveM || !waveM[1]) continue;
+                        let wave = String(waveM[1]).trim();
+                        if (/khusus/i.test(wave)) wave = 'Khusus';
+                        else {
+                          wave = wave.toUpperCase();
+                          if (wave === '1') wave = 'I';
+                          else if (wave === '2') wave = 'II';
+                          else if (wave === '3') wave = 'III';
+                          else if (wave === '4') wave = 'IV';
+                        }
+                        if (!wave) continue;
+                        if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
+                        const n = parseCompactRupiahNumber(amountRaw, { min: 1000, max: 50_000_000 });
+                        if (!n) continue;
+                        byWave[wave] = n;
+                      }
+                      return Object.keys(byWave).length ? { byWave } : null;
+                    } catch (e) {
+                      return null;
+                    }
+                  };
+
+                  // helper: parse DPP scholarship/discounts from text
+                  const parseDppScholarFromText = (txt) => {
+                    try {
+                      if (!txt || !String(txt).trim()) return null;
+                      const lower = String(txt);
+                      const beaIdx = lower.search(/beasiswa[\s\S]{0,60}(?:dana\s*pendidikan\s*pokok|dpp)/i);
+                      if (beaIdx < 0) return null;
+                      const beaSection = lower.slice(beaIdx, Math.min(lower.length, beaIdx + 8000));
+                      const byWave = {};
+                      const regex2 = /Rp\s*[.,]*\s*([0-9][0-9.,\s]{0,30})/gi;
+                      let m2;
+                      while ((m2 = regex2.exec(beaSection)) !== null) {
+                        const amountRaw = m2[1] ? String(m2[1]).trim() : '';
+                        if (!amountRaw) continue;
+                        const start = Math.max(0, m2.index - 120);
+                        const ctx = beaSection.slice(start, Math.min(beaSection.length, m2.index + 120));
+                        const waveM = /gelombang\s*(khusus|[0-9ivx]+)/i.exec(ctx) || /(khusus|i|ii|iii|iv|v|vi)/i.exec(ctx);
+                        if (!waveM || !waveM[1]) continue;
+                        let wave = String(waveM[1]).trim();
+                        if (/khusus/i.test(wave)) wave = 'Khusus';
+                        else {
+                          wave = wave.toUpperCase();
+                          if (wave === '1') wave = 'I';
+                          else if (wave === '2') wave = 'II';
+                          else if (wave === '3') wave = 'III';
+                          else if (wave === '4') wave = 'IV';
+                        }
+                        if (!wave) continue;
+                        if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
+                        const n = parseCompactRupiahNumber(amountRaw, { min: 1000, max: 250_000_000 });
+                        if (!n) continue;
+                        byWave[wave] = n;
+                      }
+                      return Object.keys(byWave).length ? { byWave } : null;
+                    } catch (e) {
+                      return null;
+                    }
+                  };
+
+                  let mergedDiscounts = null;
+                  let mergedDppScholar = null;
+
                   for (const r of rows) {
                     if (!r || !r.content) continue;
+                    // try to extract discounts/scholarships from the raw training text
+                    if (!mergedDiscounts) mergedDiscounts = parsePendaftaranDiscountsFromText(r.content) || null;
+                    if (!mergedDppScholar) mergedDppScholar = parseDppScholarFromText(r.content) || null;
+
                     const extractedFromTraining = extractFeeBasicsFromSection(r.content);
                     if (!extractedFromTraining) continue;
                     if (!extracted) extracted = {};
@@ -590,6 +676,16 @@ module.exports = function (provider) {
                     if (sum > 0) extracted.totalAwalMasuk = sum;
                     // if we now have both pendaftaran and dpp, we can stop
                     if (extracted.pendaftaran && extracted.dpp) break;
+                  }
+
+                  // Attach parsed discount tables to extracted for caller to use
+                  if (mergedDiscounts) {
+                    if (!extracted) extracted = {};
+                    extracted._parsedPendaftaranDiscounts = mergedDiscounts;
+                  }
+                  if (mergedDppScholar) {
+                    if (!extracted) extracted = {};
+                    extracted._parsedDppScholar = mergedDppScholar;
                   }
                 }
               }
@@ -612,7 +708,16 @@ module.exports = function (provider) {
               const feeBasics = {};
               feeBasics[programKey] = extracted;
 
-              const structured = buildFastFeeAnswer(programHint || prog || '', 'breakdown', feeBasics, {});
+              const structured = buildFastFeeAnswer(
+                programHint || prog || '',
+                'breakdown',
+                feeBasics,
+                {
+                  wave: gelDet,
+                  discountTable: extracted && extracted._parsedPendaftaranDiscounts ? extracted._parsedPendaftaranDiscounts : null,
+                  dppScholarTable: extracted && extracted._parsedDppScholar ? extracted._parsedDppScholar : null
+                }
+              );
               if (structured) {
                 ragResult.answer = structured;
               } else {
@@ -2043,7 +2148,7 @@ module.exports = function (provider) {
 
     if (!table || !baseTotal) return null;
 
-    const discountTable = discountKey ? extractPendaftaranDiscountsFromBundledIndex(discountKey) : null;
+    const discountTable = options.discountTable || (discountKey ? extractPendaftaranDiscountsFromBundledIndex(discountKey) : null);
     const baseDiscount = discountTable && discountTable.byWave && Object.prototype.hasOwnProperty.call(discountTable.byWave, gel)
       ? discountTable.byWave[gel]
       : null;
@@ -2051,7 +2156,7 @@ module.exports = function (provider) {
       ? discountTable.alumniExtra
       : null;
 
-    const dppScholarTable = discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null;
+    const dppScholarTable = options.dppScholarTable || (discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null);
     const dppScholar = dppScholarTable && dppScholarTable.byWave && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, gel)
       ? dppScholarTable.byWave[gel]
       : null;
@@ -2229,8 +2334,8 @@ module.exports = function (provider) {
       else if (isS1Group) discountKey = 's1';
 
       const waveOpt = (opts && opts.wave) ? String(opts.wave).trim() : null;
-      const discountTable = discountKey ? extractPendaftaranDiscountsFromBundledIndex(discountKey) : null;
-      const dppScholarTable = discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null;
+      const discountTable = (opts && opts.discountTable) ? opts.discountTable : (discountKey ? extractPendaftaranDiscountsFromBundledIndex(discountKey) : null);
+      const dppScholarTable = (opts && opts.dppScholarTable) ? opts.dppScholarTable : (discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null);
       const hasAny = (tableS1Like && (tableS1Like.pendaftaran || tableS1Like.dpp || tableS1Like.atribut1 || tableS1Like.atribut2 || tableS1Like.semester)) ||
         (tableS2 && (tableS2.pendaftaran || tableS2.semester || tableS2.lunas2Tahun)) ||
         (tableD3 && (tableD3.pendaftaran || tableD3.registrasi || tableD3.semester)) ||
