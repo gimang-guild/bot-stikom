@@ -2963,7 +2963,12 @@ module.exports = function (provider) {
     }
 
     // Akademik & Kemahasiswaan
-    if (/(\bakademik\b|perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
+    if (/(akademik\b|perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
+      // If the user is asking an informational question (contains interrogative/question words),
+      // treat it as an informational query so it can fall through to RAG rather than immediately prompting for admin contact.
+      if (/\b(apa|apakah|adakah|bagaimana|dimana|di\s?mana|kapan|kenapa|mengapa|siapa|berapa|informasi|detail|cara|penjelasan|syarat|persyaratan|ketentuan)\b/i.test(t)) {
+        return null;
+      }
       return 1;
     }
 

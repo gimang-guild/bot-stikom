@@ -4165,6 +4165,57 @@ async function query(question, topK = 3, options = null) {
 
     const filtered = scored.filter(s => s.score >= minScore);
 
+    // Keyword-first lexical fallback for UKM/Ormawa queries.
+    // If the user explicitly asks about UKM/Ormawa and there are chunks
+    // that contain those keywords, prefer returning a short deterministic
+    // snippet from the matched training document instead of relying
+    // solely on vector similarity ranking.
+    try {
+      const qNorm = normalizeIndonesianQuestionText(question || '');
+      if (/\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b/i.test(qNorm)) {
+        let best = null;
+        for (const s of scored) {
+          const it = s && s.item ? s.item : null;
+          const chunk = it && typeof it.chunk === 'string' ? it.chunk : '';
+          if (!chunk) continue;
+          if (/\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b/i.test(chunk)) {
+            const hay = normalizeIndonesianQuestionText(chunk);
+            let hit = 0;
+            if (hay.includes('ukm')) hit++;
+            if (hay.includes('ormawa')) hit++;
+            if (hay.includes('organisasi mahasiswa')) hit++;
+            const score = hit + (typeof s.score === 'number' ? s.score : 0);
+            if (!best || score > best.score) best = { it, s, hit, score };
+          }
+        }
+
+        if (best && best.hit >= 1) {
+          let snippet = String(best.it.chunk || '').replace(/\s+/g, ' ').trim();
+          const hay = snippet.toLowerCase();
+          const m = /\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b/i.exec(hay);
+          if (m) {
+            const idx = hay.indexOf(m[0]);
+            const start = Math.max(0, idx - 120);
+            const end = Math.min(snippet.length, idx + 240);
+            snippet = snippet.slice(start, end).trim();
+            if (start > 0) snippet = '…' + snippet;
+            if (end < (String(best.it.chunk || '').length)) snippet = snippet + '…';
+          }
+
+          return {
+            success: true,
+            answer: formatRagAnswer(cleanAnswerLanguage(`Aku menemukan informasi terkait UKM/Ormawa di data training:\n\n${snippet}\n\nMau saya tampilkan nama-nama UKM atau kontak pembina?`), 'rag-lexical-ukm', 'HIGH', question),
+            source: 'rag-lexical-ukm',
+            contexts: [{ id: best.it.id, score: best.s.score, chunk: best.it.chunk, trainingId: best.it.trainingId, filename: best.it.filename, divisionKey: best.it.divisionKey }],
+            confidenceScore: topScoreAll,
+            debug: { lexical_ukm: true }
+          };
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] UKM lexical fallback failed');
+    }
+
     // Jika tidak ada chunk yang melewati ambang skor kemiripan,
     // anggap pertanyaannya di luar jangkauan data training.
     // Dalam kasus ini, jangan paksa AI menjawab supaya di kanal WhatsApp
