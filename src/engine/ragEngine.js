@@ -4180,19 +4180,76 @@ async function query(question, topK = 3, options = null) {
       if (/\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b/i.test(qNorm)) {
         // If a precomputed, cleaned UKM list exists, prefer returning it
         try {
+          // Prefer an explicitly categorized list if present
+          const categorizedPath = path.join(__dirname, '..', 'data', 'ukm_list_categorized.json');
+          if (fs.existsSync(categorizedPath)) {
+            const rawC = fs.readFileSync(categorizedPath, 'utf8');
+            const obj = JSON.parse(rawC || '{}');
+            const categories = obj && obj.categories && typeof obj.categories === 'object' ? obj.categories : {};
+            const others = Array.isArray(obj && obj.others) ? obj.others : [];
+
+            const parts = [];
+            let total = 0;
+            for (const [cat, items] of Object.entries(categories)) {
+              if (!Array.isArray(items) || items.length === 0) continue;
+              total += items.length;
+              parts.push(`${cat.toUpperCase()}:\n${items.map(it => `- ${String(it || '').trim()}`).join('\n')}`);
+            }
+            if (Array.isArray(others) && others.length > 0) {
+              total += others.length;
+              parts.push(`LAINNYA:\n${others.map(it => `- ${String(it || '').trim()}`).join('\n')}`);
+            }
+
+            const listText = parts.join('\n\n');
+            return {
+              success: true,
+              answer: formatRagAnswer(cleanAnswerLanguage(`Ada ${total} UKM/Ormawa di ITB STIKOM Bali (sumber: SK PEMBINA ORMAWA 2026):\n\n${listText}`), 'rag-ukm-list', 'HIGH', question),
+              source: 'rag-ukm-list',
+              contexts: [],
+              confidenceScore: topScoreAll,
+              debug: { ukm_precomputed: true, categorized: true }
+            };
+          }
+
+          // Fallback: load a simple precomputed array and dedupe heuristically
           const ukmListPath = path.join(__dirname, '..', 'data', 'ukm_list.json');
           if (fs.existsSync(ukmListPath)) {
             const raw = fs.readFileSync(ukmListPath, 'utf8');
             const pre = JSON.parse(raw || '[]');
             if (Array.isArray(pre) && pre.length > 0) {
-              const listText = pre.map((n, i) => `${i + 1}. ${String(n || '').trim()}`).join('\n');
+              // Deduplicate by first-two-token key, pick the shortest variant as representative
+              const keyFor = (n) => {
+                if (!n) return '';
+                const s = String(n).toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+                const toks = s.split(' ').filter(Boolean);
+                if (toks.length === 0) return '';
+                return toks.length >= 2 ? `${toks[0]} ${toks[1]}` : toks[0];
+              };
+
+              const groups = new Map();
+              for (const n of pre) {
+                const k = keyFor(n);
+                if (!k) continue;
+                const cur = groups.get(k);
+                if (!cur) groups.set(k, String(n || '').trim());
+                else {
+                  const cand = String(n || '').trim();
+                  // Prefer variant with fewer words (shorter name), then shorter length
+                  const curWords = cur.split(/\s+/).length;
+                  const candWords = cand.split(/\s+/).length;
+                  if (candWords < curWords || (candWords === curWords && cand.length < cur.length)) groups.set(k, cand);
+                }
+              }
+
+              const deduped = Array.from(groups.values()).filter(Boolean).sort((a, b) => a.localeCompare(b));
+              const listText = deduped.map((n, i) => `${i + 1}. ${n}`).join('\n');
               return {
                 success: true,
-                answer: formatRagAnswer(cleanAnswerLanguage(`Ada ${pre.length} UKM/Ormawa di ITB STIKOM Bali (sumber: SK PEMBINA ORMAWA 2026):\n\n${listText}`), 'rag-ukm-list', 'HIGH', question),
+                answer: formatRagAnswer(cleanAnswerLanguage(`Ada ${deduped.length} UKM/Ormawa di ITB STIKOM Bali (sumber: SK PEMBINA ORMAWA 2026):\n\n${listText}`), 'rag-ukm-list', 'HIGH', question),
                 source: 'rag-ukm-list',
                 contexts: [],
                 confidenceScore: topScoreAll,
-                debug: { ukm_precomputed: true }
+                debug: { ukm_precomputed: true, deduped: true }
               };
             }
           }
