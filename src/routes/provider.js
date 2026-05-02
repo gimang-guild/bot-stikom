@@ -583,10 +583,9 @@ module.exports = function (provider) {
                     if (!extracted.dpp && extractedFromTraining.dpp) extracted.dpp = extractedFromTraining.dpp;
                     if (!extracted.atribut1 && extractedFromTraining.atribut1) extracted.atribut1 = extractedFromTraining.atribut1;
                     if (!extracted.atribut2 && extractedFromTraining.atribut2) extracted.atribut2 = extractedFromTraining.atribut2;
-                    if (!extracted.atribut3 && extractedFromTraining.atribut3) extracted.atribut3 = extractedFromTraining.atribut3;
                     if (!extracted.semester && extractedFromTraining.semester) extracted.semester = extractedFromTraining.semester;
-                    // recompute totalAwalMasuk
-                    const sum = [extracted.pendaftaran, extracted.dpp, extracted.atribut1, extracted.atribut2, extracted.atribut3]
+                    // recompute totalAwalMasuk EXCLUDING atribut3
+                    const sum = [extracted.pendaftaran, extracted.dpp, extracted.atribut1, extracted.atribut2]
                       .filter(v => typeof v === 'number' && Number.isFinite(v)).reduce((a, b) => a + (b || 0), 0);
                     if (sum > 0) extracted.totalAwalMasuk = sum;
                     // if we now have both pendaftaran and dpp, we can stop
@@ -598,7 +597,7 @@ module.exports = function (provider) {
               logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] fee extraction DB-merge failed');
             }
 
-            if (extracted && (extracted.pendaftaran || extracted.dpp || extracted.semester || extracted.atribut1 || extracted.atribut2 || extracted.atribut3 || extracted.totalAwalMasuk)) {
+            if (extracted && (extracted.pendaftaran || extracted.dpp || extracted.semester || extracted.atribut1 || extracted.atribut2 || extracted.totalAwalMasuk)) {
               // Map program hint to feeBasics key expected by buildFastFeeAnswer
               const prog = programHint || (opts && opts.program ? String(opts.program) : '') || '';
               const p = String(prog || '').toLowerCase();
@@ -1403,6 +1402,8 @@ module.exports = function (provider) {
     ]);
 
     // Additional attribute: Pengalaman Industri / Biaya Magang / Praktikum
+    // We still detect it in raw text for completeness, but do NOT include it
+    // in the canonical totals or structured response output.
     const atribut3 = grab([
       /Biaya\s*(?:Pengalaman\s*)?Industri[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
       /Biaya\s*Industri[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
@@ -1410,13 +1411,14 @@ module.exports = function (provider) {
       /Praktikum[^0-9]{0,80}([0-9][0-9.]{0,20})/i
     ]);
 
-    // Sum available components for a more robust total (include atribut3 when present)
-    const totalAwalMasuk = [pendaftaran, dpp, atribut1, atribut2, atribut3]
+    // Sum available components for a more robust total (EXCLUDE atribut3)
+    const totalAwalMasuk = [pendaftaran, dpp, atribut1, atribut2]
       .filter((v) => typeof v === 'number' && Number.isFinite(v))
       .reduce((acc, v) => acc + v, 0) || null;
 
-    if (!pendaftaran && !dpp && !semester && !atribut1 && !atribut2 && !atribut3) return null;
-    return { pendaftaran, dpp, atribut1, atribut2, atribut3, semester, totalAwalMasuk };
+    if (!pendaftaran && !dpp && !semester && !atribut1 && !atribut2) return null;
+    // Do not include atribut3 in the canonical returned object used for structured answers.
+    return { pendaftaran, dpp, atribut1, atribut2, semester, totalAwalMasuk };
   }
 
   function extractS2FeeBasicsFromSection(sectionText) {
@@ -2090,13 +2092,11 @@ module.exports = function (provider) {
     const dppAmt = table.dpp || null;
     const a1 = table.atribut1 || table.registrasi || null;
     const a2 = table.atribut2 || null;
-    const a3 = table.atribut3 || table.pengalamanIndustri || null;
     if (dppAmt) lines.push(`* DPP: ${formatRupiah(dppAmt)}`);
     if (a1) lines.push(`* Jas almamater dan topi: ${formatRupiah(a1)}`);
     if (a2) lines.push(`* Kaos, tas, GMTI: ${formatRupiah(a2)}`);
-    if (a3) lines.push(`* Biaya pengalaman industri: ${formatRupiah(a3)}`);
 
-    const subtotalAwal = ((dppAmt || 0) + (a1 || 0) + (a2 || 0) + (a3 || 0));
+    const subtotalAwal = ((dppAmt || 0) + (a1 || 0) + (a2 || 0));
     lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
 
     if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) {
@@ -2267,15 +2267,13 @@ module.exports = function (provider) {
       const dppAmt = (tableS1Like && tableS1Like.dpp) || (tableDualIntl && tableDualIntl.dpp) || (tableD3 && tableD3.dpp) || null;
       const attr1 = (tableS1Like && tableS1Like.atribut1) || (tableD3 && tableD3.registrasi) || null;
       const attr2 = (tableS1Like && tableS1Like.atribut2) || null;
-      const attr3 = (tableS1Like && tableS1Like.atribut3) || (tableD3 && tableD3.pengalamanIndustri) || null;
       if (dppAmt) lines.push(`* DPP: ${formatRupiah(dppAmt)}`);
       if (attr1) {
         const label1 = (tableD3 && tableD3.registrasi) ? 'Jas almamater dan topi' : 'Jas almamater dan topi';
         lines.push(`* ${label1}: ${formatRupiah(attr1)}`);
       }
       if (attr2) lines.push(`* Kaos, tas, GMTI: ${formatRupiah(attr2)}`);
-      if (attr3) lines.push(`* Biaya pengalaman industri: ${formatRupiah(attr3)}`);
-      const subtotalAwal = ((dppAmt || 0) + (attr1 || 0) + (attr2 || 0) + (attr3 || 0));
+      const subtotalAwal = ((dppAmt || 0) + (attr1 || 0) + (attr2 || 0));
       lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
 
       let dppScholar = null;
@@ -6876,7 +6874,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (Array.isArray(analysis.pengalamanIndustri) && analysis.pengalamanIndustri.length) {
             lines.push('', 'Biaya pengalaman industri (pilih salah satu jika berlaku):');
             for (const x of analysis.pengalamanIndustri) {
-              lines.push(`- ${x.raw}`);
+              // Show only the option label (Lokal/Nasional/Internasional) without amounts.
+              const lbl = (x && x.label) ? x.label : String(x && x.raw ? x.raw : '').replace(/[0-9][0-9.,\sRp]+/g, '').trim();
+              if (lbl && lbl.length) lines.push(`- ${lbl}`);
+              else lines.push(`- ${String(x.raw || '').trim()}`);
             }
           }
 
