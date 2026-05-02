@@ -469,7 +469,12 @@ module.exports = function (provider) {
         allowBundledIndexLocal = HAS_BUNDLED_RAG_INDEX;
       }
 
-      if ((feeChoice || wantsTotal) && allowBundledIndexLocal && typeof buildDeterministicMustPayTotalAnswerFromBundledIndex === 'function') {
+      const programHintDet = (typeof extractProgramHint === 'function') ? extractProgramHint(qForDet) : null;
+      const gelDet = (typeof parseGelombang === 'function') ? parseGelombang(qForDet) : null;
+
+      // Trigger deterministic lookup when user explicitly asked for fees/totals OR
+      // when a program + gelombang are present in the question and the bundled index is allowed.
+      if (((feeChoice || wantsTotal) || (programHintDet && gelDet)) && allowBundledIndexLocal && typeof buildDeterministicMustPayTotalAnswerFromBundledIndex === 'function') {
         try {
           const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(qForDet);
           if (det && det.message) {
@@ -541,7 +546,7 @@ module.exports = function (provider) {
             const extracted = extractFeeBasicsFromSection(String(ragResult.answer || ''));
             const programHint = extractProgramHint(qForCheck) || extractProgramHint(opts && opts.answerQuestion ? opts.answerQuestion : question) || null;
 
-            if (extracted && (extracted.pendaftaran || extracted.dpp || extracted.semester || extracted.atribut1 || extracted.atribut2)) {
+            if (extracted && (extracted.pendaftaran || extracted.dpp || extracted.semester || extracted.atribut1 || extracted.atribut2 || extracted.atribut3 || extracted.totalAwalMasuk)) {
               // Map program hint to feeBasics key expected by buildFastFeeAnswer
               const prog = programHint || (opts && opts.program ? String(opts.program) : '') || '';
               const p = String(prog || '').toLowerCase();
