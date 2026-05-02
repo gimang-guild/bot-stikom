@@ -4248,6 +4248,20 @@ module.exports = function (provider) {
     return null;
   }
 
+  function parsePostFeeFollowupChoice(rawText) {
+    const t = String(rawText || '').trim().toLowerCase();
+    if (!t) return null;
+    if (/^(1|satu|1\.)$/i.test(t)) return 'other_programs';
+    if (/^(2|dua|2\.)$/i.test(t)) return 'beasiswa';
+    if (/^(3|tiga|3\.)$/i.test(t)) return 'fasilitas';
+
+    if (/(biaya\s+perkuliahan|program\s+studi\s+yang\s+lain|program\s+studi\s+lain|lainnya|prodi\s+lain)/i.test(t)) return 'other_programs';
+    if (/(beasiswa|jenis\s+beasiswa|salah\s+satu|pilih\s+beasiswa|beasiswa\s+apa)/i.test(t)) return 'beasiswa';
+    if (/(fasilitas|career\s*center|inkubator|hi[-\s]?think|program\s+persiapan|persiapan\s+kerja)/i.test(t)) return 'fasilitas';
+
+    return null;
+  }
+
   function isShortNegation(text) {
     const t = String(text || '').trim().toLowerCase();
     if (!t) return false;
@@ -5853,6 +5867,86 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       const pending = sessionData && sessionData.pendingFollowupChoice ? sessionData.pendingFollowupChoice : null;
       const pendingTs = pending && pending.ts ? new Date(pending.ts) : null;
       const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 10 : false; // 10 minutes
+      if (pending && pending.type === 'post_fee_options' && pendingFresh) {
+        const choice = parsePostFeeFollowupChoice(text);
+        const currentState = session ? session.state : 'root';
+        const clearedData = { ...sessionData };
+        delete clearedData.pendingFollowupChoice;
+
+        if (choice === 'other_programs') {
+          try {
+            const newData = {
+              ...clearedData,
+              pendingProgramSelection: {
+                ts: new Date().toISOString(),
+                intent: 'tuition_fee',
+                question: String(text || '')
+              }
+            };
+            await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection (post_fee_options -> other_programs)');
+          }
+
+          await sendBotMessage(
+            chatId,
+            'Silakan sebutkan program studi yang ingin diketahui biayanya. Contoh: Sistem Informasi (SI), Teknologi Informasi (TI), Bisnis Digital (BD), Sistem Komputer (SK).'
+          );
+
+          return res.send({ ok: true, source: 'post_fee_other_programs_prompt' });
+        }
+
+        if (choice === 'beasiswa') {
+          // Show scholarship list and persist pendingScholarshipChoice so the next reply is interpreted as a selection.
+          const lines = [];
+          lines.push('Berikut jenis beasiswa yang tersedia:');
+          lines.push('* Beasiswa KIP');
+          lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
+          lines.push('* Beasiswa Prestasi');
+          lines.push('* Beasiswa Yayasan');
+          lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+          lines.push('');
+          lines.push('Kakak mau penjelasan beasiswa yang mana? Balas nama beasiswa atau angka.');
+
+          try {
+            const newData = { ...clearedData, pendingScholarshipChoice: { ts: new Date().toISOString() } };
+            await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScholarshipChoice (post_fee_options -> beasiswa)');
+          }
+
+          await sendBotMessage(chatId, lines.join('\n'));
+          return res.send({ ok: true, source: 'post_fee_list_scholarships' });
+        }
+
+        if (choice === 'fasilitas') {
+          try {
+            const newData = { ...(clearedData || {}) };
+            await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to clear pendingFollowupChoice (post_fee_options -> fasilitas)');
+          }
+
+          await sendBotMessage(
+            chatId,
+            'Fasilitas utama di kampus kami antara lain:\n- Career Center (pendampingan karier dan penempatan kerja)\n- Inkubator Bisnis untuk ide/startup mahasiswa\n- Hi-Think (program persiapan kerja di luar negeri, termasuk magang TI di Jepang)\n- Laboratorium, perpustakaan, dan fasilitas olahraga.\nApa yang mau Kakak tanyakan lebih detail tentang fasilitas?'
+          );
+
+          return res.send({ ok: true, source: 'post_fee_fasilitas_overview' });
+        }
+
+        // Unrecognized: re-persist pending and reprompt
+        try {
+          const repromptData = { ...clearedData, pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString() } };
+          await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: repromptData }, update: { state: currentState, data: repromptData } });
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Failed to re-persist pendingFollowupChoice (post_fee_options)');
+        }
+
+        await sendBotMessage(chatId, 'Silakan pilih salah satu:\n1) Biaya perkuliahan program studi yang lainnya\n2) Salah satu jenis beasiswa\n3) Fasilitas yang ada di kampus\nBalas dengan angka (1/2/3) atau sebutkan pilihan.');
+        return res.send({ ok: true, source: 'post_fee_options_reprompt' });
+      }
+
       if (pending && pending.type === 'total_vs_discount' && pendingFresh) {
         const choice = parseTotalOrDiscountChoice(text);
         const currentState = session ? session.state : 'root';
@@ -6236,6 +6330,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               }
 
               await sendBotMessage(chatId, det.message);
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = {
+                  ...prevData,
+                  pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
+                };
+                await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (interactive_deterministic_total)');
+              }
               return res.send({ ok: true, source: 'interactive_deterministic_total', program: det.program, gelombang: det.gelombang });
             }
           } catch (e) {
@@ -6328,6 +6433,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
 
             await sendBotMessage(chatId, det.message);
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = {
+                ...prevData,
+                pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
+              };
+              await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (deterministic_total_must_pay)');
+            }
             return res.send({ ok: true, source: 'deterministic_total_must_pay', program: det.program, gelombang: det.gelombang });
           }
 
@@ -6463,6 +6579,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               }
 
               await sendBotMessage(chatId, det.message);
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = {
+                  ...prevData,
+                  pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
+                };
+                await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (deterministic_total_must_pay)');
+              }
               return res.send({ ok: true, source: 'deterministic_total_must_pay', program: det.program, gelombang: det.gelombang });
             }
           }
@@ -7089,6 +7216,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 const fast = buildFastFeeAnswer(programHint, 'breakdown', feeBasics);
                 if (fast) {
                   await sendBotMessage(chatId, fast);
+                  try {
+                    const currentState = session ? session.state : 'root';
+                    const prevData = sessionData || {};
+                    const newData = {
+                      ...prevData,
+                      pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programHint || null }
+                    };
+                    await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                  } catch (e) {
+                    logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (fee_breakdown_offer_answer_fast)');
+                  }
                   return res.send({ ok: true, source: 'fee_breakdown_offer_answer_fast', program: programHint });
                 }
               }
@@ -8430,6 +8568,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                     String(fast || '').trim() +
                     (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(offerProgramLabel) : '');
                   await sendBotMessage(chatId, out.trim());
+                  if (feeChoice === 'breakdown') {
+                    try {
+                      const currentState = session ? session.state : 'root';
+                      const prevData = sessionData || {};
+                      const newData = {
+                        ...prevData,
+                        pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programFast || null }
+                      };
+                      await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                    } catch (e) {
+                      logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (registration_followup_fee_detail_fast)');
+                    }
+                  }
                   return res.send({
                     ok: true,
                     source: 'registration_followup_fee_detail_fast',
@@ -9231,6 +9382,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               String(maybeAppendCostDetailOffer(trimmedFee, fast) || '').trim() +
               (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(offerProgramLabel) : '');
             await sendBotMessage(chatId, out.trim());
+            if (feeChoice === 'breakdown') {
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = {
+                  ...prevData,
+                  pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programFromText || programFast || null }
+                };
+                await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (fast_fee breakdown)');
+              }
+            }
             return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice, offerBreakdown: shouldOfferFeeBreakdown });
           }
         }
@@ -9280,6 +9444,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               }
 
               await sendBotMessage(chatId, det.message);
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = {
+                  ...prevData,
+                  pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
+                };
+                await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (deterministic_fee_pre_keyword)');
+              }
               return res.send({ ok: true, source: 'deterministic_fee_pre_keyword', program: det.program, gelombang: det.gelombang });
             }
           } catch (e) {
@@ -9926,6 +10101,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                     const fast = buildFastFeeAnswer(programPick, 'breakdown', feeBasics);
                     if (fast) {
                       await sendBotMessage(chatId, fast);
+                      try {
+                        const currentState = session ? session.state : 'root';
+                        const prevData = sessionData || {};
+                        const newData = {
+                          ...prevData,
+                          pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programPick || null }
+                        };
+                        await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                      } catch (e) {
+                        logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (tuition_fee_program_pick_fast breakdown)');
+                      }
                       return res.send({ ok: true, source: 'tuition_fee_program_pick_fast', program: programPick, choice: 'breakdown' });
                     }
                   }
@@ -9957,6 +10143,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                     if (fast) {
                       const out = String(fast || '').trim() + offerSuffix;
                       await sendBotMessage(chatId, out.trim());
+                      try {
+                        if (choice === 'breakdown') {
+                          const currentState = session ? session.state : 'root';
+                          const prevData = sessionData || {};
+                          const newData = {
+                            ...prevData,
+                            pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programPick || null }
+                          };
+                          await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                        }
+                      } catch (e) {
+                        logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (tuition_fee_program_pick_fast)');
+                      }
                       return res.send({ ok: true, source: 'tuition_fee_program_pick_fast', program: programPick, choice });
                     }
                   }
@@ -10389,6 +10588,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 String(maybeAppendCostDetailOffer(text, fast) || '').trim() +
                 (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(offerProgramLabel) : '');
               await sendBotMessage(chatId, out.trim());
+              if (feeChoice === 'breakdown') {
+                try {
+                  const currentState = session ? session.state : 'root';
+                  const prevData = sessionData || {};
+                  const newData = {
+                    ...prevData,
+                    pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programFromText || programFast || null }
+                  };
+                  await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (fast_fee)');
+                }
+              }
               return res.send({ ok: true, source: 'fast_fee', program: programFast, choice: feeChoice, offerBreakdown: shouldOfferFeeBreakdown });
             }
           }
