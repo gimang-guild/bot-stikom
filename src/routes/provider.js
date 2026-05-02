@@ -543,8 +543,60 @@ module.exports = function (provider) {
         if (looksLikeFee) {
           try {
             // Attempt to extract structured components from the RAG answer.
-            const extracted = extractFeeBasicsFromSection(String(ragResult.answer || ''));
+            let extracted = extractFeeBasicsFromSection(String(ragResult.answer || ''));
             const programHint = extractProgramHint(qForCheck) || extractProgramHint(opts && opts.answerQuestion ? opts.answerQuestion : question) || null;
+
+            // If extraction from RAG answer is incomplete or missing important parts (e.g. pendaftaran/DPP),
+            // try to merge values from trainingData rows in the DB that mention the program.
+            try {
+              const needsDbMerge = (!extracted || (!extracted.pendaftaran && !extracted.dpp)) && programHint && prisma && prisma.trainingData && typeof prisma.trainingData.findMany === 'function';
+              if (needsDbMerge) {
+                const qProg = String(programHint || '').trim();
+                // Keep search short to avoid huge scans.
+                const searchStr = qProg.split(/[\n|\-|,]/)[0].slice(0, 120);
+                let rows = [];
+                try {
+                  rows = await prisma.trainingData.findMany({
+                    where: {
+                      active: true,
+                      OR: [
+                        { filename: { contains: 'rincian', mode: 'insensitive' } },
+                        { filename: { contains: 'biaya', mode: 'insensitive' } },
+                        { content: { contains: searchStr, mode: 'insensitive' } }
+                      ]
+                    },
+                    orderBy: { createdAt: 'desc' },
+                    take: 12,
+                    select: { filename: true, content: true }
+                  });
+                } catch (e) {
+                  rows = [];
+                }
+
+                if (Array.isArray(rows) && rows.length > 0) {
+                  for (const r of rows) {
+                    if (!r || !r.content) continue;
+                    const extractedFromTraining = extractFeeBasicsFromSection(r.content);
+                    if (!extractedFromTraining) continue;
+                    if (!extracted) extracted = {};
+                    if (!extracted.pendaftaran && extractedFromTraining.pendaftaran) extracted.pendaftaran = extractedFromTraining.pendaftaran;
+                    if (!extracted.dpp && extractedFromTraining.dpp) extracted.dpp = extractedFromTraining.dpp;
+                    if (!extracted.atribut1 && extractedFromTraining.atribut1) extracted.atribut1 = extractedFromTraining.atribut1;
+                    if (!extracted.atribut2 && extractedFromTraining.atribut2) extracted.atribut2 = extractedFromTraining.atribut2;
+                    if (!extracted.atribut3 && extractedFromTraining.atribut3) extracted.atribut3 = extractedFromTraining.atribut3;
+                    if (!extracted.semester && extractedFromTraining.semester) extracted.semester = extractedFromTraining.semester;
+                    // recompute totalAwalMasuk
+                    const sum = [extracted.pendaftaran, extracted.dpp, extracted.atribut1, extracted.atribut2, extracted.atribut3]
+                      .filter(v => typeof v === 'number' && Number.isFinite(v)).reduce((a, b) => a + (b || 0), 0);
+                    if (sum > 0) extracted.totalAwalMasuk = sum;
+                    // if we now have both pendaftaran and dpp, we can stop
+                    if (extracted.pendaftaran && extracted.dpp) break;
+                  }
+                }
+              }
+            } catch (e) {
+              logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] fee extraction DB-merge failed');
+            }
 
             if (extracted && (extracted.pendaftaran || extracted.dpp || extracted.semester || extracted.atribut1 || extracted.atribut2 || extracted.atribut3 || extracted.totalAwalMasuk)) {
               // Map program hint to feeBasics key expected by buildFastFeeAnswer
