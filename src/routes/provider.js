@@ -225,6 +225,30 @@ module.exports = function (provider) {
     return out;
   }
 
+  // Normalize very common rigid headers into friendlier openings.
+  function normalizeGreetingHeader(input) {
+    const raw = String(input || '');
+    if (!raw.trim()) return raw;
+
+    // Match variants like: "Baik, kak. Terima kasih atas pertanyaannya." or "Baik kak, terimakasih"
+    const headerRe = /^\s*(?:baik[\s,\.:-]*kak|hai[\s,\.:-]*kak)[^\S\r\n]*[\.,!?-]*\s*(?:terima\s?kasih|terimakasih|makasih)(?:\s+atas\s+pertanyaannya?)?[\s\.,!?:-]*/i;
+    if (!headerRe.test(raw)) return raw;
+
+    const tone = getBotToneConfig();
+    const openingCandidates = [];
+    if (tone && tone.enabled) {
+      if (tone.opening) openingCandidates.push(tone.opening);
+      openingCandidates.push('Terima kasih, kak — saya bantu jawab ya.');
+      openingCandidates.push('Terima kasih atas pertanyaannya, kak. Ini informasinya:');
+    } else {
+      openingCandidates.push('Terima kasih, saya bantu jawab ya.');
+      openingCandidates.push('Terima kasih atas pertanyaannya. Berikut informasinya:');
+    }
+
+    const replacement = openingCandidates[0] || openingCandidates[Math.floor(Math.random() * openingCandidates.length)];
+    return raw.replace(headerRe, replacement + ' ');
+  }
+
   function buildFriendlyProcessingMessage() {
     return 'Tunggu sebentar ya, saya sedang mencari informasi yang tepat untuk Anda ⏳';
   }
@@ -4853,7 +4877,13 @@ module.exports = function (provider) {
   }
 
   async function sendBotMessageRaw(chatId, text) {
-    const rawText = String(text || '');
+    let rawText = String(text || '');
+    try {
+      rawText = normalizeGreetingHeader(rawText);
+    } catch (e) {
+      // If normalization fails for any reason, fall back to original text.
+      rawText = String(text || '');
+    }
 
     const OUTBOUND_IMAGES_ENABLED = envFlag('WHATSAPP_ENABLE_OUTBOUND_IMAGES', true);
     const MAX_OUTBOUND_IMAGES = (() => {
