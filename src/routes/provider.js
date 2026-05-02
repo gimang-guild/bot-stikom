@@ -1851,66 +1851,73 @@ module.exports = function (provider) {
     const waveLabel = gel === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${gel}`;
     const headerPrefix = (discountKey === 's1' || discountKey === 'sk') ? 'Prodi' : 'Program';
     const headerButir = butirLabel === 'pendaftaran' ? 'pendaftaran' : `${butirLabel}`;
-    lines.push(`Baik, kak. Perhitungan total biaya awal masuk (${headerButir}) untuk ${headerPrefix} ${p} (${waveLabel}):`);
+    // Reformat output to show sections and include beasiswa list + final prompt
+    lines.push('Baik, kak. Terimakasih atas pertanyaannya.');
+    lines.push('');
+    lines.push(`Untuk program studi ${p}, rincian biaya sebagai berikut:`);
     lines.push('');
 
-    if (discountKey === 'dnui' || discountKey === 'help') {
-      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
-      lines.push(`- Dana Pendidikan Pokok (DPP): ${table.dpp ? formatRupiah(table.dpp) : '(tidak tercantum)'}`);
-      lines.push(`- ${table.bahasaLabel || 'Bahasa'}: ${table.bahasa ? formatRupiah(table.bahasa) : '(tidak tercantum)'}`);
-    } else if (discountKey === 'd3') {
-      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
-      lines.push(`- Biaya registrasi (Jas, Topi, GMTI): ${table.registrasi ? formatRupiah(table.registrasi) : '(tidak tercantum)'}`);
-    } else if (discountKey === 's2') {
-      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
-    } else {
-      lines.push(`- Pendaftaran: ${table.pendaftaran ? formatRupiah(table.pendaftaran) : '(tidak tercantum)'}`);
-      lines.push(`- DPP: ${table.dpp ? formatRupiah(table.dpp) : '(tidak tercantum)'}`);
-      lines.push(`- Jas almamater & topi: ${table.atribut1 ? formatRupiah(table.atribut1) : '(tidak tercantum)'}`);
-      lines.push(`- Kaos, tas, GMTI: ${table.atribut2 ? formatRupiah(table.atribut2) : '(tidak tercantum)'}`);
-    }
-
-    lines.push(`Subtotal awal masuk: ${formatRupiah(baseTotal)}`);
+    // Pendaftaran
+    const pendaftaranAmt = table.pendaftaran || null;
+    lines.push('Pendaftaran:');
+    if (pendaftaranAmt) lines.push(`* Biaya pendaftaran: ${formatRupiah(pendaftaranAmt)}`);
+    else lines.push(`* Biaya pendaftaran: (tidak tercantum)`);
 
     if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) {
-      lines.push(`- Potongan biaya pendaftaran (${waveLabel}): -${formatRupiah(baseDiscount)}`);
-    }
-    if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) {
-      lines.push(`- Tambahan potongan alumni SMK TI/SMK Pandawa: -${formatRupiah(alumniExtra)}`);
-    }
-    if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) {
-      lines.push(`- Beasiswa Dana Pendidikan Pokok (${waveLabel}): -${formatRupiah(dppScholar)}`);
-    }
-    if ((baseDiscount && baseDiscount > 0) || (alumniExtra && alumniExtra > 0) || (dppScholar && dppScholar > 0)) {
-      lines.push(`Total awal masuk setelah potongan: ${formatRupiah(totalAfter)}`);
+      lines.push(`* Potongan biaya pendaftaran (${waveLabel}): -${formatRupiah(baseDiscount)}`);
     }
 
-    // Add per-semester notes when available.
-    if (discountKey === 'dnui' || discountKey === 'help') {
-      if (table.biayaPendidikan) {
-        const feeLabel = table.biayaPendidikanLabel || 'Biaya pendidikan per semester (UKT)';
-        lines.push('', `Catatan: ${feeLabel}: ${formatRupiah(table.biayaPendidikan)}.`);
-      }
-      lines.push('Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');
-    } else if (discountKey === 'd3') {
-      if (table.semester) {
-        lines.push('', `Catatan: biaya pendidikan per semester: ${formatRupiah(table.semester)}.`);
-      }
-      lines.push('Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');
-    } else if (discountKey === 's2') {
-      if (table.semester) {
-        lines.push('', `Catatan: biaya pendidikan per semester: ${formatRupiah(table.semester)}.`);
-      }
-      if (table.lunas2Tahun) {
-        lines.push(`Catatan: opsi pembayaran lunas 2 tahun (umum): ${formatRupiah(table.lunas2Tahun)}.`);
-      }
-      lines.push('Catatan: total awal masuk di sini = komponen sekali bayar yang tercantum (pendaftaran).');
-    } else {
-      if (table.semester) {
-        lines.push('', `Catatan: biaya pendidikan per semester (UKT): ${formatRupiah(table.semester)}.`);
-      }
-      lines.push('Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
+    if (pendaftaranAmt) {
+      const pendaftaranTotal = (typeof baseDiscount === 'number' ? Math.max(0, pendaftaranAmt - baseDiscount) : pendaftaranAmt);
+      lines.push(`Total biaya pendaftaran (${waveLabel}): ${formatRupiah(pendaftaranTotal)}`);
     }
+
+    lines.push('');
+
+    // Biaya awal masuk
+    lines.push(`Biaya awal masuk untuk Prodi ${p}:`);
+    const dppAmt = table.dpp || null;
+    const a1 = table.atribut1 || table.registrasi || null;
+    const a2 = table.atribut2 || null;
+    if (dppAmt) lines.push(`* DPP: ${formatRupiah(dppAmt)}`);
+    if (a1) lines.push(`* Jas almamater dan topi: ${formatRupiah(a1)}`);
+    if (a2) lines.push(`* Kaos, tas, GMTI: ${formatRupiah(a2)}`);
+
+    const subtotalAwal = ((dppAmt || 0) + (a1 || 0) + (a2 || 0));
+    lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
+
+    if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) {
+      lines.push(`* Potongan biaya DPP (${waveLabel}): -${formatRupiah(dppScholar)}`);
+    }
+
+    if (subtotalAwal) {
+      const totalAfterInit = (typeof dppScholar === 'number' ? Math.max(0, subtotalAwal - dppScholar) : subtotalAwal);
+      lines.push(`Total biaya awal masuk setelah potongan (Gelombang ${gel}): ${formatRupiah(totalAfterInit)}`);
+    }
+
+    // Biaya per semester
+    if (table.semester || table.biayaPendidikan) {
+      const sem = table.semester || table.biayaPendidikan;
+      lines.push('', `Biaya pendidikan per semester (UKT): ${formatRupiah(sem)}`);
+    }
+
+    // Scholarship list
+    lines.push('');
+    lines.push('Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:');
+    lines.push('* Beasiswa KIP');
+    lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
+    lines.push('* Beasiswa Prestasi');
+    lines.push('* Beasiswa Yayasan');
+    lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+    lines.push('* Kuliah Sambil Kerja di Luar Negeri');
+
+    // Final prompt
+    lines.push('');
+    lines.push('Apakah Kakak ingin dijelaskan tentang?');
+    lines.push('* Biaya perkuliahan program studi yang lainnya');
+    lines.push('* Salah satu jenis beasiswa');
+    lines.push('* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll');
+    lines.push('Silahkan diketikkan.');
 
     return { program: p, gelombang: gel, message: lines.join('\n').trim() };
   }
@@ -1998,60 +2005,95 @@ module.exports = function (provider) {
     } else if (choice === 'breakdown') {
       if (!p) return null;
 
-      if (tableS1Like) {
-        const any = tableS1Like.pendaftaran || tableS1Like.dpp || tableS1Like.atribut1 || tableS1Like.atribut2 || tableS1Like.semester;
-        if (!any) return null;
-        lines.push(`Rincian biaya untuk Prodi ${p}:`);
-        if (tableS1Like.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableS1Like.pendaftaran)}`);
-        if (tableS1Like.dpp) lines.push(`- DPP: ${formatRupiah(tableS1Like.dpp)}`);
-        if (tableS1Like.atribut1) lines.push(`- Jas almamater & topi: ${formatRupiah(tableS1Like.atribut1)}`);
-        if (tableS1Like.atribut2) lines.push(`- Kaos, tas, GMTI: ${formatRupiah(tableS1Like.atribut2)}`);
-        if (tableS1Like.totalAwalMasuk) lines.push(`Total biaya awal masuk (butir 1–4): ${formatRupiah(tableS1Like.totalAwalMasuk)}`);
-        if (tableS1Like.semester) lines.push(`- Biaya pendidikan per semester (UKT): ${formatRupiah(tableS1Like.semester)}`);
-        lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; UKT dibayar tiap semester.');
-      } else if (tableS2) {
-        const any = tableS2.pendaftaran || tableS2.semester || tableS2.lunas2Tahun;
-        if (!any) return null;
-        lines.push(`Rincian biaya untuk Program ${p}:`);
-        if (tableS2.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableS2.pendaftaran)}`);
-        if (tableS2.semester) lines.push(`- Biaya pendidikan per semester: ${formatRupiah(tableS2.semester)}`);
-        if (tableS2.lunas2Tahun) lines.push(`- Opsi pembayaran lunas 2 tahun (umum): ${formatRupiah(tableS2.lunas2Tahun)}`);
-        lines.push('', 'Catatan: detail potongan/alumni dan skema cicil mengikuti ketentuan yang tercantum.');
-      } else if (tableD3) {
-        const any = tableD3.pendaftaran || tableD3.registrasi || tableD3.semester || tableD3.pengalamanIndustri;
-        if (!any) return null;
-        lines.push(`Rincian biaya untuk Program ${p}:`);
-        if (tableD3.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableD3.pendaftaran)}`);
-        if (tableD3.registrasi) lines.push(`- Biaya registrasi (Jas, Topi, GMTI): ${formatRupiah(tableD3.registrasi)}`);
-        if (tableD3.semester) lines.push(`- Biaya pendidikan per semester: ${formatRupiah(tableD3.semester)}`);
-        if (tableD3.pengalamanIndustri) {
-          if (tableD3.pengalamanIndustri.lokal) lines.push(`- Pengalaman industri (Lokal): ${formatRupiah(tableD3.pengalamanIndustri.lokal)}`);
-          if (tableD3.pengalamanIndustri.nasional) lines.push(`- Pengalaman industri (Nasional): ${formatRupiah(tableD3.pengalamanIndustri.nasional)}`);
-          if (tableD3.pengalamanIndustri.internasional) lines.push(`- Pengalaman industri (Internasional): ${formatRupiah(tableD3.pengalamanIndustri.internasional)}`);
-        }
-        lines.push('', 'Catatan: pengalaman industri adalah opsi/pilihan (jika berlaku).');
-      } else if (tableDualIntl) {
-        const any = tableDualIntl.pendaftaran || tableDualIntl.dpp || tableDualIntl.bahasa || tableDualIntl.biayaPendidikan;
-        if (!any) return null;
-        lines.push(`Rincian biaya untuk Program ${p}:`);
-        if (tableDualIntl.pendaftaran) lines.push(`- Pendaftaran: ${formatRupiah(tableDualIntl.pendaftaran)}`);
-        if (tableDualIntl.dpp) lines.push(`- Dana Pendidikan Pokok (DPP): ${formatRupiah(tableDualIntl.dpp)}`);
-        if (tableDualIntl.bahasa) lines.push(`- ${tableDualIntl.bahasaLabel || 'Bahasa'}: ${formatRupiah(tableDualIntl.bahasa)}`);
+      // Determine discountKey similar to other flows so we can show wave-specific potongan if caller provided `opts.wave`.
+      let discountKey = null;
+      if (isDnui) discountKey = 'dnui';
+      else if (isHelp) discountKey = 'help';
+      else if (isUtb) discountKey = 'utb';
+      else if (isD3) discountKey = 'd3';
+      else if (isS2) discountKey = 's2';
+      else if (isSk) discountKey = 'sk';
+      else if (isS1Group) discountKey = 's1';
 
-        if (tableDualIntl.pendaftaran && tableDualIntl.dpp && tableDualIntl.bahasa) {
-          const oneTime = tableDualIntl.pendaftaran + tableDualIntl.dpp + tableDualIntl.bahasa;
-          lines.push(`Total awal masuk (butir 1–3): ${formatRupiah(oneTime)}`);
-        }
+      const waveOpt = (opts && opts.wave) ? String(opts.wave).trim() : null;
+      const discountTable = discountKey ? extractPendaftaranDiscountsFromBundledIndex(discountKey) : null;
+      const dppScholarTable = discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null;
+      const hasAny = (tableS1Like && (tableS1Like.pendaftaran || tableS1Like.dpp || tableS1Like.atribut1 || tableS1Like.atribut2 || tableS1Like.semester)) ||
+        (tableS2 && (tableS2.pendaftaran || tableS2.semester || tableS2.lunas2Tahun)) ||
+        (tableD3 && (tableD3.pendaftaran || tableD3.registrasi || tableD3.semester)) ||
+        (tableDualIntl && (tableDualIntl.pendaftaran || tableDualIntl.dpp || tableDualIntl.bahasa || tableDualIntl.biayaPendidikan));
+      if (!hasAny) return null;
 
-        if (tableDualIntl.biayaPendidikan) {
-          const feeLabel = tableDualIntl.biayaPendidikanLabel || 'Biaya pendidikan per semester (UKT)';
-          lines.push(`- ${feeLabel}: ${formatRupiah(tableDualIntl.biayaPendidikan)}`);
-        }
+      lines.push('Baik, kak. Terimakasih atas pertanyaannya.');
+      lines.push('');
+      lines.push(`Untuk program studi ${p}, rincian biaya sebagai berikut:`);
+      lines.push('');
 
-        lines.push('', 'Catatan: total awal masuk = komponen sekali bayar; biaya pendidikan dibayar tiap semester (sesuai ketentuan).');
+      // Pendaftaran section
+      const pendaftaranAmt = (tableS1Like && tableS1Like.pendaftaran) || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || (tableDualIntl && tableDualIntl.pendaftaran) || null;
+      lines.push('Pendaftaran:');
+      if (pendaftaranAmt) {
+        lines.push(`* Biaya pendaftaran: ${formatRupiah(pendaftaranAmt)}`);
       } else {
-        return null;
+        lines.push(`* Biaya pendaftaran: (tidak tercantum)`);
       }
+      let baseDiscount = null;
+      if (waveOpt && discountTable && discountTable.byWave && Object.prototype.hasOwnProperty.call(discountTable.byWave, waveOpt)) {
+        baseDiscount = discountTable.byWave[waveOpt];
+        if (baseDiscount) lines.push(`* Potongan biaya pendaftaran (${waveOpt}): -${formatRupiah(baseDiscount)}`);
+      }
+      if (pendaftaranAmt) {
+        const pendaftaranTotal = (typeof baseDiscount === 'number' ? Math.max(0, pendaftaranAmt - baseDiscount) : pendaftaranAmt);
+        lines.push(`Total biaya pendaftaran${waveOpt ? ` (Gelombang ${waveOpt})` : ''}: ${formatRupiah(pendaftaranTotal)}`);
+      }
+
+      lines.push('');
+
+      // Biaya awal masuk section
+      lines.push(`Biaya awal masuk untuk Prodi ${p}:`);
+      const dppAmt = (tableS1Like && tableS1Like.dpp) || (tableDualIntl && tableDualIntl.dpp) || (tableD3 && tableD3.dpp) || null;
+      const attr1 = (tableS1Like && tableS1Like.atribut1) || (tableD3 && tableD3.registrasi) || null;
+      const attr2 = (tableS1Like && tableS1Like.atribut2) || null;
+      if (dppAmt) lines.push(`* DPP: ${formatRupiah(dppAmt)}`);
+      if (attr1) {
+        const label1 = (tableD3 && tableD3.registrasi) ? 'Jas almamater dan topi' : 'Jas almamater dan topi';
+        lines.push(`* ${label1}: ${formatRupiah(attr1)}`);
+      }
+      if (attr2) lines.push(`* Kaos, tas, GMTI: ${formatRupiah(attr2)}`);
+      const subtotalAwal = ((dppAmt || 0) + (attr1 || 0) + (attr2 || 0));
+      lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
+
+      let dppScholar = null;
+      if (waveOpt && dppScholarTable && dppScholarTable.byWave && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, waveOpt)) {
+        dppScholar = dppScholarTable.byWave[waveOpt];
+        if (dppScholar) lines.push(`* Potongan biaya DPP (${waveOpt}): -${formatRupiah(dppScholar)}`);
+      }
+      if (subtotalAwal) {
+        const totalAfterInit = (typeof dppScholar === 'number' ? Math.max(0, subtotalAwal - dppScholar) : subtotalAwal);
+        lines.push(`Total biaya awal masuk setelah potongan${waveOpt ? ` (Gelombang ${waveOpt})` : ''}: ${formatRupiah(totalAfterInit)}`);
+      }
+
+      // Biaya per semester
+      const semAmt = (tableS1Like && tableS1Like.semester) || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan) || null;
+      if (semAmt) lines.push('', `Biaya pendidikan per semester (UKT): ${formatRupiah(semAmt)}`);
+
+      // Scholarships list
+      lines.push('');
+      lines.push('Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:');
+      lines.push('* Beasiswa KIP');
+      lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
+      lines.push('* Beasiswa Prestasi');
+      lines.push('* Beasiswa Yayasan');
+      lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+      lines.push('* Kuliah Sambil Kerja di Luar Negeri');
+
+      // Final prompt
+      lines.push('');
+      lines.push('Apakah Kakak ingin dijelaskan tentang?');
+      lines.push('* Biaya perkuliahan program studi yang lainnya');
+      lines.push('* Salah satu jenis beasiswa');
+      lines.push('* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll');
+      lines.push('Silahkan diketikkan.');
     } else if (choice === 'cicilan') {
       // Keep this on RAG because cicilan rules can be longer/varied.
       return null;
