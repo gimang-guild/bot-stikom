@@ -226,9 +226,71 @@ module.exports = function (provider) {
   }
 
   // Normalize very common rigid headers into friendlier openings.
+  function looksLikeFeeTemplateOutboundText(input) {
+    const raw = String(input || '');
+    if (!raw.trim()) return false;
+    // Key markers that only appear in our fee template.
+    const hasScholarshipBlock = /\bUntuk\s+meringankan\s+biaya\b/i.test(raw) && /\bbeasiswa\b/i.test(raw);
+    const hasClosingPrompt = /\bApakah\s+Kakak\s+ingin\s+dijelaskan\s+tentang\?/i.test(raw) && /\bSilah?kan\s+diketikkan\b/i.test(raw);
+    const hasFeeCue = /\bbiaya\b/i.test(raw) && (
+      /\bpendaftaran\b/i.test(raw) ||
+      /\bDPP\b/.test(raw) ||
+      /\bUKT\b/.test(raw) ||
+      /\bbiaya\s+pendidikan\s+per\s+semester\b/i.test(raw) ||
+      /\bbiaya\s+kuliah\b/i.test(raw) ||
+      /\brincian\s+biaya\s+sebagai\s+berikut\s*:/i.test(raw)
+    );
+    return hasScholarshipBlock && hasClosingPrompt && hasFeeCue;
+  }
+
+  function sanitizeFeeTemplateWhatsappText(input) {
+    let text = String(input || '');
+    if (!text.trim()) return text;
+
+    // Keep bullets `*` as-is (the global sanitizer intentionally rewrites them).
+    // Only strip markdown artifacts that can leak from RAG answers.
+    text = text.replace(/\u00A0/g, ' ');
+
+    // Strip Markdown headings at start-of-line (e.g., "## Title" -> "Title").
+    text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+    text = text.replace(/^\s{0,3}#{1,6}(?=\d|\()/gm, '');
+
+    // Strip Markdown blockquotes at start-of-line.
+    text = text.replace(/^\s*>\s?/gm, '');
+
+    // Convert Markdown links/images to plain text.
+    text = text.replace(/!\[([^\]\n]{1,120})\]\((https?:\/\/[^)\s]+)\)/g, '$1: $2');
+    text = text.replace(/\[([^\]\n]{1,120})\]\((https?:\/\/[^)\s]+)\)/g, '$1: $2');
+
+    // Remove fenced code blocks while keeping content.
+    text = text.replace(/```[\w-]*\n([\s\S]*?)```/g, (_, inner) => String(inner || '').trim());
+
+    // Remove inline code markers.
+    text = text.replace(/`([^`\n]+)`/g, '$1');
+
+    // Remove strikethrough markers.
+    for (let i = 0; i < 2; i++) {
+      text = text.replace(/~~([^~\n]+)~~/g, '$1');
+    }
+
+    // Normalize spacing without changing list bullets.
+    text = text.replace(/\r\n/g, '\n');
+    text = text.replace(/\n{3,}/g, '\n\n');
+    text = text
+      .split('\n')
+      .map((l) => String(l || '').replace(/[\t ]+$/g, ''))
+      .join('\n');
+
+    return text.trim();
+  }
+
   function normalizeGreetingHeader(input) {
     const raw = String(input || '');
     if (!raw.trim()) return raw;
+
+    // Fee template must stay verbatim.
+    // Otherwise this normalizer may rewrite "Baik, kak..." into another opening.
+    if (looksLikeFeeTemplateOutboundText(raw)) return raw;
 
     // Match variants like: "Baik, kak. Terima kasih atas pertanyaannya." or "Baik kak, terimakasih"
     const headerRe = /^\s*(?:baik[\s,\.:-]*kak|hai[\s,\.:-]*kak)[^\S\r\n]*[\.,!?-]*\s*(?:terima\s?kasih|terimakasih|makasih)(?:\s+atas\s+pertanyaannya?)?[\s\.,!?:-]*/i;
@@ -993,6 +1055,18 @@ module.exports = function (provider) {
     if (looksLikeAdmissionRequirementsQuestion(t)) {
       const hasCostWord = /(biaya|uang|\brp\b|\bdpp\b|semester|per\s*semester|ukt\b|cicil|cicilan|pembayaran|potongan|diskon)/i.test(t);
       if (!hasCostWord) return null;
+    }
+
+    // If user asks "biaya" for a specific program AND mentions a gelombang,
+    // answer should use the full breakdown template.
+    // Example: "biaya prodi TI gelombang I".
+    try {
+      const hasBiayaWord = /\bbiaya\b/i.test(t);
+      const hasProgram = !!(extractSpecificProgramHint(t) || extractProgramHint(t) || extractDualDegreeHint(t));
+      const gel = (typeof parseGelombang === 'function') ? parseGelombang(t) : null;
+      if (hasBiayaWord && hasProgram && gel) return 'breakdown';
+    } catch {
+      // ignore
     }
 
     if (/\bcuti\b/.test(t)) return 'cuti';
@@ -2054,7 +2128,8 @@ module.exports = function (provider) {
   }
 
   function looksLikeMustPayTotalQuestion(text) {
-    const t = String(text || '').trim().toLowerCase();
+    const trimmed = String(text || '').trim();
+    const t = trimmed.toLowerCase();
     if (!t) return false;
     // Akademik & Kemahasiswaan
     if (/(akademik\b|perwalian|krs\b|khs\b|sks\b|jadwal\s*(kuliah|perkuliahan|ujian|uts|uas)|kalender\s+akademik|nilai|transkrip|cuti\s+akademik|skripsi|yudisium|wisuda|bimbingan|sidang|kemahasiswaan|ukm\b|organisasi|ormawa|bem\b|hima\b)/i.test(t)) {
@@ -2180,10 +2255,7 @@ module.exports = function (provider) {
     lines.push('Pendaftaran:');
     if (pendaftaranAmt) lines.push(`* Biaya pendaftaran: ${formatRupiah(pendaftaranAmt)}`);
     else lines.push(`* Biaya pendaftaran: (tidak tercantum)`);
-
-    if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) {
-      lines.push(`* Potongan biaya pendaftaran (${waveLabel}): -${formatRupiah(baseDiscount)}`);
-    }
+    lines.push(`* Potongan biaya pendaftaran (${waveLabel}): ${formatRupiah((typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) ? baseDiscount : 0)}`);
 
     if (pendaftaranAmt) {
       const pendaftaranTotal = (typeof baseDiscount === 'number' ? Math.max(0, pendaftaranAmt - baseDiscount) : pendaftaranAmt);
@@ -2204,9 +2276,7 @@ module.exports = function (provider) {
     const subtotalAwal = ((dppAmt || 0) + (a1 || 0) + (a2 || 0));
     lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
 
-    if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) {
-      lines.push(`* Potongan biaya DPP (${waveLabel}): -${formatRupiah(dppScholar)}`);
-    }
+    lines.push(`* Potongan biaya DPP (${waveLabel}): ${formatRupiah((typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) ? dppScholar : 0)}`);
 
     if (subtotalAwal) {
       const totalAfterInit = (typeof dppScholar === 'number' ? Math.max(0, subtotalAwal - dppScholar) : subtotalAwal);
@@ -2299,18 +2369,38 @@ module.exports = function (provider) {
 
     const lines = [];
 
+    const appendFeePostamble = () => {
+      lines.push('');
+      lines.push('Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:');
+      lines.push('* Beasiswa KIP');
+      lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
+      lines.push('* Beasiswa Prestasi');
+      lines.push('* Beasiswa Yayasan');
+      lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+      lines.push('* Kuliah Sambil Kerja di Luar Negeri');
+
+      lines.push('');
+      lines.push('Apakah Kakak ingin dijelaskan tentang?');
+      lines.push('* Biaya perkuliahan program studi yang lainnya');
+      lines.push('* Salah satu jenis beasiswa');
+      lines.push('* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll');
+      lines.push('Silahkan diketikkan.');
+    };
+
     if (choice === 'pendaftaran') {
       const amt = pick('pendaftaran') || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || (tableDualIntl && tableDualIntl.pendaftaran);
       if (!amt) return null;
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       else lines.push(`Biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
+      appendFeePostamble();
     } else if (choice === 'dpp') {
       const amt = pick('dpp') || (tableDualIntl && tableDualIntl.dpp);
       if (!amt) return null;
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       else lines.push(`Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
+      appendFeePostamble();
     } else if (choice === 'semester') {
       const amt = pick('semester') || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan);
       if (!amt) return null;
@@ -2320,6 +2410,7 @@ module.exports = function (provider) {
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(amt)}.`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, ${label}: ${formatRupiah(amt)}.`);
       else lines.push(`${label}: ${formatRupiah(amt)}.`);
+      appendFeePostamble();
     } else if (choice === 'breakdown') {
       if (!p) return null;
 
@@ -2409,32 +2500,13 @@ module.exports = function (provider) {
       const semAmt = (tableS1Like && tableS1Like.semester) || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan) || null;
       if (semAmt) lines.push('', `Biaya pendidikan per semester (UKT): ${formatRupiah(semAmt)}`);
 
-      // Scholarships list
-      lines.push('');
-      lines.push('Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:');
-      lines.push('* Beasiswa KIP');
-      lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
-      lines.push('* Beasiswa Prestasi');
-      lines.push('* Beasiswa Yayasan');
-      lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
-      lines.push('* Kuliah Sambil Kerja di Luar Negeri');
-
-      // Final prompt
-      lines.push('');
-      lines.push('Apakah Kakak ingin dijelaskan tentang?');
-      lines.push('* Biaya perkuliahan program studi yang lainnya');
-      lines.push('* Salah satu jenis beasiswa');
-      lines.push('* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll');
-      lines.push('Silahkan diketikkan.');
+      appendFeePostamble();
     } else if (choice === 'cicilan') {
       // Keep this on RAG because cicilan rules can be longer/varied.
       return null;
     } else {
       return null;
     }
-
-    // Keep the answer focused: if user asked one component (pendaftaran/DPP/semester),
-    // don't append other components unless they asked for rincian/detail.
 
     return lines.join('\n').trim();
   }
@@ -4105,12 +4177,11 @@ module.exports = function (provider) {
   }
 
   function buildFeeBreakdownOfferPrompt(program) {
-    const p = program ? ` untuk Prodi ${program}` : '';
-    return (
-      `\n\nApakah kakak ingin rincian biaya lengkapnya${p}? ` +
-      '(pendaftaran, DPP, atribut awal masuk, dan biaya per semester).\n' +
-      'Balas: YA atau TIDAK.'
-    );
+    // UX update: do not add extra prompts here.
+    // Fee answers already end with the standardized postamble:
+    // - scholarship list
+    // - “Apakah Kakak ingin dijelaskan tentang …”
+    return '';
   }
 
   function extractBulletsFromText(text) {
@@ -4720,12 +4791,19 @@ module.exports = function (provider) {
     return null;
   }
 
+  function looksLikeMustPayTotalPayPhrase(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (!t) return false;
+    // Example: "jadi berapa saya harus bayar" / "berapa yang perlu saya bayar"
+    return /\b(berapa|jadi)\b[\s\S]{0,60}\b(harus|perlu|butuh)\b[\s\S]{0,60}\b(bayar|dibayar|dibayarkan|pembayaran)\b/i.test(t);
+  }
+
   function isTotalCostRequest(text) {
     const t = String(text || '').trim().toLowerCase();
     if (!t) return false;
 
     // Common phrasing: "jadi berapa saya harus bayar?" (often means total payable).
-    if (looksLikeMustPayTotalQuestion(t)) return true;
+    if (looksLikeMustPayTotalPayPhrase(t)) return true;
 
     // Natural phrasing without the word "total": "biaya yang diperlukan untuk bayar".
     const hasNeedToPayPhrase =
@@ -4750,6 +4828,13 @@ module.exports = function (provider) {
     if (hasTotal && hasPayVerb) return true;
     if (hasComputeVerb && hasPayVerb && (mentionsRegistration || mentionsCost)) return true;
     return false;
+  }
+
+  function buildDeterministicMustPayTotalAnswerFromBundledIndex(text) {
+    const out = looksLikeMustPayTotalQuestion(text);
+    if (!out || typeof out !== 'object') return null;
+    if (!out.message) return null;
+    return out;
   }
 
   async function answerTotalCostForS1Program(chatId, program, userText) {
@@ -5313,7 +5398,12 @@ module.exports = function (provider) {
       }
     }
 
-    const outboundText = sanitizeWhatsappText(autoToneOutboundText(extracted ? extracted.cleanedText : rawText));
+    const cleanedText = extracted ? extracted.cleanedText : rawText;
+    // Preserve the fee template formatting (bullets `*`, spacing, wording) but still
+    // strip markdown artifacts (e.g., "##") that can leak from RAG answers.
+    const outboundText = looksLikeFeeTemplateOutboundText(cleanedText)
+      ? sanitizeFeeTemplateWhatsappText(cleanedText)
+      : sanitizeWhatsappText(autoToneOutboundText(cleanedText));
     if (!String(outboundText || '').trim()) return;
 
     try {
@@ -6254,6 +6344,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           lines.push('* Beasiswa Prestasi');
           lines.push('* Beasiswa Yayasan');
           lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+          lines.push('* Kuliah Sambil Kerja di Luar Negeri');
           lines.push('');
           lines.push('Kakak mau penjelasan beasiswa yang mana? Balas nama beasiswa atau angka.');
 
@@ -9340,6 +9431,48 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         looksLikeProgramSelectionReply(trimmed);
 
       if (s1Program && !shouldYieldToTuitionFeePick && (looksLikeRegistrationIntent(trimmed) || (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.degree === 'S1'))) {
+        // If the user is actually asking a must-pay/total question (program + gelombang),
+        // answer it deterministically and skip the registration mini-flow.
+        try {
+          if (isTotalCostRequest(trimmed)) {
+            const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(trimmed);
+            if (det && det.message) {
+              const currentState = session ? session.state : 'root';
+              const clearedData = { ...(sessionData || {}) };
+              delete clearedData.pendingTotalCost;
+              delete clearedData.pendingFollowupChoice;
+              clearedData.lastProgramHint = det.program || s1Program || clearedData.lastProgramHint || null;
+              try {
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: clearedData },
+                  update: { state: currentState, data: clearedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist clearedData (registration must-pay fast-path)');
+              }
+
+              await sendBotMessage(chatId, det.message);
+
+              // Always enable the standard post-fee follow-up.
+              try {
+                const prevData = clearedData || {};
+                const newData = {
+                  ...prevData,
+                  pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
+                };
+                await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (registration must-pay fast-path)');
+              }
+
+              return res.send({ ok: true, source: 'deterministic_total_must_pay', program: det.program, gelombang: det.gelombang });
+            }
+          }
+        } catch (e) {
+          logger.warn({ err: e.message }, '[Provider] Registration must-pay fast-path failed');
+        }
+
         try {
           const currentState = session ? session.state : 'root';
           const newData = {
