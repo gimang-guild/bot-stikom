@@ -2334,6 +2334,7 @@ module.exports = function (provider) {
       else if (isS1Group) discountKey = 's1';
 
       const waveOpt = (opts && opts.wave) ? String(opts.wave).trim() : null;
+      const waveLabel = waveOpt ? `Gelombang ${waveOpt}` : null;
       const programTable = tableS1Like || tableS2 || tableD3 || tableDualIntl || null;
       const discountTable = (opts && opts.discountTable)
         ? opts.discountTable
@@ -2364,14 +2365,16 @@ module.exports = function (provider) {
       } else {
         lines.push(`* Biaya pendaftaran: (tidak tercantum)`);
       }
-      let baseDiscount = null;
-      if (waveOpt && discountTable && discountTable.byWave && Object.prototype.hasOwnProperty.call(discountTable.byWave, waveOpt)) {
-        baseDiscount = discountTable.byWave[waveOpt];
-        if (baseDiscount) lines.push(`* Potongan biaya pendaftaran (${waveOpt}): -${formatRupiah(baseDiscount)}`);
+      let pendaftaranDiscount = 0;
+      if (discountTable && discountTable.byWave && waveOpt && Object.prototype.hasOwnProperty.call(discountTable.byWave, waveOpt)) {
+        const raw = discountTable.byWave[waveOpt];
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) pendaftaranDiscount = raw;
       }
+      // Always show potongan line for consistent template.
+      lines.push(`* Potongan biaya pendaftaran${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(pendaftaranDiscount)}`);
       if (pendaftaranAmt) {
-        const pendaftaranTotal = (typeof baseDiscount === 'number' ? Math.max(0, pendaftaranAmt - baseDiscount) : pendaftaranAmt);
-        lines.push(`Total biaya pendaftaran${waveOpt ? ` (Gelombang ${waveOpt})` : ''}: ${formatRupiah(pendaftaranTotal)}`);
+        const pendaftaranTotal = Math.max(0, pendaftaranAmt - pendaftaranDiscount);
+        lines.push(`Total biaya pendaftaran${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(pendaftaranTotal)}`);
       }
 
       lines.push('');
@@ -2390,14 +2393,16 @@ module.exports = function (provider) {
       const subtotalAwal = ((dppAmt || 0) + (attr1 || 0) + (attr2 || 0));
       lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
 
-      let dppScholar = null;
-      if (waveOpt && dppScholarTable && dppScholarTable.byWave && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, waveOpt)) {
-        dppScholar = dppScholarTable.byWave[waveOpt];
-        if (dppScholar) lines.push(`* Potongan biaya DPP (${waveOpt}): -${formatRupiah(dppScholar)}`);
+      let dppDiscount = 0;
+      if (dppScholarTable && dppScholarTable.byWave && waveOpt && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, waveOpt)) {
+        const raw = dppScholarTable.byWave[waveOpt];
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) dppDiscount = raw;
       }
+      // Always show potongan line for consistent template.
+      lines.push(`* Potongan biaya DPP${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(dppDiscount)}`);
       if (subtotalAwal) {
-        const totalAfterInit = (typeof dppScholar === 'number' ? Math.max(0, subtotalAwal - dppScholar) : subtotalAwal);
-        lines.push(`Total biaya awal masuk setelah potongan${waveOpt ? ` (Gelombang ${waveOpt})` : ''}: ${formatRupiah(totalAfterInit)}`);
+        const totalAfterInit = Math.max(0, subtotalAwal - dppDiscount);
+        lines.push(`Total biaya awal masuk setelah potongan${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(totalAfterInit)}`);
       }
 
       // Biaya per semester
