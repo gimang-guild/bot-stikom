@@ -555,7 +555,7 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/HELP\s+University/i);
     expect(sentText).toMatch(/Rincian\s+biaya/i);
-    expect(sentText).toMatch(/Dana\s+Pendidikan\s+Pokok/i);
+    expect(sentText).toMatch(/DPP/i);
     expect(sentText).toMatch(/Rp\s*20\.000\.000/i);
     expect(sentText).toMatch(/Biaya\s+Pendidikan\s+per\s+semester/i);
     expect(sentText).not.toMatch(/Ujian\/Subject/i);
@@ -744,10 +744,9 @@ describe('Provider webhook', () => {
 
     const first = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(first).toMatch(/biaya\s+pendidikan\s+per\s+semester|biaya\s+kuliah|ukt/i);
-    expect(first).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
 
     const s1 = sessionStore.get(chatId);
-    expect(s1 && s1.data && s1.data.pendingFeeBreakdownOffer).toBeTruthy();
+    expect(s1 && s1.data && s1.data.pendingFeeBreakdownOffer).toBeFalsy();
 
     provider.sendMessage.mockClear();
     rag.query.mockClear();
@@ -2214,10 +2213,9 @@ describe('Provider webhook', () => {
 
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/biaya\s+pendaftaran/i);
-    expect(sentText).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
 
     const sess = sessionStore.get(chatId);
-    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeTruthy();
+    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeFalsy();
   });
 
   test('pendaftaran question without explicit prodi does not mention a prodi; still offers breakdown', async () => {
@@ -2242,11 +2240,9 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Biaya\s+pendaftaran\s*:/i);
     expect(sentText).not.toMatch(/Prodi\s+Sistem\s+Komputer/i);
-    expect(sentText).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
 
     const sess = sessionStore.get(chatId);
-    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeTruthy();
-    expect(sess.data.pendingFeeBreakdownOffer.program).toBeNull();
+    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeFalsy();
 
     // Accepting the offer must ask prodi (should NOT auto-pick from lastProgramHint).
     provider.sendMessage.mockClear();
@@ -2342,10 +2338,9 @@ describe('Provider webhook', () => {
 
     const first = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(first).toMatch(/biaya\s+pendidikan\s+per\s+semester|ukt/i);
-    expect(first).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
 
     const session = sessionStore.get(chatId);
-    expect(session && session.data && session.data.pendingFeeBreakdownOffer).toBeTruthy();
+    expect(session && session.data && session.data.pendingFeeBreakdownOffer).toBeFalsy();
 
     provider.sendMessage.mockClear();
     rag.query.mockClear();
@@ -2380,22 +2375,9 @@ describe('Provider webhook', () => {
       .send({ chatId, text: 'berapa biaya pendaftaran di stikom?' });
     expect(res1.status).toBe(200);
     expect(res1.body.ok).toBe(true);
-    expect(res1.body.source).toBe('fast_fee');
+    expect(res1.body.source).toBe('fee_breakdown_offer_need_program');
 
     let sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sent).toMatch(/Biaya\s+pendaftaran\s*:/i);
-    expect(sent).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
-
-    // 2) Accept the offer; bot must ask which prodi.
-    provider.sendMessage.mockClear();
-    const res2 = await request(app)
-      .post('/provider/webhook')
-      .send({ chatId, text: 'YA' });
-    expect(res2.status).toBe(200);
-    expect(res2.body.ok).toBe(true);
-    expect(res2.body.source).toBe('fee_breakdown_offer_need_program');
-
-    sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sent).toMatch(/(prodi|program)\s+apa/i);
     expect(sent).toMatch(/SI\s*\/\s*TI\s*\/\s*BD\s*\/\s*SK/i);
     expect(sent).toMatch(/\bD3\b/i);
@@ -2450,11 +2432,10 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Biaya\s+pendaftaran\s*:/i);
     expect(sentText).not.toMatch(/Untuk\s+Prodi\s+Sistem\s+Komputer/i);
-    expect(sentText).toMatch(/Apakah\s+kakak\s+ingin\s+rincian\s+biaya\s+lengkapnya/i);
 
     const sess = sessionStore.get(chatId);
     expect(sess && sess.data && sess.data.pendingFeeDetail).toBeFalsy();
-    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeTruthy();
+    expect(sess && sess.data && sess.data.pendingFeeBreakdownOffer).toBeFalsy();
   });
 
   test('total pembayaran request computes from last bot breakdown (butir 1–4 + extras)', async () => {

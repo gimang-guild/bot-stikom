@@ -536,7 +536,7 @@ module.exports = function (provider) {
 
       // Trigger deterministic lookup when user explicitly asked for fees/totals OR
       // when a program + gelombang are present in the question and the bundled index is allowed.
-      if (((feeChoice || wantsTotal) || (programHintDet && gelDet)) && allowBundledIndexLocal && typeof buildDeterministicMustPayTotalAnswerFromBundledIndex === 'function') {
+      if ((programHintDet && gelDet) && allowBundledIndexLocal && typeof buildDeterministicMustPayTotalAnswerFromBundledIndex === 'function') {
         try {
           const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(qForDet);
           if (det && det.message) {
@@ -899,7 +899,9 @@ module.exports = function (provider) {
      const endsWithHelp = /\bhelp\b\s*[.!?]*$/i.test(t);
      const hasFeeOrProgramContext = /\b(biaya|rincian|detail|lengkap|dpp|semester|ukt|pendaftaran|registrasi|kuliah|pendidikan|prodi|program)\b/i.test(t);
      const hasDualDegreeContext = /\b(dual\s*degree|international\s+class|kelas\s+internasional|internasional|program\s+internasional)\b/i.test(t);
-     const hasHelpPartnerPhrase = /\b(?:untuk|di|ke|dengan)\s+help\b/i.test(raw);
+     const hasHelpPartnerPhrase = /\b(?:untuk|di|ke|dengan|di\s+prodi|untuk\s+prodi)\s+help\b/i.test(raw);
+     const hasUtbPhrase = /\b(?:untuk|di|ke|dengan|di\s+prodi|untuk\s+prodi)\s+utb\b/i.test(raw);
+     const hasDnuiPhrase = /\b(?:untuk|di|ke|dengan|di\s+prodi|untuk\s+prodi)\s+dnui\b/i.test(raw);
 
     // Accept ultra-short partner picks (the bot sometimes asks users to reply with UTB/DNUI/HELP).
     if (t === 'utb') return 'Dual Degree UTB (Bisnis Digital)';
@@ -914,9 +916,16 @@ module.exports = function (provider) {
     if (hasDnui) return 'Dual Degree DNUI (Bisnis Digital)';
     if (hasHelpUni) return 'Dual Degree HELP University (Sistem Informasi)';
 
-    // Fee/program questions mentioning HELP in the context of a program should be treated as the HELP partner.
+    // Fee/program questions mentioning partner names (HELP/UTB/DNUI) in prepositional context
+    // "di help", "untuk dnui", etc. in fee questions should be recognized.
     if (hasHelpToken && (hasDualDegreeContext || hasHelpPartnerPhrase || (endsWithHelp && hasFeeOrProgramContext))) {
       return 'Dual Degree HELP University (Sistem Informasi)';
+    }
+    if (hasUtb && (hasFeeOrProgramContext || hasUtbPhrase)) {
+      return 'Dual Degree UTB (Bisnis Digital)';
+    }
+    if (hasDnui && (hasFeeOrProgramContext || hasDnuiPhrase)) {
+      return 'Dual Degree DNUI (Bisnis Digital)';
     }
 
     if (/dual\s*degree/i.test(t)) return 'Program Dual Degree';
@@ -2242,6 +2251,8 @@ module.exports = function (provider) {
     if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) totalAfter = Math.max(0, totalAfter - dppScholar);
 
     const waveLabel = gel === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${gel}`;
+    const isDualDegreeProgram = /\b(utb|dnui|help|dual\s*degree)\b/i.test(p);
+    const semLabel = isDualDegreeProgram ? 'Biaya pendidikan per semester' : 'Biaya pendidikan per semester (UKT)';
     const headerPrefix = (discountKey === 's1' || discountKey === 'sk') ? 'Prodi' : 'Program';
     const headerButir = butirLabel === 'pendaftaran' ? 'pendaftaran' : `${butirLabel}`;
     // Reformat output to show sections and include beasiswa list + final prompt
@@ -2286,7 +2297,7 @@ module.exports = function (provider) {
     // Biaya per semester
     if (table.semester || table.biayaPendidikan) {
       const sem = table.semester || table.biayaPendidikan;
-      lines.push('', `Biaya pendidikan per semester (UKT): ${formatRupiah(sem)}`);
+      lines.push('', `${semLabel}: ${formatRupiah(sem)}`);
     }
 
     // Scholarship list
@@ -2406,7 +2417,7 @@ module.exports = function (provider) {
       if (!amt) return null;
       const label = tableDualIntl && tableDualIntl.biayaPendidikanLabel
         ? tableDualIntl.biayaPendidikanLabel
-        : 'Biaya pendidikan per semester (UKT)';
+        : (isDualDegree ? 'Biaya pendidikan per semester' : 'Biaya pendidikan per semester (UKT)');
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendidikan per semester: ${formatRupiah(amt)}.`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, ${label}: ${formatRupiah(amt)}.`);
       else lines.push(`${label}: ${formatRupiah(amt)}.`);
@@ -2498,7 +2509,12 @@ module.exports = function (provider) {
 
       // Biaya per semester
       const semAmt = (tableS1Like && tableS1Like.semester) || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan) || null;
-      if (semAmt) lines.push('', `Biaya pendidikan per semester (UKT): ${formatRupiah(semAmt)}`);
+      if (semAmt) {
+        const semLabel = (tableDualIntl || isDualDegree)
+          ? 'Biaya pendidikan per semester'
+          : 'Biaya pendidikan per semester (UKT)';
+        lines.push('', `${semLabel}: ${formatRupiah(semAmt)}`);
+      }
 
       appendFeePostamble();
     } else if (choice === 'cicilan') {
@@ -8981,11 +8997,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
               if (!mentionsDiscountOrWave && allowBundledIndex && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester')) {
                 const feeBasics = extractFeeBasicsFromBundledIndex();
-                const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
+                const effectiveChoice = (programFromText && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester')) ? 'breakdown' : feeChoice;
+                const fast = buildFastFeeAnswer(programFast, effectiveChoice, feeBasics, { showProgramLabel });
                 if (fast) {
-                  const shouldOfferFeeBreakdown =
-                    (feeChoice === 'semester' || feeChoice === 'pendaftaran' || feeChoice === 'dpp') &&
-                    !/\b(rincian|detail|lengkap|komponen)\b/i.test(trimmed);
+                  const shouldOfferFeeBreakdown = false;
 
                   if (shouldOfferFeeBreakdown) {
                     try {
@@ -9818,11 +9833,12 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         if (allowFast && !mentionsDiscountOrWave && feeChoice && allowBundledIndex) {
           const feeBasics = extractFeeBasicsFromBundledIndex();
-          const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
+          const effectiveChoice = (programFromText && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester'))
+            ? 'breakdown'
+            : feeChoice;
+          const fast = buildFastFeeAnswer(programFast, effectiveChoice, feeBasics, { showProgramLabel });
           if (fast) {
-            const shouldOfferFeeBreakdown =
-              (feeChoice === 'semester' || feeChoice === 'pendaftaran' || feeChoice === 'dpp') &&
-              !/\b(rincian|detail|lengkap|komponen)\b/i.test(trimmedFee);
+            const shouldOfferFeeBreakdown = effectiveChoice !== 'breakdown';
 
             if (shouldOfferFeeBreakdown) {
               try {
