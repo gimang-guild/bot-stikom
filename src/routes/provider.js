@@ -17,7 +17,12 @@ const { sanitizeWhatsappText } = require('../utils/textSanitizer');
 const { sendTelegramMessage } = require('../utils/telegram');
 const { createIncident, formatIncidentForTelegram } = require('../utils/incidentManager');
 
-const HAS_BUNDLED_RAG_INDEX = (() => {
+// Helper to check bundled index availability (can be overridden in test env)
+function checkBundledIndexAvailable() {
+  // Allow test env to force enable/disable
+  if (process.env.FORCE_BUNDLED_INDEX === 'true') return true;
+  if (process.env.FORCE_BUNDLED_INDEX === 'false') return false;
+  
   try {
     const p = path.join(__dirname, '..', 'data', 'rag_index.json');
     const st = fs.statSync(p);
@@ -25,7 +30,9 @@ const HAS_BUNDLED_RAG_INDEX = (() => {
   } catch (e) {
     return false;
   }
-})();
+}
+
+const HAS_BUNDLED_RAG_INDEX = checkBundledIndexAvailable();
 
 // Catatan:
 // - FSM (menu) diproses lebih dulu.

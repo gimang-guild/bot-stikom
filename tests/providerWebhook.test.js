@@ -54,6 +54,9 @@ describe('Provider webhook', () => {
     jest.resetModules();
     jest.clearAllMocks();
 
+    // Enable bundled index for fee fast-path tests
+    process.env.FORCE_BUNDLED_INDEX = 'true';
+
     // Ensure intro-related env flags don't leak between tests.
     delete process.env.BOT_INTRO_MESSAGE;
     delete process.env.BOT_NAME;
@@ -2289,7 +2292,7 @@ describe('Provider webhook', () => {
     expect(rag.query).not.toHaveBeenCalled();
 
     const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sent).toMatch(/Rincian\s+biaya\s+untuk\s+Prodi\s+Sistem\s+Komputer/i);
+    expect(sent).toMatch(/Untuk program studi\s+Sistem\s+Komputer.*rincian biaya/i);
     expect(sent).not.toMatch(/Teknologi\s+Informasi/i);
 
     const persisted = sessionStore.get(chatId);
@@ -2396,7 +2399,7 @@ describe('Provider webhook', () => {
     expect(res3.body.source).toBe('fee_breakdown_offer_answer_fast');
 
     sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sent).toMatch(/Rincian\s+biaya\s+untuk\s+Prodi\s+Teknologi\s+Informasi/i);
+    expect(sent).toMatch(/Untuk program studi\s+Teknologi\s+Informasi.*rincian biaya/i);
     expect(sent).toMatch(/Pendaftaran\s*:/i);
     expect(rag.query).not.toHaveBeenCalled();
   });
