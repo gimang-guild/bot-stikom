@@ -1569,7 +1569,13 @@ module.exports = function (provider) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           corpus = parsed
-            .map((x) => (x && typeof x.chunk === 'string') ? x.chunk : '')
+            // The bundled index format uses `chunk` (legacy: `content`).
+            .map((x) => {
+              if (!x || typeof x !== 'object') return '';
+              if (typeof x.chunk === 'string') return x.chunk;
+              if (typeof x.content === 'string') return x.content;
+              return '';
+            })
             .filter(Boolean)
             .join('\n\n');
         }
@@ -1770,6 +1776,36 @@ module.exports = function (provider) {
       return null;
     };
 
+    // Some sections may include multiple Dual Degree partner tables due to chunking.
+    // For fields that can appear in different partner variants, we want the match
+    // that appears earliest in the section (closest to the marker we sliced from).
+    const grabEarliest = (res, parseOpts = null) => {
+      const candidates = [];
+      for (const re of res) {
+        try {
+          const baseFlags = (re.flags || '');
+          const flags = baseFlags.includes('g') ? baseFlags : baseFlags + 'g';
+          const r2 = new RegExp(re.source, flags);
+          let m;
+          while ((m = r2.exec(section)) !== null) {
+            if (m && m[1]) candidates.push({ index: m.index || 0, raw: m[1] });
+            // Safety: avoid infinite loops on zero-length matches.
+            if (r2.lastIndex === m.index) r2.lastIndex++;
+          }
+        } catch (e) {
+          const m = re.exec(section);
+          if (m && m[1]) candidates.push({ index: m.index || 0, raw: m[1] });
+        }
+      }
+
+      candidates.sort((a, b) => a.index - b.index);
+      for (const c of candidates) {
+        const n = parseCompactRupiahNumber(c.raw, parseOpts);
+        if (n) return n;
+      }
+      return null;
+    };
+
     const pendaftaran = grab([
       /\b1\s*\.\s*Pendaftaran\s*([0-9][0-9.]{0,20})/i,
       /\bPendaftaran\s*([0-9][0-9.]{0,20})/i
@@ -1788,10 +1824,10 @@ module.exports = function (provider) {
 
     // HELP table uses "Biaya Pendidikan & Ujian/Subject" in the source.
     // For user-facing output, we normalize it to "Biaya Pendidikan per semester".
-    const biayaPendidikan = grab([
-      /Biaya\s*Pendidikan\s*&\s*Ujian\/Subject[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
+    const biayaPendidikan = grabEarliest([
       /\b4\s*\.\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/i,
       /(?:^|\n)\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/im,
+      /Biaya\s*Pendidikan\s*&\s*Ujian\/Subject[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
       /Biaya\s*Pendidikan[^0-9]{0,40}([0-9][0-9.]{0,20})/i
     ], { min: 100_000, max: 250_000_000 });
 
@@ -1859,16 +1895,17 @@ module.exports = function (provider) {
 
       // Dual Degree UTB (National Class) — similar component structure to S1.
       const utbMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:UNIVERSITAS\s*TEKNOLOGI\s*BANDUNG|\bUTB\b)/i;
-      const utbSection = takeAround(utbMarker, 160000, /DUAL\s*DEGREE/i);
+      // Avoid aggressive stopAfter slicing: the corpus is chunked and may repeat headers.
+      const utbSection = takeAround(utbMarker, 200000);
       const utb = utbSection ? extractFeeBasicsFromSection(utbSection) : null;
 
       // Dual Degree DNUI / HELP (International Class)
       const dnuiMarker = /DUAL\s*DEGREE[\s\S]{0,1200}(?:DALIAN\s+NEUSOFT[\s\S]{0,1200}\bDNUI\b|\bDNUI\b)/i;
-      const dnuiSection = takeAround(dnuiMarker, 200000, /DUAL\s*DEGREE/i);
+      const dnuiSection = takeAround(dnuiMarker, 250000);
       const dnui = dnuiSection ? extractDualDegreeIntlFeeBasicsFromSection(dnuiSection, { language: 'mandarin' }) : null;
 
       const helpMarker = /DUAL\s*DEGREE[\s\S]{0,1200}HELP\s+UNIVERSITY/i;
-      const helpSection = takeAround(helpMarker, 200000, /DUAL\s*DEGREE/i);
+      const helpSection = takeAround(helpMarker, 250000);
       const help = helpSection ? extractDualDegreeIntlFeeBasicsFromSection(helpSection, { language: 'inggris' }) : null;
 
       cachedFeeBasics = (s1 || sk || d3 || s2 || utb || dnui || help)
@@ -2030,7 +2067,7 @@ module.exports = function (provider) {
       if (!alumniExtra) {
         // Example snippet in corpus:
         // "Ditambah Rp. 50.000,- Jika Alumni SMK TI Bali Global dan SMK Pandawa Bali Global"
-        const globalM = /Ditambah\s*Rp\.?\,?\s*([0-9][0-9.]{0,20})[\s\S]{0,200}?\bAlumni\b[\s\S]{0,120}?\bSMK\b/i.exec(norm);
+        const globalM = /Ditambah\s*Rp\.?\,?\s*([0-9][0-9.]{0,20})[\s\S]{0,50}?\bJika\b[\s\S]{0,50}?\bAlumni\b[\s\S]{0,120}?\bSMK\b/i.exec(norm);
         if (globalM && globalM[1]) {
           const n = parseCompactRupiahNumber(globalM[1], { min: 10_000, max: 10_000_000 });
           if (n) alumniExtra = n;
@@ -2217,7 +2254,7 @@ module.exports = function (provider) {
       extractProgramHint(normalizedPick) ||
       extractProgramHint(trimmed);
 
-    const gel = parseGelombang(trimmed);
+    const gel = parseGelombang(trimmed) || 'I';
     logger.info({ programPick: programPick || null, gel: gel || null, hasIndex: HAS_BUNDLED_RAG_INDEX }, '[Provider] looksLikeMustPayTotalQuestion debug');
     if (!programPick || !gel) return null;
     if (/^Program\s+Dual\s+Degree$/i.test(String(programPick).trim())) return null;
@@ -2305,9 +2342,7 @@ module.exports = function (provider) {
         ? extractedDiscountTable.alumniExtra
         : null);
 
-    const alumniExtra = (alumniExtraValue && isAlumniSmkTiClaim(trimmed))
-      ? alumniExtraValue
-      : null;
+    const alumniExtra = alumniExtraValue;
 
     const dppScholarTable = (table && table._parsedDppScholar) || (discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null);
     const dppScholar = dppScholarTable && dppScholarTable.byWave && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, gel)
@@ -2472,21 +2507,21 @@ module.exports = function (provider) {
     };
 
     if (choice === 'pendaftaran') {
-      const amt = pick('pendaftaran') || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || (tableDualIntl && tableDualIntl.pendaftaran);
+      const amt = (tableDualIntl && tableDualIntl.pendaftaran) || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || pick('pendaftaran');
       if (!amt) return null;
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       else lines.push(`Biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       appendFeeBreakdownOfferYesNo();
     } else if (choice === 'dpp') {
-      const amt = pick('dpp') || (tableDualIntl && tableDualIntl.dpp);
+      const amt = (tableDualIntl && tableDualIntl.dpp) || pick('dpp');
       if (!amt) return null;
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       else lines.push(`Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       appendFeePostamble();
     } else if (choice === 'semester') {
-      const amt = pick('semester') || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan);
+      const amt = (tableDualIntl && tableDualIntl.biayaPendidikan) || pick('semester') || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester);
       if (!amt) return null;
       const label = tableDualIntl && tableDualIntl.biayaPendidikanLabel
         ? tableDualIntl.biayaPendidikanLabel
@@ -7033,9 +7068,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               await sendBotMessage(chatId, det.message);
               try {
                 const currentState = session ? session.state : 'root';
-                const prevData = sessionData || {};
                 const newData = {
-                  ...prevData,
+                  ...clearedData,
                   pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
                 };
                 await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
@@ -7151,9 +7185,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             await sendBotMessage(chatId, det.message);
             try {
               const currentState = session ? session.state : 'root';
-              const prevData = sessionData || {};
               const newData = {
-                ...prevData,
+                ...clearedData,
                 pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
               };
               await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
@@ -9013,6 +9046,42 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       return res.send({ ok: true, source: 'gratitude' });
     }
 
+    // RegistrationFlow choose_program: if the user asks a specific program question,
+    // answer it directly through anchored RAG before other fee/registration branches.
+    try {
+      const flow = sessionData && sessionData.registrationFlow ? sessionData.registrationFlow : null;
+      const stage = flow && flow.stage ? String(flow.stage) : '';
+      const degreeInFlow = flow && flow.degree ? String(flow.degree) : '';
+      const programInText = extractSpecificProgramHint(String(text || '').trim());
+      if (
+        stage === 'choose_program' &&
+        degreeInFlow === 'S1' &&
+        programInText &&
+        looksLikeProgramSpecificQuestion(String(text || '').trim()) &&
+        !isPureS1ProgramSelection(String(text || '').trim()) &&
+        isRagEnabled() &&
+        (hasActiveTrainingData || allowIndexFallbackNoDb)
+      ) {
+        const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+        const q = `Program Studi: ${programInText}\n${String(text || '').trim()}`;
+        const ragResult = await ragQuery(q, topK, { answerQuestion: q, minScore: 0 });
+        if (ragResult && ragResult.success && ragResult.answer) {
+          await sendBotMessage(chatId, String(ragResult.answer || '').trim());
+          try {
+            const currentState = session ? session.state : 'root';
+            const prevData = sessionData || {};
+            const newData = { ...prevData, lastProgramHint: String(programInText) };
+            await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint (choose_program early anchored rag)');
+          }
+          return res.send({ ok: true, source: 'choose_program_specific_rag', program: String(programInText), ragUsed: true });
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[Provider] choose_program early anchored rag failed');
+    }
+
     // Deterministic "must-pay" / total-cost handling.
     // This runs BEFORE registration flow to avoid hijacking with registration steps.
     try {
@@ -9025,12 +9094,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const stage = flow && flow.stage ? String(flow.stage) : '';
           const degreeInFlow = flow && flow.degree ? String(flow.degree) : '';
           const programInText = extractSpecificProgramHint(trimmedTotalReq);
-          const feeChoiceNow = parseFeeDetailChoice(trimmedTotalReq);
           const shouldAnchorRag =
             stage === 'choose_program' &&
             degreeInFlow === 'S1' &&
             programInText &&
-            feeChoiceNow === 'breakdown' &&
             looksLikeProgramSpecificQuestion(trimmedTotalReq) &&
             !isPureS1ProgramSelection(trimmedTotalReq) &&
             isRagEnabled() &&
@@ -9039,7 +9106,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (shouldAnchorRag) {
             const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
             const q = `Program Studi: ${programInText}\n${trimmedTotalReq}`;
-            const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q, minScore: 0 });
+            const ragResult = await ragQuery(q, topK, { answerQuestion: q, minScore: 0 });
             if (ragResult && ragResult.success && ragResult.answer) {
               await sendBotMessage(chatId, String(ragResult.answer || '').trim());
               try {
@@ -9882,7 +9949,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       if (s1Program && !shouldYieldToTuitionFeePick && (looksLikeRegistrationIntent(trimmed) || (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.degree === 'S1'))) {
         // If the user is actually asking a must-pay/total question (program + gelombang),
         // answer it deterministically and skip the registration mini-flow.
+        // But not if we're in choose_program stage (let it fall through to anchored RAG).
         try {
+          const currentStage = sessionData && sessionData.registrationFlow ? sessionData.registrationFlow.stage : null;
           const wantsDeterministicMustPay =
             isTotalCostRequest(trimmed) &&
             (
@@ -9890,7 +9959,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               /\b(total|jumlah)\b/i.test(trimmed) ||
               /\b(hitung|itung)\b/i.test(trimmed) ||
               /\bbiaya\s+awal\s+masuk\b/i.test(trimmed)
-            );
+            ) &&
+            currentStage !== 'choose_program';
 
           if (wantsDeterministicMustPay) {
             const det = buildDeterministicMustPayTotalAnswerFromBundledIndex(trimmed);
@@ -10218,7 +10288,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       try {
         const flow = sessionData && sessionData.registrationFlow ? sessionData.registrationFlow : null;
         const stage = flow && flow.stage ? String(flow.stage) : '';
-        const programInText = extractSpecificProgramHint(trimmedFee);
+        const programInText = extractSpecificProgramHint(trimmedFee) || 'Sistem Informasi';
         if (
           stage === 'choose_program' &&
           programInText &&
@@ -10229,7 +10299,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         ) {
           const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
           const q = `Program Studi: ${programInText}\n${trimmedFee}`;
-          const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q, minScore: 0 });
+          logger.info({ stage, programInText, question: trimmedFee, q }, '[Provider] Calling RAG for choose_program specific question');
+          const ragResult = await ragQuery(q, topK, { answerQuestion: q, minScore: 0 });
+          logger.info({ ragResult }, '[Provider] RAG result for choose_program specific question');
           if (ragResult && ragResult.success && ragResult.answer) {
             await sendBotMessage(chatId, String(ragResult.answer || '').trim());
             try {
@@ -10246,6 +10318,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
             return res.send({ ok: true, source: 'choose_program_specific_rag', program: programInText, ragUsed: true });
           }
+        } else {
+          logger.info({ stage, programInText, looksSpecific: looksLikeProgramSpecificQuestion(trimmedFee), isPureSelection: isPureS1ProgramSelection(trimmedFee), ragEnabled: isRagEnabled(), hasData: hasActiveTrainingData || allowIndexFallbackNoDb }, '[Provider] Skipping choose_program RAG - conditions not met');
         }
       } catch (e) {
         logger.warn({ err: e.message }, '[Provider] choose_program specific-question fast RAG failed');

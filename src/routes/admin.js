@@ -578,15 +578,15 @@ module.exports = function (provider) {
     }
 
     const followupPromptNorm = typeof followupPrompt === 'string' ? String(followupPrompt).trim() : '';
-    const m = await prisma.menuItem.create({ 
-      data: { 
-        key, 
-        text, 
-        parentId: normalizedParentId, 
-        order: nextOrder,
-        followupPrompt: followupPromptNorm === '' ? null : followupPromptNorm
-      } 
-    });
+    const createData = {
+      key,
+      text,
+      parentId: normalizedParentId,
+      order: nextOrder
+    };
+    if (followupPromptNorm !== '') createData.followupPrompt = followupPromptNorm;
+
+    const m = await prisma.menuItem.create({ data: createData });
     await logAdminAction(req, 'create_menu_item', 'MenuItem', { id: m.id, key });
     logger.info({ id: m.id }, '[POST /admin/menu] Menu item berhasil dibuat');
     res.status(201).send(m);
