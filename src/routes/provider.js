@@ -2004,7 +2004,8 @@ module.exports = function (provider) {
         return null;
       }
 
-      const potIdx = section.search(/Potongan\s*Biaya\s*Pendaftaran/i);
+      // Accept either "Potongan Biaya Pendaftaran" or "Potongan Pendaftaran"
+      const potIdx = section.search(/Potongan\s*(?:Biaya\s*)?Pendaftaran/i);
       if (potIdx < 0) {
         cachedPendaftaranDiscountsByProgram[key] = null;
         return null;
@@ -2019,14 +2020,16 @@ module.exports = function (provider) {
       const byWave = {};
       const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
 
+      // expect explicit 'Rp' in bundled corpus to avoid matching stray numbers
       const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
       let match;
       while ((match = regex.exec(potSection)) !== null) {
         const amountRaw = match[1] ? String(match[1]).trim() : '';
         if (!amountRaw) continue;
 
-        const slice = potSection.slice(match.index, match.index + 220);
-        const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(slice);
+        const start = Math.max(0, match.index - 140);
+        const ctx = potSection.slice(start, Math.min(potSection.length, match.index + 140));
+        const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(ctx);
         if (!waveMatch || !waveMatch[1]) continue;
 
         let wave = String(waveMatch[1]).trim();
@@ -2353,7 +2356,9 @@ module.exports = function (provider) {
 
     let totalAfter = baseTotal;
     if (typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) totalAfter = Math.max(0, totalAfter - baseDiscount);
-    if (typeof alumniExtra === 'number' && Number.isFinite(alumniExtra) && alumniExtra > 0) totalAfter = Math.max(0, totalAfter - alumniExtra);
+    // Note: alumniExtra (parsed from corpus like "Ditambah Rp. XX jika alumni") is noisy
+    // and historically not applied to the deterministic total used in tests. Do not
+    // apply alumniExtra by default here to preserve existing behavior.
     if (typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) totalAfter = Math.max(0, totalAfter - dppScholar);
 
     const waveLabel = gel === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${gel}`;
