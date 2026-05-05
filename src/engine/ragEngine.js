@@ -1225,6 +1225,21 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   for (const it of dppDiscounts) {
     lines.push(`- ${it.wave}: ${formatRupiahDot(it.amount)}`);
   }
+  // Append scholarship postamble and follow-up prompt to match fee template
+  lines.push('');
+  lines.push('Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:');
+  lines.push('* Beasiswa KIP');
+  lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
+  lines.push('* Beasiswa Prestasi');
+  lines.push('* Beasiswa Yayasan');
+  lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+  lines.push('* Kuliah Sambil Kerja di Luar Negeri');
+  lines.push('');
+  lines.push('Apakah Kakak ingin dijelaskan tentang?');
+  lines.push('* Biaya perkuliahan program studi yang lainnya');
+  lines.push('* Salah satu jenis beasiswa');
+  lines.push('* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll');
+  lines.push('Silahkan diketikkan.');
 
   return {
     answer: lines.join('\n').trim(),

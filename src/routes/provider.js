@@ -677,19 +677,21 @@ module.exports = function (provider) {
                     try {
                       if (!txt || !String(txt).trim()) return null;
                       const lower = String(txt);
-                      const potIdx = lower.search(/potongan\s*biaya\s*pendaftaran/i);
+                      // accept either "Potongan Biaya Pendaftaran" or "Potongan Pendaftaran"
+                      const potIdx = lower.search(/potongan\s*(?:biaya\s*)?pendaftaran/i);
                       if (potIdx < 0) return null;
                       const potSection = lower.slice(potIdx, Math.min(lower.length, potIdx + 8000));
                       const byWave = {};
-                      const regex1 = /Rp\s*[.,]*\s*([0-9][0-9.,\s]{0,30})/gi;
+                      // allow amounts with or without explicit 'Rp' prefix
+                      const regex1 = /(?:Rp\s*[.,]*\s*)?([0-9][0-9.,\s]{0,30})/gi;
                       let match1;
                       while ((match1 = regex1.exec(potSection)) !== null) {
                         const amountRaw = match1[1] ? String(match1[1]).trim() : '';
                         if (!amountRaw) continue;
-                        // search for nearby wave label
-                        const start = Math.max(0, match1.index - 80);
-                        const ctx = potSection.slice(start, Math.min(potSection.length, match1.index + 120));
-                        const waveM = /gelombang\s*(khusus|[0-9ivx]+)/i.exec(ctx) || /(khusus|i|ii|iii|iv|v|vi)/i.exec(ctx);
+                        // search for nearby wave label (allow before or after the amount)
+                        const start = Math.max(0, match1.index - 140);
+                        const ctx = potSection.slice(start, Math.min(potSection.length, match1.index + 140));
+                        const waveM = /(?:gelombang|gel\.?|gbg)\s*(khusus|[0-9ivx]+)/i.exec(ctx) || /(khusus|i|ii|iii|iv|v|vi)/i.exec(ctx);
                         if (!waveM || !waveM[1]) continue;
                         let wave = String(waveM[1]).trim();
                         if (/khusus/i.test(wave)) wave = 'Khusus';
@@ -2610,6 +2612,7 @@ module.exports = function (provider) {
       }
       // Always show potongan line for consistent template.
       lines.push(`* Potongan biaya DPP${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(dppDiscount)}`);
+      // Keep template minimal: only show the potongan line for the requested wave.
       if (subtotalAwal) {
         const totalAfterInit = Math.max(0, subtotalAwal - dppDiscount);
         lines.push(`Total biaya awal masuk setelah potongan${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(totalAfterInit)}`);
