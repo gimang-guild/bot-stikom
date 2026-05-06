@@ -399,6 +399,70 @@ module.exports = function (provider) {
     return out;
   }
 
+  // In-memory transient session cache used as a best-effort fallback when DB upserts fail.
+  const transientSessionCache = new Map(); // chatId -> { state, data, ts }
+  const metrics = { sessionUpsertFailures: 0 };
+
+  const _origPrismaSessionUpsert = (prisma && prisma.session && typeof prisma.session.upsert === 'function') ? prisma.session.upsert.bind(prisma.session) : null;
+
+  async function upsertSessionWithRetry(chatId, state, data, opts = {}) {
+    const maxRetries = Number.isFinite(opts.maxRetries) ? opts.maxRetries : 3;
+    let attempt = 0;
+    const payload = {
+      where: { chatId },
+      create: { chatId, state, data },
+      update: { state, data }
+    };
+
+    while (attempt < maxRetries) {
+      attempt++;
+      try {
+        if (!_origPrismaSessionUpsert) throw new Error('prisma.session.upsert not available');
+        await _origPrismaSessionUpsert(payload);
+        return true;
+      } catch (e) {
+        metrics.sessionUpsertFailures = (metrics.sessionUpsertFailures || 0) + 1;
+        logger.warn({ err: e && e.message ? e.message : String(e), chatId, attempt }, '[Provider] prisma.session.upsert failed');
+        if (attempt >= maxRetries) {
+          try {
+            transientSessionCache.set(chatId, { state, data, ts: Date.now() });
+            logger.warn({ chatId }, '[Provider] persisted session state to transient cache after upsert failures');
+          } catch (ee) {
+            logger.warn({ err: ee && ee.message ? ee.message : String(ee), chatId }, '[Provider] failed to persist to transient cache');
+          }
+          return false;
+        }
+        // exponential backoff (small): 50ms, 100ms, 200ms ...
+        const delayMs = 50 * Math.pow(2, attempt - 1);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    return false;
+  }
+
+
+
+  async function safePrismaSessionUpsert(payload) {
+    try {
+      if (!payload || typeof payload !== 'object') return false;
+      const where = payload.where || {};
+      const create = payload.create || {};
+      const update = payload.update || {};
+      const chatId = where.chatId || create.chatId || null;
+      const state = create.state || update.state || (session ? session.state : 'root');
+      const data = create.data || update.data || {};
+      if (!chatId) return false;
+      return await upsertSessionWithRetry(chatId, state, data);
+    } catch (e) {
+      logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] safePrismaSessionUpsert failed');
+      try {
+        const chatId = (payload && payload.where && payload.where.chatId) || (payload && payload.create && payload.create.chatId) || null;
+        if (chatId) transientSessionCache.set(chatId, { state: (payload && payload.create && payload.create.state) || 'root', data: (payload && payload.create && payload.create.data) || {}, ts: Date.now() });
+      } catch (ee) {}
+      return false;
+    }
+  }
+
   async function getSettingValue(key) {
     try {
       const k = String(key || '').trim();
@@ -6680,7 +6744,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 question: String(text || '')
               }
             };
-            await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
           } catch (e) {
             logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection (post_fee_options -> other_programs)');
           }
@@ -7331,7 +7395,11 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 ...clearedData,
                 pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
               };
-              await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { state: currentState, data: newData }
+              });
             } catch (e) {
               logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (deterministic_total_must_pay)');
             }
