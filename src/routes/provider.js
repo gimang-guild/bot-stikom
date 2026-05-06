@@ -399,70 +399,6 @@ module.exports = function (provider) {
     return out;
   }
 
-  // In-memory transient session cache used as a best-effort fallback when DB upserts fail.
-  const transientSessionCache = new Map(); // chatId -> { state, data, ts }
-  const metrics = { sessionUpsertFailures: 0 };
-
-  const _origPrismaSessionUpsert = (prisma && prisma.session && typeof prisma.session.upsert === 'function') ? prisma.session.upsert.bind(prisma.session) : null;
-
-  async function upsertSessionWithRetry(chatId, state, data, opts = {}) {
-    const maxRetries = Number.isFinite(opts.maxRetries) ? opts.maxRetries : 3;
-    let attempt = 0;
-    const payload = {
-      where: { chatId },
-      create: { chatId, state, data },
-      update: { state, data }
-    };
-
-    while (attempt < maxRetries) {
-      attempt++;
-      try {
-        if (!_origPrismaSessionUpsert) throw new Error('prisma.session.upsert not available');
-        await _origPrismaSessionUpsert(payload);
-        return true;
-      } catch (e) {
-        metrics.sessionUpsertFailures = (metrics.sessionUpsertFailures || 0) + 1;
-        logger.warn({ err: e && e.message ? e.message : String(e), chatId, attempt }, '[Provider] prisma.session.upsert failed');
-        if (attempt >= maxRetries) {
-          try {
-            transientSessionCache.set(chatId, { state, data, ts: Date.now() });
-            logger.warn({ chatId }, '[Provider] persisted session state to transient cache after upsert failures');
-          } catch (ee) {
-            logger.warn({ err: ee && ee.message ? ee.message : String(ee), chatId }, '[Provider] failed to persist to transient cache');
-          }
-          return false;
-        }
-        // exponential backoff (small): 50ms, 100ms, 200ms ...
-        const delayMs = 50 * Math.pow(2, attempt - 1);
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
-    }
-    return false;
-  }
-
-
-
-  async function safePrismaSessionUpsert(payload) {
-    try {
-      if (!payload || typeof payload !== 'object') return false;
-      const where = payload.where || {};
-      const create = payload.create || {};
-      const update = payload.update || {};
-      const chatId = where.chatId || create.chatId || null;
-      const state = create.state || update.state || (session ? session.state : 'root');
-      const data = create.data || update.data || {};
-      if (!chatId) return false;
-      return await upsertSessionWithRetry(chatId, state, data);
-    } catch (e) {
-      logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] safePrismaSessionUpsert failed');
-      try {
-        const chatId = (payload && payload.where && payload.where.chatId) || (payload && payload.create && payload.create.chatId) || null;
-        if (chatId) transientSessionCache.set(chatId, { state: (payload && payload.create && payload.create.state) || 'root', data: (payload && payload.create && payload.create.data) || {}, ts: Date.now() });
-      } catch (ee) {}
-      return false;
-    }
-  }
-
   async function getSettingValue(key) {
     try {
       const k = String(key || '').trim();
@@ -2084,56 +2020,35 @@ module.exports = function (provider) {
       const byWave = {};
       const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
 
-      const normalizeWaveToken = (rawWave) => {
-        let wave = String(rawWave || '').trim();
-        if (!wave) return null;
-        if (/khusus/i.test(wave)) return 'Khusus';
-        wave = wave.toUpperCase();
-        if (wave === '1') return 'I';
-        if (wave === '2') return 'II';
-        if (wave === '3') return 'III';
-        if (wave === '4') return 'IV';
-        return wave;
-      };
+      // expect explicit 'Rp' in bundled corpus to avoid matching stray numbers
+      const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
+      let match;
+      while ((match = regex.exec(potSection)) !== null) {
+        const amountRaw = match[1] ? String(match[1]).trim() : '';
+        if (!amountRaw) continue;
 
-      // First pass (strict): parse wave+amount from the same line to avoid cross-line mismatches.
-      const potLines = String(potSection || '').replace(/\r\n/g, '\n').split('\n');
-      for (const line of potLines) {
-        const l = String(line || '').trim();
-        if (!l) continue;
-        const waveLine = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(l);
-        const amountLine = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/i.exec(l);
-        if (!waveLine || !waveLine[1] || !amountLine || !amountLine[1]) continue;
-        const wave = normalizeWaveToken(waveLine[1]);
-        if (!wave || !allowedWaves.includes(wave)) continue;
-        const amt = parseCompactRupiahNumber(String(amountLine[1]).trim(), { min: 10_000, max: 50_000_000 });
-        if (!amt) continue;
-        // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
-        byWave[wave] = amt;
-      }
+        const start = Math.max(0, match.index - 140);
+        const ctx = potSection.slice(start, Math.min(potSection.length, match.index + 140));
+        const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(ctx);
+        if (!waveMatch || !waveMatch[1]) continue;
 
-      // Fallback (legacy heuristic): use nearby context only for still-missing waves.
-      if (Object.keys(byWave).length === 0) {
-        // expect explicit 'Rp' in bundled corpus to avoid matching stray numbers
-        const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
-        let match;
-        while ((match = regex.exec(potSection)) !== null) {
-          const amountRaw = match[1] ? String(match[1]).trim() : '';
-          if (!amountRaw) continue;
-
-          const start = Math.max(0, match.index - 140);
-          const ctx = potSection.slice(start, Math.min(potSection.length, match.index + 140));
-          const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(ctx);
-          if (!waveMatch || !waveMatch[1]) continue;
-
-          const wave = normalizeWaveToken(waveMatch[1]);
-          if (!wave || !allowedWaves.includes(wave)) continue;
-
-          const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
-          if (!amt) continue;
-          // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
-          byWave[wave] = amt;
+        let wave = String(waveMatch[1]).trim();
+        if (/khusus/i.test(wave)) {
+          wave = 'Khusus';
+        } else {
+          wave = wave.toUpperCase();
+          if (wave === '1') wave = 'I';
+          else if (wave === '2') wave = 'II';
+          else if (wave === '3') wave = 'III';
+          else if (wave === '4') wave = 'IV';
         }
+
+        if (!allowedWaves.includes(wave)) continue;
+        if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
+
+        const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
+        if (!amt) continue;
+        byWave[wave] = amt;
       }
 
       const parseAlumniExtra = (text) => {
@@ -2274,55 +2189,35 @@ module.exports = function (provider) {
           const byWave = {};
           const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
 
-          const normalizeWaveToken = (rawWave) => {
-            let wave = String(rawWave || '').trim();
-            if (!wave) return null;
-            if (/khusus/i.test(wave)) return 'Khusus';
-            wave = wave.toUpperCase();
-            if (wave === '1') return 'I';
-            if (wave === '2') return 'II';
-            if (wave === '3') return 'III';
-            if (wave === '4') return 'IV';
-            return wave;
-          };
+          const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
+          let match;
+          while ((match = regex.exec(beaSection)) !== null) {
+            const amountRaw = match[1] ? String(match[1]).trim() : '';
+            if (!amountRaw) continue;
 
-          // First pass (strict): parse wave+amount from the same line.
-          const beaLines = String(beaSection || '').replace(/\r\n/g, '\n').split('\n');
-          for (const line of beaLines) {
-            const l = String(line || '').trim();
-            if (!l) continue;
-            const waveLine = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(l);
-            const amountLine = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/i.exec(l);
-            if (!waveLine || !waveLine[1] || !amountLine || !amountLine[1]) continue;
-            const wave = normalizeWaveToken(waveLine[1]);
-            if (!wave || !allowedWaves.includes(wave)) continue;
-            const amt = parseCompactRupiahNumber(String(amountLine[1]).trim(), { min: 10_000, max: 250_000_000 });
-            if (!amt) continue;
-            // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
-            byWave[wave] = amt;
-          }
+            // Search nearby for the wave label.
+            const start = Math.max(0, match.index - 140);
+            const tail = beaSection.slice(start, Math.min(beaSection.length, match.index + 140));
+            const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(tail) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(tail);
+            if (!waveMatch || !waveMatch[1]) continue;
 
-          if (Object.keys(byWave).length === 0) {
-            const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
-            let match;
-            while ((match = regex.exec(beaSection)) !== null) {
-              const amountRaw = match[1] ? String(match[1]).trim() : '';
-              if (!amountRaw) continue;
-
-              // Search nearby for the wave label.
-              const start = Math.max(0, match.index - 140);
-              const tail = beaSection.slice(start, Math.min(beaSection.length, match.index + 140));
-              const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(tail) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(tail);
-              if (!waveMatch || !waveMatch[1]) continue;
-
-              const wave = normalizeWaveToken(waveMatch[1]);
-              if (!wave || !allowedWaves.includes(wave)) continue;
-
-              const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 250_000_000 });
-              if (!amt) continue;
-              // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
-              byWave[wave] = amt;
+            let wave = String(waveMatch[1]).trim();
+            if (/khusus/i.test(wave)) {
+              wave = 'Khusus';
+            } else {
+              wave = wave.toUpperCase();
+              if (wave === '1') wave = 'I';
+              else if (wave === '2') wave = 'II';
+              else if (wave === '3') wave = 'III';
+              else if (wave === '4') wave = 'IV';
             }
+
+            if (!allowedWaves.includes(wave)) continue;
+            if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
+
+            const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 250_000_000 });
+            if (!amt) continue;
+            byWave[wave] = amt;
           }
 
           const out = Object.keys(byWave).length > 0 ? { byWave } : null;
@@ -5255,91 +5150,6 @@ module.exports = function (provider) {
     return null;
   }
 
-  function isProgramComparisonQuestion(text) {
-    const t = String(text || '').toLowerCase();
-    if (!t.trim()) return false;
-
-    const hasCompareCue = /\b(perbedaan|beda(?:nya)?|versus|vs\.?|dibanding(?:kan)?|compare|komparasi)\b/i.test(t);
-    const hasProgramCue = /\b(prodi|program\s+studi|jurusan)\b/i.test(t);
-    const programTokenRe = /\b(si|ti|bd|sk|sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|d3|diploma|manajemen\s+informatika|s2|pascasarjana|magister|master|utb|dnui|help|help\s+university|dual\s*degree)\b/i;
-
-    // Accept either explicit comparison cue, or short "X dan Y" style in program context.
-    if (hasCompareCue) return true;
-    return hasProgramCue && programTokenRe.test(t) && /\b(dan|vs\.?|versus)\b/i.test(t);
-  }
-
-  function extractProgramComparisonTargets(text) {
-    const raw = String(text || '');
-    const t = raw.toLowerCase();
-    if (!t.trim()) return [];
-
-    if (!isProgramComparisonQuestion(raw)) return [];
-
-    const hasProgramCue = /\b(prodi|program\s+studi|jurusan)\b/i.test(t);
-    const hasCompareContext = /\b(dan|sama|vs\.?|versus|perbedaan|beda(?:nya)?|dibanding(?:kan)?)\b/i.test(t);
-    const mentionsCodeContext = /\b(si|ti|bd|sk|d3|s2|utb|dnui|help)\b/i.test(t) && (hasProgramCue || hasCompareContext);
-
-    const patterns = [
-      { label: 'Sistem Informasi', re: /\bsistem\s+informasi\b/ig },
-      { label: 'Teknologi Informasi', re: /\bteknologi\s+informasi\b/ig },
-      { label: 'Bisnis Digital', re: /\bbisnis\s+digital\b/ig },
-      { label: 'Sistem Komputer', re: /\bsistem\s+komputer\b/ig },
-      { label: 'D3 Manajemen Informatika', re: /\b(d3|diploma)\b[\s\S]{0,30}\bmanajemen\s+informatika\b|\bmanajemen\s+informatika\b/ig },
-      { label: 'S2 Sistem Informasi (SI)', re: /\b(s2|pascasarjana|magister|master)\b[\s\S]{0,30}\b(sistem\s+informasi|si)\b|\bs2\b|\bpascasarjana\b|\bmagister\b|\bmaster\b/ig },
-      { label: 'Dual Degree UTB (Bisnis Digital)', re: /\bdual\s*degree\b[\s\S]{0,30}\butb\b|\butb\b|universitas\s+teknologi\s+bandung/ig },
-      { label: 'Dual Degree DNUI (Bisnis Digital)', re: /\bdual\s*degree\b[\s\S]{0,30}\bdnui\b|\bdnui\b|dalian\s+neusoft/ig },
-      { label: 'Dual Degree HELP University (Sistem Informasi)', re: /\bdual\s*degree\b[\s\S]{0,40}\bhelp\b|help\s+university/ig }
-    ];
-
-    if (mentionsCodeContext) {
-      patterns.push({ label: 'Sistem Informasi', re: /\bsi\b/ig });
-      patterns.push({ label: 'Teknologi Informasi', re: /\bti\b/ig });
-      patterns.push({ label: 'Bisnis Digital', re: /\bbd\b/ig });
-      patterns.push({ label: 'Sistem Komputer', re: /\bsk\b/ig });
-      patterns.push({ label: 'D3 Manajemen Informatika', re: /\bd3\b/ig });
-      patterns.push({ label: 'S2 Sistem Informasi (SI)', re: /\bs2\b/ig });
-      patterns.push({ label: 'Dual Degree UTB (Bisnis Digital)', re: /\butb\b/ig });
-      patterns.push({ label: 'Dual Degree DNUI (Bisnis Digital)', re: /\bdnui\b/ig });
-      patterns.push({ label: 'Dual Degree HELP University (Sistem Informasi)', re: /\bhelp\b/ig });
-    }
-
-    const hits = [];
-    for (const p of patterns) {
-      p.re.lastIndex = 0;
-      let m;
-      while ((m = p.re.exec(raw)) !== null) {
-        hits.push({ label: p.label, index: m.index });
-      }
-    }
-
-    if (!hits.length) return [];
-    hits.sort((a, b) => a.index - b.index);
-
-    const unique = [];
-    for (const h of hits) {
-      if (!unique.includes(h.label)) unique.push(h.label);
-      if (unique.length >= 3) break;
-    }
-
-    return unique;
-  }
-
-  function buildProgramComparisonAnswerQuestion(programs, originalText) {
-    const list = Array.isArray(programs) ? programs.filter(Boolean) : [];
-    if (list.length < 2) return null;
-
-    const a = list[0];
-    const b = list[1];
-    const userQ = String(originalText || '').trim();
-
-    return (
-      `Pertanyaan user: ${userQ}\n` +
-      `Bandingkan Program Studi ${a} dan ${b} di ITB STIKOM Bali secara ringkas dan jelas.\n` +
-      'Fokus jawaban: orientasi keilmuan, materi/kompetensi inti, contoh project/kegiatan, dan prospek karier.\n' +
-      'Jika ada informasi yang tidak tercantum di dokumen, tulis "tidak tercantum" pada bagian itu.'
-    );
-  }
-
   function extractNonS1ProgramHint(text) {
     const t = String(text || '').toLowerCase().replace(/\s{2,}/g, ' ').trim();
     if (!t) return null;
@@ -6314,6 +6124,207 @@ module.exports = function (provider) {
     // BOT mode confirmed: enforce reply deadline from this point.
     startReplyDeadline();
 
+    const ruleAnswerCandidates = [];
+
+    const addRuleCandidate = (candidate) => {
+      if (!candidate || typeof candidate.answer !== 'string' || !candidate.answer.trim()) return;
+      ruleAnswerCandidates.push(candidate);
+    };
+
+    const selectBestRuleCandidate = () => {
+      if (!ruleAnswerCandidates.length) return null;
+      return ruleAnswerCandidates.reduce((best, candidate) => {
+        const bestScore = typeof best.confidence === 'number' ? best.confidence : 0;
+        const candScore = typeof candidate.confidence === 'number' ? candidate.confidence : 0;
+        return candScore > bestScore ? candidate : best;
+      }, ruleAnswerCandidates[0]);
+    };
+
+    const normalizeRagScore = (ragResult) => {
+      if (!ragResult) return 0;
+      if (typeof ragResult.score === 'number' && Number.isFinite(ragResult.score)) {
+        return Math.max(0, Math.min(1, ragResult.score));
+      }
+      if (ragResult.debug && typeof ragResult.debug.topScore === 'number' && Number.isFinite(ragResult.debug.topScore)) {
+        return Math.max(0, Math.min(1, ragResult.debug.topScore));
+      }
+      if (ragResult.success && ragResult.answer) return 0.7;
+      return 0;
+    };
+
+    const extractStructuredDataFromRag = (ragAnswer) => {
+      const text = String(ragAnswer || '');
+      const extract = { confidence: 0 };
+      const lines = text.split('\n').map(l => l.trim()).filter(l => l);
+
+      // Helper: parse rupiah with various formats
+      const parseRupiah = (str) => {
+        const match = str.match(/Rp\.?\s*([0-9.,]+(?:rb|ribu)?)/i);
+        if (!match) return null;
+        let numStr = match[1].replace(/,/g, '').replace(/\./g, '').replace(/-/g, '').trim();
+        if (numStr.includes('rb') || numStr.includes('ribu')) {
+          numStr = numStr.replace(/rb|ribu/g, '');
+          const num = parseInt(numStr);
+          return isNaN(num) ? null : num * 1000;
+        }
+        const num = parseInt(numStr);
+        return isNaN(num) ? null : num;
+      };
+
+      // Extract program
+      for (const line of lines) {
+        const progMatch = line.match(/(?:prodi|program studi)\s*:\s*([a-z\s]+)/i);
+        if (progMatch) {
+          extract.program = progMatch[1].trim().toUpperCase();
+          break;
+        }
+      }
+
+      // Extract gelombang
+      for (const line of lines) {
+        const gelMatch = line.match(/(?:gelombang|gbg)\s*([ivx]+|[0-9]+)/i);
+        if (gelMatch) {
+          extract.gelombang = gelMatch[1].toUpperCase();
+          break;
+        }
+      }
+
+      // Extract fees with context
+      for (const line of lines) {
+        const lowerLine = line.toLowerCase();
+        if (lowerLine.includes('pendaftaran') && !extract.pendaftaran) {
+          const num = parseRupiah(line);
+          if (num && num > 0 && num < 10000000) extract.pendaftaran = num;
+        }
+        if (lowerLine.includes('dpp') && !extract.dpp) {
+          const num = parseRupiah(line);
+          if (num && num > 0 && num < 50000000) extract.dpp = num;
+        }
+        if (lowerLine.includes('ukt') && !extract.ukt) {
+          const num = parseRupiah(line);
+          if (num && num > 0 && num < 100000000) extract.ukt = num;
+        }
+        if ((lowerLine.includes('potongan') || lowerLine.includes('diskon')) && !extract.potongan) {
+          const num = parseRupiah(line);
+          if (num !== null && num >= 0 && num < 50000000) extract.potongan = num;
+        }
+      }
+
+      // Calculate confidence: 1 if all core fields present, 0.5 if partial, 0 if none
+      const hasProgram = !!extract.program;
+      const hasGelombang = !!extract.gelombang;
+      const hasPendaftaran = extract.pendaftaran !== undefined;
+      const hasDpp = extract.dpp !== undefined;
+      if (hasProgram && hasGelombang && hasPendaftaran && hasDpp) {
+        extract.confidence = 1;
+      } else if ((hasProgram || hasGelombang) && (hasPendaftaran || hasDpp)) {
+        extract.confidence = 0.5;
+      } else {
+        extract.confidence = 0;
+      }
+
+      // Debug logging
+      console.log('[DEBUG] extractStructuredDataFromRag:', extract);
+
+      return extract;
+    };
+
+    const buildPartialMustPayAnswer = (extracted) => {
+      const lines = [];
+      if (extracted.program && extracted.gelombang) {
+        lines.push(`Total biaya awal masuk untuk Program Studi ${extracted.program} Gelombang ${extracted.gelombang} adalah:`);
+      } else {
+        lines.push(`Rincian biaya awal masuk:`);
+      }
+      if (extracted.pendaftaran !== undefined) {
+        lines.push(`- Biaya Pendaftaran: Rp ${extracted.pendaftaran.toLocaleString('id-ID')}`);
+      }
+      if (extracted.dpp !== undefined) {
+        lines.push(`- DPP: Rp ${extracted.dpp.toLocaleString('id-ID')}`);
+      }
+      if (extracted.ukt !== undefined) {
+        lines.push(`- UKT Semester 1: Rp ${extracted.ukt.toLocaleString('id-ID')}`);
+      } else {
+        lines.push(`- UKT Semester 1: akan diinformasikan`);
+      }
+      if (extracted.potongan !== undefined && extracted.potongan > 0) {
+        lines.push(`- Potongan: Rp ${extracted.potongan.toLocaleString('id-ID')}`);
+      }
+      // Calculate total if possible
+      const total = (extracted.pendaftaran || 0) + (extracted.dpp || 0) + (extracted.ukt || 0) - (extracted.potongan || 0);
+      if (total > 0) {
+        lines.push(`Total: Rp ${total.toLocaleString('id-ID')}`);
+      } else {
+        lines.push(`Total: akan dihitung setelah data lengkap`);
+      }
+      return lines.join('\n');
+    };
+
+    const buildUnifiedResponse = (data, ragAnswer, mode) => {
+      const pembuka = "Baik, kak. Terimakasih atas pertanyaannya.\n\n";
+      if (mode === 'full') {
+        const fullAnswer = buildDeterministicMustPayTotalAnswerFromBundledIndex(data);
+        return pembuka + (fullAnswer || ragAnswer);
+      } else if (mode === 'partial') {
+        const partialAnswer = buildPartialMustPayAnswer(data);
+        return pembuka + partialAnswer;
+      } else if (mode === 'text' || mode === 'rule') {
+        return pembuka + ragAnswer;
+      }
+      return pembuka + ragAnswer;
+    };
+
+    const decideRuleVsRagAnswer = async () => {
+      if (!ruleAnswerCandidates.length) return null;
+      if (!isRagEnabled() || !(hasActiveTrainingData || allowIndexFallbackNoDb)) {
+        const ruleCandidate = selectBestRuleCandidate();
+        if (ruleCandidate) {
+          return { winner: 'rule', candidate: ruleCandidate, answer: buildUnifiedResponse(null, ruleCandidate.answer, 'rule') };
+        }
+        return null;
+      }
+
+      const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+      let ragResult = null;
+      const ruleCandidate = selectBestRuleCandidate();
+
+      try {
+        ragResult = await ragQueryWithEval(chatId, String(text || '').trim(), topK, { answerQuestion: String(text || '').trim(), minScore: 0 });
+      } catch (e) {
+        logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] rule-vs-rag decision RAG failed');
+      }
+
+      const ragScore = normalizeRagScore(ragResult);
+
+      if (ragResult && ragResult.success && ragResult.answer && ragScore >= 0.6) {
+        const extracted = extractStructuredDataFromRag(ragResult.answer);
+        if (extracted && (extracted.pendaftaran !== undefined || extracted.dpp !== undefined || extracted.ukt !== undefined)) {
+          const isFull = extracted.program && extracted.gelombang && extracted.pendaftaran !== undefined && extracted.dpp !== undefined;
+          const mode = isFull ? 'full' : 'partial';
+          const structuredAnswer = buildUnifiedResponse(extracted, ragResult.answer, mode);
+          if (structuredAnswer) {
+            return { winner: 'rag-structured', ragResult: { ...ragResult, answer: structuredAnswer } };
+          }
+        }
+        const textAnswer = buildUnifiedResponse(null, ragResult.answer, 'text');
+        return { winner: 'rag', ragResult: { ...ragResult, answer: textAnswer } };
+      }
+
+      if (ruleCandidate) return { winner: 'rule', candidate: ruleCandidate, answer: buildUnifiedResponse(null, ruleCandidate.answer, 'rule') };
+      if (ragResult && ragResult.success && ragResult.answer) return { winner: 'rag', ragResult };
+      return null;
+    };
+
+    const commitChosenRuleCandidate = async (candidate) => {
+      if (candidate && typeof candidate.commit === 'function') {
+        try {
+          await candidate.commit();
+        } catch (e) {
+          logger.warn({ err: e && e.message ? e.message : String(e) }, `[Provider] rule candidate commit failed for ${candidate.source || 'unknown'}`);
+        }
+      }
+    };
+
     // Global escape hatch: if the user explicitly asks to restart/show menu,
     // clear lingering pending flags so short replies won't be hijacked.
     try {
@@ -6744,7 +6755,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 question: String(text || '')
               }
             };
-              await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+            await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
           } catch (e) {
             logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection (post_fee_options -> other_programs)');
           }
@@ -7395,11 +7406,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 ...clearedData,
                 pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: det.program || null, gelombang: det.gelombang || null }
               };
-              await prisma.session.upsert({
-                where: { chatId },
-                create: { chatId, state: currentState, data: newData },
-                update: { state: currentState, data: newData }
-              });
+              await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
             } catch (e) {
               logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (deterministic_total_must_pay)');
             }
@@ -10841,23 +10848,21 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           } catch (e) {}
           const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
           if (msg) {
-            await sendBotMessage(chatId, msg);
-
-            // Best-effort: remember we're waiting for a schedule wave selection.
-            try {
-              const currentState = session ? session.state : 'root';
-              const prevData = sessionData || {};
-              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
-              await prisma.session.upsert({
-                where: { chatId },
-                create: { chatId, state: currentState, data: newData },
-                update: { state: currentState, data: newData }
-              });
-            } catch (e) {
-              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword fast detail)');
-            }
-
-            return res.send({ ok: true, source: 'pmb_schedule_fast_pre_keyword', wave: waveKeyNorm });
+            addRuleCandidate({
+              source: 'pmb_schedule_fast_pre_keyword',
+              answer: msg,
+              confidence: 0.8,
+              commit: async () => {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              }
+            });
           }
         }
 
@@ -10884,10 +10889,32 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               lines.push('', 'Kakak mau cek detail gelombang yang mana? (Contoh: "2 B" / "II B").');
             }
 
-            await sendBotMessage(chatId, lines.join('\n').trim());
+            addRuleCandidate({
+              source: 'pmb_schedule_fast_grouped_pre_keyword',
+              answer: lines.join('\n').trim(),
+              confidence: 0.8,
+              commit: async () => {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              }
+            });
+          }
+        }
 
-            // Best-effort: remember we're waiting for a schedule wave selection.
-            try {
+        // Case 3: schedule asked without specifying wave -> show overview and ask which wave.
+        const overview = buildAdmissionCalendarOverviewMessage(cal);
+        if (overview) {
+          addRuleCandidate({
+            source: 'pmb_schedule_fast_overview_pre_keyword',
+            answer: overview,
+            confidence: 0.75,
+            commit: async () => {
               const currentState = session ? session.state : 'root';
               const prevData = sessionData || {};
               const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
@@ -10896,34 +10923,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 create: { chatId, state: currentState, data: newData },
                 update: { state: currentState, data: newData }
               });
-            } catch (e) {
-              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword fast grouped)');
             }
-
-            return res.send({ ok: true, source: 'pmb_schedule_fast_grouped_pre_keyword', wave: base, choices: choicesArr });
-          }
-        }
-
-        // Case 3: schedule asked without specifying wave -> show overview and ask which wave.
-        const overview = buildAdmissionCalendarOverviewMessage(cal);
-        if (overview) {
-          await sendBotMessage(chatId, overview);
-
-          // Best-effort: remember we're waiting for a schedule wave selection.
-          try {
-            const currentState = session ? session.state : 'root';
-            const prevData = sessionData || {};
-            const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
-            await prisma.session.upsert({
-              where: { chatId },
-              create: { chatId, state: currentState, data: newData },
-              update: { state: currentState, data: newData }
-            });
-          } catch (e) {
-            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (pre-keyword fast overview)');
-          }
-
-          return res.send({ ok: true, source: 'pmb_schedule_fast_overview_pre_keyword' });
+          });
         }
       }
     }
@@ -10933,8 +10934,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     if (!envFlag('DISABLE_KEYWORD_RULES', false)) {
       const keywordReply = await findReplyByRules(text);
       if (keywordReply) {
-        await sendBotMessage(chatId, keywordReply);
-        return res.send({ ok: true, source: 'keyword_rules' });
+        addRuleCandidate({ source: 'keyword_rules', answer: keywordReply, confidence: 0.65 });
       }
     }
 
@@ -10944,8 +10944,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       const loc = extractCampusLocationsFromBundledIndex();
       const msg = buildCampusLocationsMessage(loc);
       if (msg) {
-        await sendBotMessage(chatId, msg);
-        return res.send({ ok: true, source: 'campus_location_fast' });
+        addRuleCandidate({ source: 'campus_location_fast', answer: msg, confidence: 0.75 });
       }
     }
 
@@ -10981,29 +10980,41 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         msg = buildProgramListMessage(merged, footer, dualDegreeLines);
       }
 
-      await sendBotMessage(chatId, msg || 'Kakak mau info lebih detail untuk prodi yang mana?');
-
-      // Persist a short-lived flag so replies like "prodi sk" are interpreted correctly.
-      try {
-        const currentState = session ? session.state : 'root';
-        const prevData = sessionData || {};
-        const newData = { ...prevData, pendingProgramSelection: { ts: new Date().toISOString() } };
-        await prisma.session.upsert({
-          where: { chatId },
-          create: { chatId, state: currentState, data: newData },
-          update: { state: currentState, data: newData }
-        });
-      } catch (e) {
-        logger.warn({ err: e.message }, '[Provider] Failed to persist pendingProgramSelection');
-      }
-
-      return res.send({ ok: true, source: 'program_list' });
+      addRuleCandidate({
+        source: 'program_list',
+        answer: msg || 'Kakak mau info lebih detail untuk prodi yang mana?',
+        confidence: 0.85,
+        commit: async () => {
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = { ...prevData, pendingProgramSelection: { ts: new Date().toISOString() } };
+          await prisma.session.upsert({
+            where: { chatId },
+            create: { chatId, state: currentState, data: newData },
+            update: { chatId, state: currentState, data: newData }
+          });
+        }
+      });
     }
 
     // Specific FAQ: other costs besides the per-semester fee.
     if (isOtherCostsBesidesSemesterQuestion(text)) {
-      await sendBotMessage(chatId, buildOtherCostsBesidesSemesterAnswer());
-      return res.send({ ok: true, source: 'fee_other_besides_semester' });
+      addRuleCandidate({ source: 'fee_other_besides_semester', answer: buildOtherCostsBesidesSemesterAnswer(), confidence: 0.7 });
+    }
+
+    if (ruleAnswerCandidates.length) {
+      const decision = await decideRuleVsRagAnswer();
+      if (decision) {
+        if (decision.winner === 'rule' && decision.answer) {
+          await commitChosenRuleCandidate(decision.candidate);
+          await sendBotMessage(chatId, String(decision.answer || '').trim());
+          return res.send({ ok: true, source: decision.candidate.source, ragUsed: false });
+        }
+        if (decision.winner === 'rag' && decision.ragResult && decision.ragResult.answer) {
+          await sendBotMessage(chatId, String(decision.ragResult.answer || '').trim());
+          return res.send({ ok: true, source: 'rag_vs_rule', ragUsed: true });
+        }
+      }
     }
 
     // Tuition fee question without specifying prodi/program: ask a follow-up first.
@@ -11109,23 +11120,25 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             try { logger.info({ waveKeyOnlyNorm, foundRow: !!row, foundRowKey: row && row.key ? row.key : null }, '[Provider] bare-wave findRow'); } catch (e) {}
             const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
             if (msg) {
-              await sendBotMessage(chatId, msg);
-
-              // Best-effort: keep the wave-selection context alive so the user can ask another wave.
-              try {
-                const currentState = session ? session.state : 'root';
-                const prevData = sessionData || {};
-                const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
-                await prisma.session.upsert({
-                  where: { chatId },
-                  create: { chatId, state: currentState, data: newData },
-                  update: { state: currentState, data: newData }
-                });
-              } catch (e) {
-                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (bare wave fast-path)');
-              }
-
-              return res.send({ ok: true, source: 'pmb_schedule_fast_wave_only', wave: waveKeyOnlyNorm });
+              addRuleCandidate({
+                source: 'pmb_schedule_fast_wave_only',
+                answer: msg,
+                confidence: 0.85,
+                commit: async () => {
+                  try {
+                    const currentState = session ? session.state : 'root';
+                    const prevData = sessionData || {};
+                    const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+                    await prisma.session.upsert({
+                      where: { chatId },
+                      create: { chatId, state: currentState, data: newData },
+                      update: { state: currentState, data: newData }
+                    });
+                  } catch (e) {
+                    logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (bare wave fast-path)');
+                  }
+                }
+              });
             }
           }
         }
@@ -11178,24 +11191,21 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const row = findRow(waveKeyNorm);
           const msg = row ? buildAdmissionCalendarWaveDetailMessage(row) : '';
           if (msg) {
-            await sendBotMessage(chatId, msg);
-
-            // Best-effort: remember we're waiting for a schedule wave selection.
-            // The detail message typically invites the user to check another wave.
-            try {
-              const currentState = session ? session.state : 'root';
-              const prevData = sessionData || {};
-              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
-              await prisma.session.upsert({
-                where: { chatId },
-                create: { chatId, state: currentState, data: newData },
-                update: { state: currentState, data: newData }
-              });
-            } catch (e) {
-              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (fast detail)');
-            }
-
-            return res.send({ ok: true, source: 'pmb_schedule_fast', wave: waveKeyNorm });
+            addRuleCandidate({
+              source: 'pmb_schedule_fast',
+              answer: msg,
+              confidence: 0.8,
+              commit: async () => {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              }
+            });
           }
         }
 
@@ -11222,46 +11232,42 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               lines.push('', 'Kakak mau cek detail gelombang yang mana? (Contoh: "2 B" / "II B").');
             }
 
-            await sendBotMessage(chatId, lines.join('\n').trim());
-
-            // Best-effort: remember we're waiting for a schedule wave selection.
-            try {
-              const currentState = session ? session.state : 'root';
-              const prevData = sessionData || {};
-              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
-              await prisma.session.upsert({
-                where: { chatId },
-                create: { chatId, state: currentState, data: newData },
-                update: { state: currentState, data: newData }
-              });
-            } catch (e) {
-              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (fast grouped)');
-            }
-
-            return res.send({ ok: true, source: 'pmb_schedule_fast_grouped', wave: base, choices: choicesArr });
+            addRuleCandidate({
+              source: 'pmb_schedule_fast_grouped',
+              answer: lines.join('\n').trim(),
+              confidence: 0.8,
+              commit: async () => {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: newData },
+                  update: { state: currentState, data: newData }
+                });
+              }
+            });
           }
         }
 
         // Case 3: schedule asked without specifying wave -> show overview and ask which wave.
         const overview = buildAdmissionCalendarOverviewMessage(cal);
         if (overview) {
-          await sendBotMessage(chatId, overview);
-
-          // Best-effort: remember we're waiting for a schedule wave selection.
-          try {
-            const currentState = session ? session.state : 'root';
-            const prevData = sessionData || {};
-            const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
-            await prisma.session.upsert({
-              where: { chatId },
-              create: { chatId, state: currentState, data: newData },
-              update: { state: currentState, data: newData }
-            });
-          } catch (e) {
-            logger.warn({ err: e.message }, '[Provider] Failed to persist pendingScheduleWave (fast overview)');
-          }
-
-          return res.send({ ok: true, source: 'pmb_schedule_fast_overview' });
+          addRuleCandidate({
+            source: 'pmb_schedule_fast_overview',
+            answer: overview,
+            confidence: 0.75,
+            commit: async () => {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingScheduleWave: { ts: new Date().toISOString() } };
+              await prisma.session.upsert({
+                where: { chatId },
+                create: { chatId, state: currentState, data: newData },
+                update: { chatId, state: currentState, data: newData }
+              });
+            }
+          });
         }
       }
     }
@@ -11508,37 +11514,6 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const programHint = extractSpecificProgramHint(text);
           if (programHint && looksLikeProgramSpecificQuestion(text) && !/^Program Studi:/i.test(ragQuestion)) {
             ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
-          }
-        }
-
-        // Prioritize explicit program-comparison intent so it won't drift into other intents
-        // (e.g. stale hobby follow-up context).
-        if (!ragOptions) {
-          const comparePrograms = extractProgramComparisonTargets(text);
-          if (comparePrograms.length >= 2) {
-            const compareQ = buildProgramComparisonAnswerQuestion(comparePrograms, text);
-            if (compareQ) {
-              ragQuestion = compareQ;
-              ragOptions = { answerQuestion: compareQ, minScore: 0 };
-
-              // Explicit comparison question should cancel stale hobby pending state.
-              try {
-                if (sessionData && sessionData.pendingHobbyExamples) {
-                  const currentState = session ? session.state : 'root';
-                  const prevData = sessionData || {};
-                  const newData = { ...prevData };
-                  delete newData.pendingHobbyExamples;
-                  await prisma.session.upsert({
-                    where: { chatId },
-                    create: { chatId, state: currentState, data: newData },
-                    update: { state: currentState, data: newData }
-                  });
-                  sessionData = newData;
-                }
-              } catch (e) {
-                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingHobbyExamples on comparison intent');
-              }
-            }
           }
         }
 
