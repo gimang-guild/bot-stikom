@@ -2020,35 +2020,56 @@ module.exports = function (provider) {
       const byWave = {};
       const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
 
-      // expect explicit 'Rp' in bundled corpus to avoid matching stray numbers
-      const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
-      let match;
-      while ((match = regex.exec(potSection)) !== null) {
-        const amountRaw = match[1] ? String(match[1]).trim() : '';
-        if (!amountRaw) continue;
+      const normalizeWaveToken = (rawWave) => {
+        let wave = String(rawWave || '').trim();
+        if (!wave) return null;
+        if (/khusus/i.test(wave)) return 'Khusus';
+        wave = wave.toUpperCase();
+        if (wave === '1') return 'I';
+        if (wave === '2') return 'II';
+        if (wave === '3') return 'III';
+        if (wave === '4') return 'IV';
+        return wave;
+      };
 
-        const start = Math.max(0, match.index - 140);
-        const ctx = potSection.slice(start, Math.min(potSection.length, match.index + 140));
-        const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(ctx);
-        if (!waveMatch || !waveMatch[1]) continue;
-
-        let wave = String(waveMatch[1]).trim();
-        if (/khusus/i.test(wave)) {
-          wave = 'Khusus';
-        } else {
-          wave = wave.toUpperCase();
-          if (wave === '1') wave = 'I';
-          else if (wave === '2') wave = 'II';
-          else if (wave === '3') wave = 'III';
-          else if (wave === '4') wave = 'IV';
-        }
-
-        if (!allowedWaves.includes(wave)) continue;
-        if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
-
-        const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
+      // First pass (strict): parse wave+amount from the same line to avoid cross-line mismatches.
+      const potLines = String(potSection || '').replace(/\r\n/g, '\n').split('\n');
+      for (const line of potLines) {
+        const l = String(line || '').trim();
+        if (!l) continue;
+        const waveLine = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(l);
+        const amountLine = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/i.exec(l);
+        if (!waveLine || !waveLine[1] || !amountLine || !amountLine[1]) continue;
+        const wave = normalizeWaveToken(waveLine[1]);
+        if (!wave || !allowedWaves.includes(wave)) continue;
+        const amt = parseCompactRupiahNumber(String(amountLine[1]).trim(), { min: 10_000, max: 50_000_000 });
         if (!amt) continue;
+        // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
         byWave[wave] = amt;
+      }
+
+      // Fallback (legacy heuristic): use nearby context only for still-missing waves.
+      if (Object.keys(byWave).length === 0) {
+        // expect explicit 'Rp' in bundled corpus to avoid matching stray numbers
+        const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
+        let match;
+        while ((match = regex.exec(potSection)) !== null) {
+          const amountRaw = match[1] ? String(match[1]).trim() : '';
+          if (!amountRaw) continue;
+
+          const start = Math.max(0, match.index - 140);
+          const ctx = potSection.slice(start, Math.min(potSection.length, match.index + 140));
+          const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(ctx);
+          if (!waveMatch || !waveMatch[1]) continue;
+
+          const wave = normalizeWaveToken(waveMatch[1]);
+          if (!wave || !allowedWaves.includes(wave)) continue;
+
+          const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
+          if (!amt) continue;
+          // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
+          byWave[wave] = amt;
+        }
       }
 
       const parseAlumniExtra = (text) => {
@@ -2189,35 +2210,55 @@ module.exports = function (provider) {
           const byWave = {};
           const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
 
-          const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
-          let match;
-          while ((match = regex.exec(beaSection)) !== null) {
-            const amountRaw = match[1] ? String(match[1]).trim() : '';
-            if (!amountRaw) continue;
+          const normalizeWaveToken = (rawWave) => {
+            let wave = String(rawWave || '').trim();
+            if (!wave) return null;
+            if (/khusus/i.test(wave)) return 'Khusus';
+            wave = wave.toUpperCase();
+            if (wave === '1') return 'I';
+            if (wave === '2') return 'II';
+            if (wave === '3') return 'III';
+            if (wave === '4') return 'IV';
+            return wave;
+          };
 
-            // Search nearby for the wave label.
-            const start = Math.max(0, match.index - 140);
-            const tail = beaSection.slice(start, Math.min(beaSection.length, match.index + 140));
-            const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(tail) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(tail);
-            if (!waveMatch || !waveMatch[1]) continue;
-
-            let wave = String(waveMatch[1]).trim();
-            if (/khusus/i.test(wave)) {
-              wave = 'Khusus';
-            } else {
-              wave = wave.toUpperCase();
-              if (wave === '1') wave = 'I';
-              else if (wave === '2') wave = 'II';
-              else if (wave === '3') wave = 'III';
-              else if (wave === '4') wave = 'IV';
-            }
-
-            if (!allowedWaves.includes(wave)) continue;
-            if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
-
-            const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 250_000_000 });
+          // First pass (strict): parse wave+amount from the same line.
+          const beaLines = String(beaSection || '').replace(/\r\n/g, '\n').split('\n');
+          for (const line of beaLines) {
+            const l = String(line || '').trim();
+            if (!l) continue;
+            const waveLine = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(l);
+            const amountLine = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/i.exec(l);
+            if (!waveLine || !waveLine[1] || !amountLine || !amountLine[1]) continue;
+            const wave = normalizeWaveToken(waveLine[1]);
+            if (!wave || !allowedWaves.includes(wave)) continue;
+            const amt = parseCompactRupiahNumber(String(amountLine[1]).trim(), { min: 10_000, max: 250_000_000 });
             if (!amt) continue;
+            // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
             byWave[wave] = amt;
+          }
+
+          if (Object.keys(byWave).length === 0) {
+            const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
+            let match;
+            while ((match = regex.exec(beaSection)) !== null) {
+              const amountRaw = match[1] ? String(match[1]).trim() : '';
+              if (!amountRaw) continue;
+
+              // Search nearby for the wave label.
+              const start = Math.max(0, match.index - 140);
+              const tail = beaSection.slice(start, Math.min(beaSection.length, match.index + 140));
+              const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(tail) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(tail);
+              if (!waveMatch || !waveMatch[1]) continue;
+
+              const wave = normalizeWaveToken(waveMatch[1]);
+              if (!wave || !allowedWaves.includes(wave)) continue;
+
+              const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 250_000_000 });
+              if (!amt) continue;
+              // Last mention wins to survive OCR/chunk overlaps where an earlier fragment is stale.
+              byWave[wave] = amt;
+            }
           }
 
           const out = Object.keys(byWave).length > 0 ? { byWave } : null;
@@ -2607,7 +2648,10 @@ module.exports = function (provider) {
         lines.push(`* ${label1}: ${formatRupiah(attr1)}`);
       }
       if (attr2) lines.push(`* Kaos, tas, GMTI: ${formatRupiah(attr2)}`);
-      const subtotalAwal = ((dppAmt || 0) + (attr1 || 0) + (attr2 || 0));
+      // Include pendaftaran in the subtotal so "total awal masuk" consistently
+      // represents butir 1-4. Then apply both pendaftaran and DPP scholarships
+      // (when available) to compute the final total.
+      const subtotalAwal = ((pendaftaranAmt || 0) + (dppAmt || 0) + (attr1 || 0) + (attr2 || 0));
       lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
 
       let dppDiscount = 0;
@@ -2617,11 +2661,16 @@ module.exports = function (provider) {
       }
       // Always show potongan line for consistent template.
       lines.push(`* Potongan biaya DPP${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(dppDiscount)}`);
-      // Keep template minimal: only show the potongan line for the requested wave.
-      if (subtotalAwal) {
-        const totalAfterInit = Math.max(0, subtotalAwal - dppDiscount);
-        lines.push(`Total biaya awal masuk setelah potongan${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(totalAfterInit)}`);
+
+      // Apply both pendaftaran discount and dpp scholarship to the subtotal.
+      let totalAfterInit = subtotalAwal;
+      if (typeof pendaftaranDiscount === 'number' && Number.isFinite(pendaftaranDiscount) && pendaftaranDiscount > 0) {
+        totalAfterInit = Math.max(0, totalAfterInit - pendaftaranDiscount);
       }
+      if (typeof dppDiscount === 'number' && Number.isFinite(dppDiscount) && dppDiscount > 0) {
+        totalAfterInit = Math.max(0, totalAfterInit - dppDiscount);
+      }
+      lines.push(`Total biaya awal masuk setelah potongan${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(totalAfterInit)}`);
 
       // Biaya per semester
       const semAmt = (tableS1Like && tableS1Like.semester) || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan) || null;

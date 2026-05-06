@@ -1855,7 +1855,7 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
     expect(sentText).toMatch(/Gelombang\s+II/i);
-    expect(sentText).toContain('Rp 15.750.000');
+    expect(sentText).toContain('Rp 14.300.000');
 
     const persisted = sessionStore.get(chatId);
     expect(persisted && persisted.data && persisted.data.pendingTotalCost).toBeUndefined();
@@ -1941,8 +1941,8 @@ describe('Provider webhook', () => {
     expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
     expect(sentText).toMatch(/Gelombang\s+II/i);
     expect(sentText).toMatch(/Total\s+awal\s+masuk\s+setelah\s+potongan/i);
-    // With bundled index: base 16.000.000, gelombang II discount 200.000, alumni extra 50.000.
-    expect(sentText).toContain('Rp 15.750.000');
+    // With bundled index: base 16.000.000, gelombang II discount pendaftaran 200.000 + DPP 1.500.000.
+    expect(sentText).toContain('Rp 14.300.000');
     expect(sentText).not.toMatch(/Anda ingin informasi apa untuk gelombang/i);
   });
 
@@ -1965,7 +1965,47 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Prodi\s+Sistem\s+Informasi/i);
     expect(sentText).toMatch(/Gelombang\s+II/i);
-    expect(sentText).toContain('Rp 15.750.000');
+    expect(sentText).toContain('Rp 14.300.000');
+  });
+
+  test('deterministic UTB mapping: potongan pendaftaran dan DPP sesuai gelombang I/IV', async () => {
+    process.env.ENABLE_RAG = 'false';
+
+    const chatId = 'user-utb-wave-check';
+
+    provider.sendMessage.mockClear();
+    const resGel1 = await request(app)
+      .post('/provider/webhook')
+      .send({
+        chatId,
+        text: 'saya mau daftar dual degree utb gelombang 1 jadi berapa saya harus bayar?'
+      })
+      .expect(200);
+
+    expect(resGel1.body.ok).toBe(true);
+    expect(resGel1.body.source).toBe('deterministic_total_must_pay');
+
+    const sentGel1 = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentGel1).toMatch(/Potongan\s+biaya\s+pendaftaran\s*\(Gelombang\s+I\)\s*:\s*Rp\s*250\.000/i);
+    expect(sentGel1).toMatch(/Potongan\s+biaya\s+DPP\s*\(Gelombang\s+I\)\s*:\s*Rp\s*2\.000\.000/i);
+    expect(sentGel1).toMatch(/Total\s+awal\s+masuk\s+setelah\s+potongan\s*\(Gelombang\s+I\)\s*:\s*Rp\s*13\.750\.000/i);
+
+    provider.sendMessage.mockClear();
+    const resGel4 = await request(app)
+      .post('/provider/webhook')
+      .send({
+        chatId,
+        text: 'saya mau daftar dual degree utb gelombang 4 jadi berapa saya harus bayar?'
+      })
+      .expect(200);
+
+    expect(resGel4.body.ok).toBe(true);
+    expect(resGel4.body.source).toBe('deterministic_total_must_pay');
+
+    const sentGel4 = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentGel4).toMatch(/Potongan\s+biaya\s+pendaftaran\s*\(Gelombang\s+IV\)\s*:\s*Rp\s*100\.000/i);
+    expect(sentGel4).toMatch(/Potongan\s+biaya\s+DPP\s*\(Gelombang\s+IV\)\s*:\s*Rp\s*500\.000/i);
+    expect(sentGel4).toMatch(/Total\s+awal\s+masuk\s+setelah\s+potongan\s*\(Gelombang\s+IV\)\s*:\s*Rp\s*15\.400\.000/i);
   });
 
   test('choose program + specific question: skips mini-menu and answers via anchored RAG', async () => {
