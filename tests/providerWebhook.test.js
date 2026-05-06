@@ -1528,6 +1528,79 @@ describe('Provider webhook', () => {
     expect(s2.data && s2.data.pendingHobbyExamples).toBeUndefined();
   });
 
+  test('comparison question (TI vs SK) is prioritized over pending hobby follow-up', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-compare-vs-hobby';
+    const rag = require('../src/engine/ragEngine');
+
+    // Simulate stale pending hobby follow-up in session.
+    sessionStore.set(chatId, {
+      chatId,
+      state: 'root',
+      data: {
+        pendingHobbyExamples: { ts: new Date().toISOString() }
+      }
+    });
+
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Perbedaan TI vs SK: TI lebih kuat di software/sistem informasi, sedangkan SK lebih fokus ke perangkat keras, embedded, dan integrasi sistem.',
+      source: 'rag',
+      contexts: []
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'perbedaan prodi ti dan sk apa?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+
+    const calledQ = String((rag.query.mock.calls[0] && rag.query.mock.calls[0][0]) || '');
+    expect(calledQ).toMatch(/Bandingkan\s+Program\s+Studi\s+Teknologi\s+Informasi\s+dan\s+Sistem\s+Komputer/i);
+    expect(calledQ).not.toMatch(/Hobi\/aktivitas/i);
+
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Perbedaan\s+TI\s+vs\s+SK/i);
+    expect(sent).not.toMatch(/hobinya|aktivitas\s+spesifik/i);
+
+    const sess = sessionStore.get(chatId);
+    expect(sess).toBeTruthy();
+    expect(sess.data && sess.data.pendingHobbyExamples).toBeUndefined();
+  });
+
+  test('comparison question supports non-S1 programs (D3 vs S2)', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-compare-d3-s2';
+    const rag = require('../src/engine/ragEngine');
+
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Perbedaan D3 Manajemen Informatika dan S2 Sistem Informasi: D3 fokus vokasional/terapan, sedangkan S2 fokus pendalaman strategis dan riset lanjutan.',
+      source: 'rag',
+      contexts: []
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'apa perbedaan prodi d3 dan s2?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+
+    const calledQ = String((rag.query.mock.calls[0] && rag.query.mock.calls[0][0]) || '');
+    expect(calledQ).toMatch(/Bandingkan\s+Program\s+Studi\s+D3\s+Manajemen\s+Informatika\s+dan\s+S2\s+Sistem\s+Informasi/i);
+
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Perbedaan\s+D3\s+Manajemen\s+Informatika\s+dan\s+S2\s+Sistem\s+Informasi/i);
+  });
+
   test('schedule shorthand: "jadwal lengkapnya 2 a" is answered deterministically (Gelombang II A)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);

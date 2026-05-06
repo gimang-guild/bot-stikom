@@ -5191,6 +5191,91 @@ module.exports = function (provider) {
     return null;
   }
 
+  function isProgramComparisonQuestion(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return false;
+
+    const hasCompareCue = /\b(perbedaan|beda(?:nya)?|versus|vs\.?|dibanding(?:kan)?|compare|komparasi)\b/i.test(t);
+    const hasProgramCue = /\b(prodi|program\s+studi|jurusan)\b/i.test(t);
+    const programTokenRe = /\b(si|ti|bd|sk|sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|d3|diploma|manajemen\s+informatika|s2|pascasarjana|magister|master|utb|dnui|help|help\s+university|dual\s*degree)\b/i;
+
+    // Accept either explicit comparison cue, or short "X dan Y" style in program context.
+    if (hasCompareCue) return true;
+    return hasProgramCue && programTokenRe.test(t) && /\b(dan|vs\.?|versus)\b/i.test(t);
+  }
+
+  function extractProgramComparisonTargets(text) {
+    const raw = String(text || '');
+    const t = raw.toLowerCase();
+    if (!t.trim()) return [];
+
+    if (!isProgramComparisonQuestion(raw)) return [];
+
+    const hasProgramCue = /\b(prodi|program\s+studi|jurusan)\b/i.test(t);
+    const hasCompareContext = /\b(dan|vs\.?|versus|perbedaan|beda|dibanding)\b/i.test(t);
+    const mentionsCodeContext = /\b(si|ti|bd|sk|d3|s2|utb|dnui|help)\b/i.test(t) && (hasProgramCue || hasCompareContext);
+
+    const patterns = [
+      { label: 'Sistem Informasi', re: /\bsistem\s+informasi\b/ig },
+      { label: 'Teknologi Informasi', re: /\bteknologi\s+informasi\b/ig },
+      { label: 'Bisnis Digital', re: /\bbisnis\s+digital\b/ig },
+      { label: 'Sistem Komputer', re: /\bsistem\s+komputer\b/ig },
+      { label: 'D3 Manajemen Informatika', re: /\b(d3|diploma)\b[\s\S]{0,30}\bmanajemen\s+informatika\b|\bmanajemen\s+informatika\b/ig },
+      { label: 'S2 Sistem Informasi (SI)', re: /\b(s2|pascasarjana|magister|master)\b[\s\S]{0,30}\b(sistem\s+informasi|si)\b|\bs2\b|\bpascasarjana\b|\bmagister\b|\bmaster\b/ig },
+      { label: 'Dual Degree UTB (Bisnis Digital)', re: /\bdual\s*degree\b[\s\S]{0,30}\butb\b|\butb\b|universitas\s+teknologi\s+bandung/ig },
+      { label: 'Dual Degree DNUI (Bisnis Digital)', re: /\bdual\s*degree\b[\s\S]{0,30}\bdnui\b|\bdnui\b|dalian\s+neusoft/ig },
+      { label: 'Dual Degree HELP University (Sistem Informasi)', re: /\bdual\s*degree\b[\s\S]{0,40}\bhelp\b|help\s+university/ig }
+    ];
+
+    if (mentionsCodeContext) {
+      patterns.push({ label: 'Sistem Informasi', re: /\bsi\b/ig });
+      patterns.push({ label: 'Teknologi Informasi', re: /\bti\b/ig });
+      patterns.push({ label: 'Bisnis Digital', re: /\bbd\b/ig });
+      patterns.push({ label: 'Sistem Komputer', re: /\bsk\b/ig });
+      patterns.push({ label: 'D3 Manajemen Informatika', re: /\bd3\b/ig });
+      patterns.push({ label: 'S2 Sistem Informasi (SI)', re: /\bs2\b/ig });
+      patterns.push({ label: 'Dual Degree UTB (Bisnis Digital)', re: /\butb\b/ig });
+      patterns.push({ label: 'Dual Degree DNUI (Bisnis Digital)', re: /\bdnui\b/ig });
+      patterns.push({ label: 'Dual Degree HELP University (Sistem Informasi)', re: /\bhelp\b/ig });
+    }
+
+    const hits = [];
+    for (const p of patterns) {
+      p.re.lastIndex = 0;
+      let m;
+      while ((m = p.re.exec(raw)) !== null) {
+        hits.push({ label: p.label, index: m.index });
+      }
+    }
+
+    if (!hits.length) return [];
+    hits.sort((a, b) => a.index - b.index);
+
+    const unique = [];
+    for (const h of hits) {
+      if (!unique.includes(h.label)) unique.push(h.label);
+      if (unique.length >= 3) break;
+    }
+
+    return unique;
+  }
+
+  function buildProgramComparisonAnswerQuestion(programs, originalText) {
+    const list = Array.isArray(programs) ? programs.filter(Boolean) : [];
+    if (list.length < 2) return null;
+
+    const a = list[0];
+    const b = list[1];
+    const userQ = String(originalText || '').trim();
+
+    return (
+      `Pertanyaan user: ${userQ}\n` +
+      `Bandingkan Program Studi ${a} dan ${b} di ITB STIKOM Bali secara ringkas dan jelas.\n` +
+      'Fokus jawaban: orientasi keilmuan, materi/kompetensi inti, contoh project/kegiatan, dan prospek karier.\n' +
+      'Jika ada informasi yang tidak tercantum di dokumen, tulis "tidak tercantum" pada bagian itu.'
+    );
+  }
+
   function extractNonS1ProgramHint(text) {
     const t = String(text || '').toLowerCase().replace(/\s{2,}/g, ' ').trim();
     if (!t) return null;
@@ -11355,6 +11440,37 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const programHint = extractSpecificProgramHint(text);
           if (programHint && looksLikeProgramSpecificQuestion(text) && !/^Program Studi:/i.test(ragQuestion)) {
             ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
+          }
+        }
+
+        // Prioritize explicit program-comparison intent so it won't drift into other intents
+        // (e.g. stale hobby follow-up context).
+        if (!ragOptions) {
+          const comparePrograms = extractProgramComparisonTargets(text);
+          if (comparePrograms.length >= 2) {
+            const compareQ = buildProgramComparisonAnswerQuestion(comparePrograms, text);
+            if (compareQ) {
+              ragQuestion = compareQ;
+              ragOptions = { answerQuestion: compareQ, minScore: 0 };
+
+              // Explicit comparison question should cancel stale hobby pending state.
+              try {
+                if (sessionData && sessionData.pendingHobbyExamples) {
+                  const currentState = session ? session.state : 'root';
+                  const prevData = sessionData || {};
+                  const newData = { ...prevData };
+                  delete newData.pendingHobbyExamples;
+                  await prisma.session.upsert({
+                    where: { chatId },
+                    create: { chatId, state: currentState, data: newData },
+                    update: { state: currentState, data: newData }
+                  });
+                  sessionData = newData;
+                }
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingHobbyExamples on comparison intent');
+              }
+            }
           }
         }
 
