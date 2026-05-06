@@ -1601,6 +1601,66 @@ describe('Provider webhook', () => {
     expect(sent).toMatch(/Perbedaan\s+D3\s+Manajemen\s+Informatika\s+dan\s+S2\s+Sistem\s+Informasi/i);
   });
 
+  test('formal comparison sentence is recognized and answered as program comparison intent', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-compare-formal';
+    const rag = require('../src/engine/ragEngine');
+
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Perbedaan mendasar SI dan SK ada pada fokus keilmuan: SI menekankan sistem informasi dan proses bisnis, sedangkan SK menekankan sistem komputer dan integrasi perangkat keras-perangkat lunak.',
+      source: 'rag',
+      contexts: []
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Apa perbedaan mendasar dari program studi Sistem Informasi dengan Sistem Komputer?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+
+    const calledQ = String((rag.query.mock.calls[0] && rag.query.mock.calls[0][0]) || '');
+    expect(calledQ).toMatch(/Bandingkan\s+Program\s+Studi\s+Sistem\s+Informasi\s+dan\s+Sistem\s+Komputer/i);
+    expect(calledQ).not.toMatch(/Hobi\/aktivitas/i);
+
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Perbedaan\s+mendasar\s+SI\s+dan\s+SK/i);
+  });
+
+  test('slang comparison sentence is recognized and answered as program comparison intent', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-compare-slang';
+    const rag = require('../src/engine/ragEngine');
+
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Bedanya TI sama SK: TI lebih banyak di software/aplikasi, SK lebih banyak di hardware, embedded, dan sistem komputer.',
+      source: 'rag',
+      contexts: []
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'bedanya ti sama sk apa sih min?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+
+    const calledQ = String((rag.query.mock.calls[0] && rag.query.mock.calls[0][0]) || '');
+    expect(calledQ).toMatch(/Bandingkan\s+Program\s+Studi\s+Teknologi\s+Informasi\s+dan\s+Sistem\s+Komputer/i);
+    expect(calledQ).not.toMatch(/Hobi\/aktivitas/i);
+
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Bedanya\s+TI\s+sama\s+SK/i);
+  });
+
   test('schedule shorthand: "jadwal lengkapnya 2 a" is answered deterministically (Gelombang II A)', async () => {
     process.env.ENABLE_RAG = 'true';
     prisma.trainingData.count.mockResolvedValue(1);

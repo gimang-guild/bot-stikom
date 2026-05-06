@@ -5212,7 +5212,7 @@ module.exports = function (provider) {
     if (!isProgramComparisonQuestion(raw)) return [];
 
     const hasProgramCue = /\b(prodi|program\s+studi|jurusan)\b/i.test(t);
-    const hasCompareContext = /\b(dan|vs\.?|versus|perbedaan|beda|dibanding)\b/i.test(t);
+    const hasCompareContext = /\b(dan|sama|vs\.?|versus|perbedaan|beda(?:nya)?|dibanding(?:kan)?)\b/i.test(t);
     const mentionsCodeContext = /\b(si|ti|bd|sk|d3|s2|utb|dnui|help)\b/i.test(t) && (hasProgramCue || hasCompareContext);
 
     const patterns = [
