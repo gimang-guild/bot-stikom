@@ -477,6 +477,43 @@ module.exports = function (provider) {
     }
   }
 
+  // Intent detection for better RAG filtering
+  function detectIntent(question) {
+    const q = String(question || '').toLowerCase().trim();
+    if (/\b(harga|biaya|mahal|murah|pendaftaran|dpp|ukt|potongan|diskon|kuliah|pendidikan|bayar|total)\b/.test(q)) return 'COST';
+    if (/\b(ada\s+ga|ada\s+gak|ada\s+tidak)\b/.test(q) && /\b(internasional|double degree|dual degree|dnui|help|utb|program|kelas\s+internasional|kelas\s+nasional|china|bali|online)\b/.test(q)) return 'PROGRAM';
+    if (/\b(internasional|double degree|dual degree|dnui|help|utb|china|bali|online|program|kelas)\b/.test(q)) return 'PROGRAM';
+    if (/\b(jadwal|gelombang|daftar|pendaftaran|deadline|tanggal)\b/.test(q)) return 'SCHEDULE';
+    if (/\b(akreditasi|peringkat|rank)\b/.test(q)) return 'ACCREDITATION';
+    if (/\b(beasiswa|scholarship|potongan|diskon)\b/.test(q)) return 'SCHOLARSHIP';
+    if (/\b(ukm|ormawa|organisasi|mahasiswa)\b/.test(q)) return 'UKM';
+    return 'GENERAL';
+  }
+
+  // Relevance filter to avoid irrelevant contexts
+  function isRelevantContext(question, context) {
+    const q = String(question || '').toLowerCase().trim();
+    const ctx = String(context || '').toLowerCase().trim();
+
+    // Skip legal/judicial content for cost/program questions
+    if (/\b(force majeure|perjanjian|kontrak|hukum|pasal|ayat)\b/.test(ctx) && /\b(biaya|program|jadwal)\b/.test(q)) {
+      return false;
+    }
+
+    // Skip headers/footers/metadata
+    if (/\b(kop surat|tanda tangan|nomor surat|tanggal|halaman|dokumen)\b/.test(ctx)) {
+      return false;
+    }
+
+    // Keyword overlap check
+    const questionWords = q.split(/\s+/).filter(w => w.length > 2);
+    const contextWords = ctx.split(/\s+/).filter(w => w.length > 2);
+    const overlap = questionWords.filter(word => contextWords.includes(word)).length;
+    const overlapRatio = overlap / Math.max(questionWords.length, 1);
+
+    return overlapRatio >= 0.1 || overlap >= 2; // At least 10% overlap or 2 matching words
+  }
+
   async function ragQueryWithEval(chatId, question, topK, options) {
     const answerHasOutboundImageMarker = (text) => {
       const t = String(text || '');
@@ -6159,16 +6196,46 @@ module.exports = function (provider) {
 
       // Helper: parse rupiah with various formats
       const parseRupiah = (str) => {
-        const match = str.match(/Rp\.?\s*([0-9.,]+(?:rb|ribu)?)/i);
+        // Support: Rp 500.000, Rp. 500.000,-, 500rb, 500 ribu, etc.
+        const match = str.match(/Rp\.?\s*([0-9.,]+(?:rb|ribu)?)/i) || str.match(/([0-9.,]+(?:rb|ribu)?)\s*Rp/i);
         if (!match) return null;
         let numStr = match[1].replace(/,/g, '').replace(/\./g, '').replace(/-/g, '').trim();
         if (numStr.includes('rb') || numStr.includes('ribu')) {
           numStr = numStr.replace(/rb|ribu/g, '');
-          const num = parseInt(numStr);
+          const num = parseInt(numStr, 10);
           return isNaN(num) ? null : num * 1000;
         }
-        const num = parseInt(numStr);
+        const num = parseInt(numStr, 10);
         return isNaN(num) ? null : num;
+      };
+
+      const validateFeeValue = (fieldName, value) => {
+        if (!Number.isFinite(value) || value <= 0) return false;
+        const thresholds = {
+          pendaftaran: 10000000,
+          dpp: 50000000,
+          ukt: 100000000,
+          potongan: 50000000
+        };
+        const maxAllowed = thresholds[fieldName] || 100000000;
+        return value > 0 && value < maxAllowed;
+      };
+
+      // Helper: extract field with detection
+      const extractField = (keyword, lines, fieldName) => {
+        for (const line of lines) {
+          const lowerLine = line.toLowerCase();
+          if (lowerLine.includes(keyword)) {
+            const num = parseRupiah(line);
+            const valid = num !== null && validateFeeValue(fieldName, num);
+            console.log('[RAG-PARSE]', keyword, { rawText: line, parsedValue: num, valid });
+            if (num !== null) {
+              return { value: valid ? num : null, found: true, valid, rawText: line };
+            }
+            return { value: null, found: true, valid: false, rawText: line };
+          }
+        }
+        return { value: null, found: false, valid: false, rawText: null };
       };
 
       // Extract program
@@ -6189,32 +6256,17 @@ module.exports = function (provider) {
         }
       }
 
-      // Extract fees with context
-      for (const line of lines) {
-        const lowerLine = line.toLowerCase();
-        if (lowerLine.includes('pendaftaran') && !extract.pendaftaran) {
-          const num = parseRupiah(line);
-          if (num && num > 0 && num < 10000000) extract.pendaftaran = num;
-        }
-        if (lowerLine.includes('dpp') && !extract.dpp) {
-          const num = parseRupiah(line);
-          if (num && num > 0 && num < 50000000) extract.dpp = num;
-        }
-        if (lowerLine.includes('ukt') && !extract.ukt) {
-          const num = parseRupiah(line);
-          if (num && num > 0 && num < 100000000) extract.ukt = num;
-        }
-        if ((lowerLine.includes('potongan') || lowerLine.includes('diskon')) && !extract.potongan) {
-          const num = parseRupiah(line);
-          if (num !== null && num >= 0 && num < 50000000) extract.potongan = num;
-        }
-      }
+      // Extract fees with new structure
+      extract.pendaftaran = extractField('pendaftaran', lines, 'pendaftaran');
+      extract.dpp = extractField('dpp', lines, 'dpp');
+      extract.ukt = extractField('ukt', lines, 'ukt');
+      extract.potongan = extractField('potongan', lines, 'potongan') || extractField('diskon', lines, 'potongan');
 
       // Calculate confidence: 1 if all core fields present, 0.5 if partial, 0 if none
       const hasProgram = !!extract.program;
       const hasGelombang = !!extract.gelombang;
-      const hasPendaftaran = extract.pendaftaran !== undefined;
-      const hasDpp = extract.dpp !== undefined;
+      const hasPendaftaran = extract.pendaftaran.found;
+      const hasDpp = extract.dpp.found;
       if (hasProgram && hasGelombang && hasPendaftaran && hasDpp) {
         extract.confidence = 1;
       } else if ((hasProgram || hasGelombang) && (hasPendaftaran || hasDpp)) {
@@ -6236,24 +6288,33 @@ module.exports = function (provider) {
       } else {
         lines.push(`Rincian biaya awal masuk:`);
       }
-      if (extracted.pendaftaran !== undefined) {
-        lines.push(`- Biaya Pendaftaran: Rp ${extracted.pendaftaran.toLocaleString('id-ID')}`);
-      }
-      if (extracted.dpp !== undefined) {
-        lines.push(`- DPP: Rp ${extracted.dpp.toLocaleString('id-ID')}`);
-      }
-      if (extracted.ukt !== undefined) {
-        lines.push(`- UKT Semester 1: Rp ${extracted.ukt.toLocaleString('id-ID')}`);
-      } else {
-        lines.push(`- UKT Semester 1: akan diinformasikan`);
-      }
-      if (extracted.potongan !== undefined && extracted.potongan > 0) {
-        lines.push(`- Potongan: Rp ${extracted.potongan.toLocaleString('id-ID')}`);
-      }
-      // Calculate total if possible
-      const total = (extracted.pendaftaran || 0) + (extracted.dpp || 0) + (extracted.ukt || 0) - (extracted.potongan || 0);
-      if (total > 0) {
-        lines.push(`Total: Rp ${total.toLocaleString('id-ID')}`);
+
+      const formatField = (field, label) => {
+        if (field && field.value !== null) {
+          return `- ${label}: Rp ${field.value.toLocaleString('id-ID')}`;
+        } else if (field && field.found === true) {
+          return `- ${label}: data ditemukan tetapi tidak dapat dibaca dengan sempurna`;
+        }
+        return `- ${label}: akan diinformasikan`;
+      };
+
+      lines.push(formatField(extracted.pendaftaran, 'Biaya Pendaftaran'));
+      lines.push(formatField(extracted.dpp, 'DPP'));
+      lines.push(formatField(extracted.ukt, 'UKT Semester 1'));
+      lines.push(formatField(extracted.potongan, 'Potongan'));
+
+      const hasValidTotal = extracted.pendaftaran && extracted.pendaftaran.value !== null && extracted.dpp && extracted.dpp.value !== null;
+      if (hasValidTotal) {
+        const pendaftaran = extracted.pendaftaran.value;
+        const dpp = extracted.dpp.value;
+        const ukt = (extracted.ukt && extracted.ukt.value !== null) ? extracted.ukt.value : 0;
+        const potongan = (extracted.potongan && extracted.potongan.value !== null) ? extracted.potongan.value : 0;
+        const total = pendaftaran + dpp + ukt - potongan;
+        if (total > 0) {
+          lines.push(`Total: Rp ${total.toLocaleString('id-ID')}`);
+        } else {
+          lines.push(`Total: akan dihitung setelah data lengkap`);
+        }
       } else {
         lines.push(`Total: akan dihitung setelah data lengkap`);
       }
@@ -6270,6 +6331,8 @@ module.exports = function (provider) {
         return pembuka + partialAnswer;
       } else if (mode === 'text' || mode === 'rule') {
         return pembuka + ragAnswer;
+      } else if (mode === 'fallback') {
+        return pembuka + ragAnswer;
       }
       return pembuka + ragAnswer;
     };
@@ -6284,21 +6347,46 @@ module.exports = function (provider) {
         return null;
       }
 
-      const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+      const topK = parseInt(process.env.RAG_TOP_K || '10', 10);
       let ragResult = null;
       const ruleCandidate = selectBestRuleCandidate();
 
       try {
-        ragResult = await ragQueryWithEval(chatId, String(text || '').trim(), topK, { answerQuestion: String(text || '').trim(), minScore: 0 });
+        ragResult = await ragQueryWithEval(chatId, String(text || '').trim(), topK, {
+          answerQuestion: String(text || '').trim(),
+          strict: true
+        });
       } catch (e) {
         logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] rule-vs-rag decision RAG failed');
       }
 
       const ragScore = normalizeRagScore(ragResult);
+      const minRagScore = Number.isFinite(parseFloat(process.env.RAG_MIN_SCORE || '0.6')) ? parseFloat(process.env.RAG_MIN_SCORE || '0.6') : 0.6;
 
-      if (ragResult && ragResult.success && ragResult.answer && ragScore >= 0.6) {
+      if (ragResult && ragResult.contexts && Array.isArray(ragResult.contexts)) {
+        const intent = detectIntent(String(text || '').trim());
+        console.log('[RAG-FILTER] Detected intent:', intent, 'for question:', text);
+
+        const filteredContexts = ragResult.contexts.filter(ctx => {
+          const chunk = ctx && typeof ctx.chunk === 'string' ? ctx.chunk : '';
+          if (!chunk) return false;
+          if (!isRelevantContext(String(text || '').trim(), chunk)) {
+            console.log('[RAG-FILTER] Filtered out irrelevant context:', chunk.substring(0, 100) + '...');
+            return false;
+          }
+          return true;
+        });
+
+        if (filteredContexts.length > 1) {
+          console.log('[RAG-FILTER] Combined', filteredContexts.length, 'contexts for multi-document reasoning');
+        }
+
+        ragResult.contexts = filteredContexts;
+      }
+
+      if (ragResult && ragResult.success && ragResult.answer && ragScore >= minRagScore) {
         const extracted = extractStructuredDataFromRag(ragResult.answer);
-        if (extracted && (extracted.pendaftaran !== undefined || extracted.dpp !== undefined || extracted.ukt !== undefined)) {
+        if (extracted && (extracted.pendaftaran.found || extracted.dpp.found || extracted.ukt.found || extracted.potongan.found)) {
           const isFull = extracted.program && extracted.gelombang && extracted.pendaftaran !== undefined && extracted.dpp !== undefined;
           const mode = isFull ? 'full' : 'partial';
           const structuredAnswer = buildUnifiedResponse(extracted, ragResult.answer, mode);
@@ -6310,8 +6398,23 @@ module.exports = function (provider) {
         return { winner: 'rag', ragResult: { ...ragResult, answer: textAnswer } };
       }
 
-      if (ruleCandidate) return { winner: 'rule', candidate: ruleCandidate, answer: buildUnifiedResponse(null, ruleCandidate.answer, 'rule') };
-      if (ragResult && ragResult.success && ragResult.answer) return { winner: 'rag', ragResult };
+      // Handle MEDIUM confidence with inference
+      if (ragResult && ragResult.success && (ragResult.confidenceTier === 'MEDIUM' || ragResult.source === 'rag-inference-medium')) {
+        if (ragResult.answer) {
+          const mediumAnswer = buildUnifiedResponse(null, ragResult.answer, 'text');
+          return { winner: 'rag-inference', ragResult: { ...ragResult, answer: mediumAnswer } };
+        }
+      }
+
+      if (ruleCandidate) {
+        return { winner: 'rule', candidate: ruleCandidate, answer: buildUnifiedResponse(null, ruleCandidate.answer, 'rule') };
+      }
+
+      if (ragResult && ragResult.success && ragResult.contexts && ragResult.contexts.length > 0) {
+        const fallbackAnswer = 'Maaf, informasi tersebut tidak cukup jelas atau belum tersedia dalam data training saya. Silakan tanyakan lagi dengan detail prodi, gelombang, atau biaya spesifik agar saya bisa mencari jawaban yang lebih tepat.';
+        return { winner: 'rag', ragResult: { ...ragResult, answer: buildUnifiedResponse(null, fallbackAnswer, 'fallback') } };
+      }
+
       return null;
     };
 

@@ -2193,41 +2193,381 @@ function tryStructuredScheduleOverviewAnswer(question) {
   };
 }
 
-function chunkText(text, chunkSize = 1000, overlap = 200) {
-  const chunks = [];
-  if (!text || typeof text !== 'string') return chunks;
+function isHeadingLine(line) {
+  if (!line || typeof line !== 'string') return false;
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (/^#{1,6}\s*.+/.test(trimmed)) return true;
+  if (/^(?:[-=]{3,})$/.test(trimmed)) return true;
+  if (/^.+:\s*$/.test(trimmed) && trimmed.length < 80) return true;
+  if (/\b(BIAYA|PROGRAM STUDI|PRODI|JADWAL|GELOMBANG|SYARAT|KONTAK|PENDAFTARAN|DPP|UKT|BEBAS|POTONGAN|DISKON|FORMULIR|PENDAFTARAN)\b/i.test(trimmed)) {
+    if (/^[A-Z0-9\s\-\/()]{10,}$/.test(trimmed) || trimmed.split(' ').length <= 8) {
+      return true;
+    }
+  }
+  const allCaps = trimmed.replace(/[^A-Z0-9\s]/g, '');
+  if (allCaps.length >= 12 && allCaps === trimmed && trimmed.split(' ').length >= 2) return true;
+  return false;
+}
 
-  const size = Number.isFinite(chunkSize) && chunkSize > 0 ? Math.floor(chunkSize) : 1000;
-  let ov = Number.isFinite(overlap) && overlap >= 0 ? Math.floor(overlap) : 200;
-
-  // Pastikan overlap lebih kecil dari chunkSize untuk menghindari loop tak berujung
-  if (ov >= size) ov = Math.floor(size / 2);
-
+function splitTextToTopicBlocks(text) {
+  if (!text || typeof text !== 'string') return [];
   const normalized = String(text)
     .replace(/\r\n/g, '\n')
     .replace(/[\t\u00A0]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  if (!normalized) return chunks;
+  if (!normalized) return [];
+  const lines = normalized.split('\n');
+  const blocks = [];
+  let buffer = [];
 
-  // Paragraph-aware deterministic chunking:
-  // - split by blank lines
-  // - accumulate paragraphs until chunk size target
-  // - if a paragraph is too long, slice it
-  const paras = normalized.split(/\n\s*\n+/g).map(p => p.trim()).filter(Boolean);
-  let buffer = '';
-
-  const pushBuffer = () => {
-    const out = buffer.trim();
-    if (out) chunks.push(out);
+  const flushBuffer = () => {
+    const chunk = buffer.join('\n').trim();
+    if (chunk) blocks.push(chunk);
+    buffer = [];
   };
 
-  const appendPara = (p) => {
-    if (!p) return;
-    if (!buffer) buffer = p;
-    else buffer = `${buffer}\n\n${p}`;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = String(lines[i] || '').trim();
+    if (!line) {
+      if (buffer.length && buffer[buffer.length - 1] !== '') buffer.push('');
+      continue;
+    }
+
+    const heading = isHeadingLine(line);
+    if (heading && buffer.length > 0) {
+      flushBuffer();
+    }
+    buffer.push(line);
+  }
+  flushBuffer();
+  return blocks.filter(Boolean);
+}
+
+function extractSectionTitle(chunk) {
+  if (!chunk || typeof chunk !== 'string') return null;
+  const lines = chunk.split('\n').map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  const first = lines[0];
+  if (/^#{1,6}\s*(.+)/.test(first)) return first.replace(/^#{1,6}\s*/, '').trim();
+  if (/^.+:\s*$/.test(first)) return first.replace(/:\s*$/, '').trim();
+  if (/^[A-Z0-9\s]{10,}$/.test(first) && first.split(' ').length >= 2) return first.trim();
+  return null;
+}
+
+function isLegalDominantChunk(chunk) {
+  const text = String(chunk || '').trim();
+  if (!text) return false;
+  const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  const legalPattern = /\b(force\s+majeure|perjanjian|kontrak|pasal|ayat|klausul|pihak\s+pertama|pihak\s+kedua|hak\s+dan\s+kewajiban|penyelesaian\s+sengketa)\b/i;
+  const legalLines = lines.filter(l => legalPattern.test(l));
+  return legalLines.length > 0 && legalLines.length / lines.length >= 0.35;
+}
+
+function isHeaderFooterChunk(chunk) {
+  const text = String(chunk || '').trim();
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  if (/^(page|halaman|kop surat|alamat|telepon|fax|faximile|website|email|nomor)\b/.test(lower)) return true;
+  if (/\b(page\s*\d+|halaman\s*\d+)\b/.test(lower)) return true;
+  return false;
+}
+
+function generateDocumentSummary(documentText) {
+  const text = String(documentText || '').trim();
+  if (!text) return '';
+  const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
+  const bullets = [];
+  const add = (s) => {
+    const t = String(s || '').trim();
+    if (!t) return;
+    if (!bullets.includes(t)) bullets.push(t);
   };
+
+  const patterns = [
+    { re: /\b(program\s+studi|program|prodi)\b/i, prefix: 'Program studi terlihat:' },
+    { re: /\b(internasional|dnui|help\s+university|utb|china|bali)\b/i, prefix: 'Program internasional / kerja sama internasional:' },
+    { re: /\b(biaya\s+pendaftaran|pendaftaran)\b/i, prefix: 'Biaya pendaftaran:' },
+    { re: /\b(dpp|dana\s+pendidikan\s+pokok)\b/i, prefix: 'DPP:' },
+    { re: /\b(ukt|biaya\s+per\s+semester|biaya\s+kuliah)\b/i, prefix: 'UKT / biaya per semester:' },
+    { re: /\b(jadwal|gelombang|tanggal|deadline|pengumuman)\b/i, prefix: 'Jadwal/gelombang:' },
+    { re: /\b(syarat|persyaratan|dokumen|formulir)\b/i, prefix: 'Syarat/dokumen:' },
+    { re: /\b(potongan|diskon|beasiswa)\b/i, prefix: 'Potongan / beasiswa:' }
+  ];
+
+  for (const { re, prefix } of patterns) {
+    const found = lines.find(l => re.test(l));
+    if (found) {
+      const snippet = found.replace(/\s+/g, ' ').trim();
+      add(`${prefix} ${snippet}`);
+    }
+  }
+
+  // Fallback to first meaningful lines when no specific pattern matches.
+  if (!bullets.length) {
+    for (const line of lines.slice(0, 6)) {
+      if (line.length > 40 && line.length < 200) {
+        add(`Ringkasan: ${line.replace(/\s+/g, ' ').trim()}`);
+      }
+      if (bullets.length >= 3) break;
+    }
+  }
+
+  return bullets.slice(0, 6).join('\n');
+}
+
+function getChunkKeywordScore(chunk, question) {
+  const qTokens = tokenizeForRelevanceGuard(question);
+  if (!qTokens.length) return 0;
+  const hay = normalizeIndonesianQuestionText(String(chunk || ''));
+  if (!hay) return 0;
+  let hits = 0;
+  for (const tok of qTokens) {
+    if (tok && hay.includes(tok)) hits += 1;
+  }
+  return hits / qTokens.length;
+}
+
+function getChunkTypeMatchScore(chunkType, intent) {
+  if (!intent || intent === 'GENERAL') return 0;
+  if (chunkType === intent) return 0.15;
+  if (chunkType === 'GENERAL') return 0.05;
+  return -0.08;
+}
+
+function computeChunkCompositeScore(item, question, intent, semanticScore) {
+  const chunk = String((item && item.chunk) || '');
+  const semantic = Number.isFinite(semanticScore) ? semanticScore : 0;
+  const keywordScore = getChunkKeywordScore(chunk, question);
+  const typeScore = getChunkTypeMatchScore(item.chunkType, intent);
+  const legalPenalty = isLegalDominantChunk(chunk) ? -0.2 : 0;
+  const headerPenalty = isHeaderFooterChunk(chunk) ? -0.25 : 0;
+  const total = semantic * 0.7 + keywordScore * 0.18 + typeScore + legalPenalty + headerPenalty;
+  return Math.max(-1, Math.min(1, total));
+}
+
+function buildMultiDocSummary(topChunks, question) {
+  if (!Array.isArray(topChunks) || topChunks.length === 0) return null;
+
+  const facts = new Set();
+  const examples = [];
+  const addFact = (fact) => {
+    if (fact && !facts.has(fact)) facts.add(fact);
+  };
+
+  for (const item of topChunks) {
+    const chunk = String(item && item.chunk ? item.chunk : '');
+    if (!chunk.trim()) continue;
+    const lower = chunk.toLowerCase();
+    const sourceLabel = item.trainingId || item.filename || 'dokumen';
+
+    if (/(?:\b(dpp|pendaftaran|uang\s+pangkal|uk?t|spp|biaya\s+kuliah|biaya|harga|mahal|murah|potongan|diskon)\b)/i.test(lower)) {
+      addFact('Berisi informasi biaya, DPP/UKT, atau potongan yang relevan.');
+    }
+    if (/(?:\b(internasional|double\s+degree|dual\s+degree|dnui|help|utb|program|kelas\s+internasional|kelas\s+nasional)\b)/i.test(lower)) {
+      addFact('Berisi informasi program internasional / dual degree / kelas khusus.');
+    }
+    if (/(?:\b(jadwal|gelombang|deadline|tanggal|pengumuman|registrasi|testing|pendaftaran)\b)/i.test(lower)) {
+      addFact('Berisi informasi jadwal pendaftaran, gelombang, atau deadline.');
+    }
+    if (/(?:\b(akreditasi|ban-pt|peringkat|sk\s*akreditasi|masa\s+berlaku)\b)/i.test(lower)) {
+      addFact('Berisi informasi akreditasi program atau kampus.');
+    }
+    if (/(?:\b(beasiswa|kip|potongan|diskon|prestasi|kartu\s+pip)\b)/i.test(lower)) {
+      addFact('Berisi informasi beasiswa, potongan, atau subsidi.');
+    }
+
+    if (examples.length < 3) {
+      const snippet = chunk.replace(/\s+/g, ' ').trim().slice(0, 200);
+      examples.push(`- ${sourceLabel}: ${snippet}${snippet.length >= 200 ? '…' : ''}`);
+    }
+  }
+
+  if (facts.size === 0) {
+    return null;
+  }
+
+  const summaryLines = ['Ringkasan konteks dari dokumen relevan:'];
+  for (const fact of facts) summaryLines.push(`- ${fact}`);
+  if (examples.length > 0) {
+    summaryLines.push('Contoh ringkasan sumber:');
+    summaryLines.push(...examples);
+  }
+  summaryLines.push('Gunakan informasi tersebut sebagai sumber data yang harus dijawab secara akurat.');
+  return summaryLines.join('\n');
+}
+
+function buildRagAnswerContext(question, top) {
+  const summary = buildMultiDocSummary(top, question);
+  const extended = buildExtendedContextForQuestion(question, top);
+  const baseChunks = top.map((t, idx) => `Sumber ${idx + 1} (${t.trainingId || t.filename || 'dokumen'}):\n${String(t.chunk || '').trim()}`).join('\n\n---\n\n');
+  const parts = [];
+  if (summary) parts.push(summary);
+  if (extended) {
+    parts.push('Detail dokumen relevan:');
+    parts.push(extended);
+  } else {
+    parts.push(baseChunks);
+  }
+  return parts.join('\n\n');
+}
+
+function assessContextConsistency(chunks, question) {
+  if (!Array.isArray(chunks) || chunks.length < 2) return { isConsistent: false, score: 0, evidence: [] };
+
+  const qTokens = tokenizeForRelevanceGuard(question);
+  if (qTokens.length === 0) return { isConsistent: false, score: 0, evidence: [] };
+
+  const evidence = [];
+  let matchCount = 0;
+  let totalComparisons = 0;
+  let topicOverlapSum = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk1 = String(chunks[i] && chunks[i].chunk ? chunks[i].chunk : '');
+    if (!chunk1.trim()) continue;
+
+    const text1Norm = normalizeIndonesianQuestionText(chunk1);
+    const tokens1 = tokenizeForRelevanceGuard(text1Norm);
+
+    for (let j = i + 1; j < chunks.length; j++) {
+      const chunk2 = String(chunks[j] && chunks[j].chunk ? chunks[j].chunk : '');
+      if (!chunk2.trim()) continue;
+
+      const text2Norm = normalizeIndonesianQuestionText(chunk2);
+      const tokens2 = tokenizeForRelevanceGuard(text2Norm);
+
+      const overlap = tokens1.filter(t => tokens2.includes(t)).length;
+      const maxTokens = Math.max(tokens1.length, tokens2.length);
+      const overlapRatio = maxTokens > 0 ? overlap / maxTokens : 0;
+
+      if (overlapRatio >= 0.25) {
+        matchCount++;
+        topicOverlapSum += overlapRatio;
+        evidence.push({
+          sources: [chunks[i].trainingId || chunks[i].filename || `chunk${i}`, chunks[j].trainingId || chunks[j].filename || `chunk${j}`],
+          overlapRatio: overlapRatio.toFixed(2),
+          commonKeywords: tokens1.filter(t => tokens2.includes(t)).slice(0, 5).join(', ')
+        });
+      }
+      totalComparisons++;
+    }
+  }
+
+  const avgOverlap = matchCount > 0 ? topicOverlapSum / matchCount : 0;
+  const consistencyScore = (matchCount / Math.max(totalComparisons, 1)) * 0.7 + avgOverlap * 0.3;
+  const isConsistent = matchCount >= Math.ceil(totalComparisons / 2) && consistencyScore >= 0.35;
+
+  return {
+    isConsistent,
+    score: Math.min(1, consistencyScore),
+    matchCount,
+    totalComparisons,
+    evidence: evidence.slice(0, 3)
+  };
+}
+
+function inferConclusion(chunks, question) {
+  if (!Array.isArray(chunks) || chunks.length === 0) return null;
+
+  const combined = chunks.map(c => String(c && c.chunk ? c.chunk : '')).join(' ').toLowerCase();
+  if (!combined.trim()) return null;
+
+  const q = String(question || '').toLowerCase();
+  const inference = { type: null, conclusion: null, confidence: 0 };
+
+  if (/\b(program|prodi|internasional|double|dual)\b/.test(q)) {
+    const hasInternational = /\b(internasional|international|luar\s+negeri|abroad|double\s+degree|dual\s+degree)\b/.test(combined);
+    const hasPartner = /\b(dnui|help|utb|partner|partner\s+internasional)\b/.test(combined);
+
+    if (hasInternational && hasPartner && chunks.length >= 2) {
+      inference.type = 'PROGRAM_AVAILABILITY';
+      inference.conclusion = 'Program internasional/dual degree tersedia dengan partner luar negeri';
+      inference.confidence = 0.85;
+    } else if (hasInternational && chunks.length >= 2) {
+      inference.type = 'PROGRAM_TYPE';
+      inference.conclusion = 'Program internasional tersedia';
+      inference.confidence = 0.75;
+    }
+  }
+
+  if (/\b(biaya|fee|harga|bayar|total)\b/.test(q)) {
+    const hasPriceRanges = /\b\d+\.?\d*\s*(?:juta|ribu|rb|m|k)\b/i.test(combined);
+    const hasCostTerms = /\b(dpp|pendaftaran|ukt|spp|biaya\s+kuliah|uang\s+pangkal)\b/i.test(combined);
+
+    if (hasPriceRanges && hasCostTerms && chunks.length >= 2) {
+      inference.type = 'COST_STRUCTURE';
+      inference.conclusion = 'Struktur biaya yang konsisten ditemukan di beberapa sumber';
+      inference.confidence = 0.8;
+    }
+  }
+
+  if (/\b(jadwal|gelombang|pendaftaran|deadline)\b/.test(q)) {
+    const hasDateInfo = /\b\d{1,2}\s*(?:januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|jan|feb|mar|apr|mei|jun|jul|ags|sep|okt|nov|des)\b/i.test(combined);
+    const hasWaveInfo = /\b(gelombang|wave|tahap)\b/i.test(combined);
+
+    if (hasDateInfo && hasWaveInfo && chunks.length >= 2) {
+      inference.type = 'SCHEDULE_PATTERN';
+      inference.conclusion = 'Jadwal pendaftaran terbagi per gelombang';
+      inference.confidence = 0.8;
+    }
+  }
+
+  return inference.type ? inference : null;
+}
+
+function determineConfidenceTier(answer, ragScore, chunks, consistency, question) {
+  const normalizedScore = Number.isFinite(ragScore) && ragScore > 0 ? ragScore : 0;
+  const hasConsistency = consistency && consistency.isConsistent;
+  const multiChunk = Array.isArray(chunks) && chunks.length >= 2;
+  const answerText = answer ? String(answer).trim() : '';
+
+  const isExplicit = answerText && (/^(?:ada|tersedia|ya|benar|iya)\b/i.test(answerText) ||
+                     /\b(?:dpp|pendaftaran|biaya|harga|rp)\s*[:.\-]?\s*\d+/i.test(answerText) ||
+                     /\b(?:genap|ganjil|gelombang|wave)\b/i.test(answerText));
+
+  if (normalizedScore >= 0.65 && isExplicit) {
+    return 'HIGH';
+  }
+
+  if (hasConsistency && multiChunk) {
+    return 'MEDIUM';
+  }
+
+  if (answerText && normalizedScore >= 0.50) {
+    return 'MEDIUM';
+  }
+
+  return 'LOW';
+}
+
+function buildInferredAnswer(chunks, question, confidenceTier, inference) {
+  if (!Array.isArray(chunks) || chunks.length === 0) return null;
+  if (!confidenceTier || confidenceTier === 'LOW') return null;
+
+  if (confidenceTier === 'HIGH') {
+    const combined = chunks.map(c => String(c && c.chunk ? c.chunk : '')).join('\n\n');
+    return combined.slice(0, 800);
+  }
+
+  if (confidenceTier === 'MEDIUM' && inference) {
+    const sources = chunks.slice(0, 2).map(c => c.trainingId || c.filename || 'dokumen').join(', ');
+    return `Berdasarkan data yang tersedia (${sources}): ${inference.conclusion}`;
+  }
+
+  return null;
+}
+function chunkText(text, chunkSize = 1000, overlap = 200) {
+  const blocks = splitTextToTopicBlocks(text);
+  const chunks = [];
+  if (!text || typeof text !== 'string') return chunks;
+
+  const size = Number.isFinite(chunkSize) && chunkSize > 0 ? Math.floor(chunkSize) : 1000;
+  let ov = Number.isFinite(overlap) && overlap >= 0 ? Math.floor(overlap) : 200;
+  if (ov >= size) ov = Math.floor(size / 2);
 
   const sliceLong = (p) => {
     let start = 0;
@@ -2235,41 +2575,184 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
       const end = Math.min(p.length, start + size);
       const part = p.slice(start, end).trim();
       if (part) chunks.push(part);
-      start += (size - ov);
+      start += Math.max(1, size - ov);
       if (size - ov <= 0) break;
     }
   };
 
-  for (const p of paras) {
-    if (!p) continue;
-
-    if (!buffer && p.length > size) {
-      sliceLong(p);
-      continue;
-    }
-
-    const candidate = buffer ? `${buffer}\n\n${p}` : p;
-    if (candidate.length <= size) {
-      appendPara(p);
-      continue;
-    }
-
-    // Flush current buffer.
-    pushBuffer();
-
-    // Start next chunk with overlap tail.
-    const tail = ov > 0 ? buffer.slice(-ov) : '';
-    buffer = tail ? `${tail}\n\n${p}` : p;
-
-    // If still too long (e.g., huge paragraph), slice.
-    if (buffer.length > size * 1.5 && p.length > size) {
+  const appendParagraphs = (paragraphs) => {
+    let buffer = '';
+    const pushBuffer = () => {
+      const out = buffer.trim();
+      if (out) chunks.push(out);
       buffer = '';
-      sliceLong(p);
+    };
+
+    for (const p of paragraphs) {
+      if (!p) continue;
+      if (!buffer && p.length > size) {
+        sliceLong(p);
+        continue;
+      }
+      const candidate = buffer ? `${buffer}\n\n${p}` : p;
+      if (candidate.length <= size) {
+        buffer = candidate;
+        continue;
+      }
+      pushBuffer();
+      const tail = ov > 0 ? buffer.slice(-ov) : '';
+      buffer = tail ? `${tail}\n\n${p}` : p;
+      if (buffer.length > size * 1.5 && p.length > size) {
+        buffer = '';
+        sliceLong(p);
+      }
     }
+    pushBuffer();
+  };
+
+  if (blocks.length === 0) return chunks;
+
+  for (const block of blocks) {
+    const paras = block.split(/\n\s*\n+/g).map(p => p.trim()).filter(Boolean);
+    if (paras.length === 1 && paras[0].length <= size) {
+      chunks.push(paras[0]);
+      continue;
+    }
+    appendParagraphs(paras);
   }
 
-  pushBuffer();
   return chunks;
+}
+
+function detectIntent(text) {
+  const q = String(text || '').toLowerCase();
+  if (/\b(biaya|mahal|pendaftaran|dpp|ukt|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran|pendidikan)\b/.test(q)) return 'COST';
+  if (/\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/.test(q)) return 'PROGRAM';
+  if (/\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/.test(q)) return 'SCHEDULE';
+  return 'GENERAL';
+}
+
+function tagChunkType(chunk) {
+  const text = String(chunk || '').toLowerCase();
+  const cost = /\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran)\b/.test(text);
+  const program = /\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/.test(text);
+  const schedule = /\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/.test(text);
+  if (cost && !schedule) return 'COST';
+  if (program && !cost) return 'PROGRAM';
+  if (schedule && !cost) return 'SCHEDULE';
+  if (cost) return 'COST';
+  if (program) return 'PROGRAM';
+  if (schedule) return 'SCHEDULE';
+  return 'GENERAL';
+}
+
+function isDocumentMetadata(text) {
+  const t = String(text || '').toLowerCase();
+  const metadataPattern = /\b(kop\s+surat|tanda\s+tangan|nomor\s+surat|halaman|tanggal|alamat|telepon|fax|faximile|website|www\.|email:|dokumen)\b/i;
+  const legalPattern = /\b(force\s+majeure|perjanjian|kontrak|pasal|ayat|klausul|pihak\s+pertama|pihak\s+kedua|hak\s+dan\s+kewajiban|penyelesaian\s+sengketa)\b/i;
+  return metadataPattern.test(t) || legalPattern.test(t);
+}
+
+function estimateOcrConfidence(rawText) {
+  const text = String(rawText || '');
+  const lines = text.split(/\r?\n/).filter(Boolean);
+  const noisyLines = lines.filter((line) => {
+    const letters = (line.match(/[A-Za-z0-9]/g) || []).length;
+    const weird = (line.match(/[^A-Za-z0-9\s.,:;()\/\-]+/g) || []).length;
+    return letters > 0 && weird / Math.max(1, letters + weird) > 0.35;
+  });
+  return {
+    lineCount: lines.length,
+    noisyLines: noisyLines.length,
+    ratio: lines.length ? noisyLines.length / lines.length : 0,
+    lowConfidence: lines.length ? noisyLines.length / lines.length > 0.2 : false
+  };
+}
+
+function cleanDocumentText(rawText) {
+  const text = String(rawText || '').replace(/\r\n/g, '\n');
+  const lines = text.split(/\n/);
+  const metadataPattern = /\b(kop\s+surat|tanda\s+tangan|nomor\s+surat|halaman|tanggal|alamat|telepon|fax|faximile|website|www\.|email:|dokumen)\b/i;
+  const legalPattern = /\b(force\s+majeure|perjanjian|kontrak|pasal|ayat|klausul|pihak\s+pertama|pihak\s+kedua|hak\s+dan\s+kewajiban|penyelesaian\s+sengketa)\b/i;
+  const keep = [];
+  for (const line of lines) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) continue;
+    if (metadataPattern.test(trimmed)) continue;
+    if (legalPattern.test(trimmed) && !/\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|program|prodi|internasional|jadwal|gelombang)\b/i.test(trimmed)) continue;
+    if (/^\s*page\s*\d+/i.test(trimmed)) continue;
+    keep.push(trimmed);
+  }
+  return keep.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function validateIngestion(cleanedText, chunks) {
+  const normalized = String(cleanedText || '').trim();
+  const charCount = normalized.length;
+  const wordCount = normalized.split(/\s+/).filter(Boolean).length;
+  const meaningfulChunks = Array.isArray(chunks)
+    ? chunks.filter(c => String(c || '').replace(/[^\p{L}\p{N}]/gu, '').length > 30)
+    : [];
+  const chunkCount = Array.isArray(chunks) ? chunks.length : 0;
+  if (charCount < 100 || wordCount < 20 || meaningfulChunks.length === 0) {
+    return {
+      valid: false,
+      status: 'rejected',
+      reason: 'content too short or no meaningful chunks',
+      charCount,
+      wordCount,
+      chunkCount,
+      meaningfulChunks: meaningfulChunks.length
+    };
+  }
+  return {
+    valid: true,
+    status: 'valid',
+    charCount,
+    wordCount,
+    chunkCount,
+    meaningfulChunks: meaningfulChunks.length
+  };
+}
+
+function filterRelevantChunks(question, scored) {
+  const intent = detectIntent(question);
+  const costPattern = /\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran)\b/i;
+  const programPattern = /\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/i;
+  const schedulePattern = /\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/i;
+  const metadataPattern = /\b(kop\s+surat|tanda\s+tangan|nomor\s+surat|halaman|tanggal|alamat|telepon|fax|faximile|website|www\.|email:|dokumen)\b/i;
+  const legalPattern = /\b(force\s+majeure|perjanjian|kontrak|pasal|ayat|klausul|pihak\s+pertama|pihak\s+kedua|hak\s+dan\s+kewajiban|penyelesaian\s+sengketa)\b/i;
+
+  const filtered = scored.filter((s) => {
+    const chunk = String((s.item && s.item.chunk) || '').trim();
+    if (!chunk) return false;
+    const lower = chunk.toLowerCase();
+    if (metadataPattern.test(lower) || isHeaderFooterChunk(chunk)) return false;
+    if (isLegalDominantChunk(chunk) && intent !== 'GENERAL') return false;
+    if (legalPattern.test(lower) && intent !== 'GENERAL') {
+      if (!costPattern.test(lower) && !programPattern.test(lower) && !schedulePattern.test(lower)) return false;
+    }
+    if (intent === 'COST' && !costPattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
+    if (intent === 'PROGRAM' && !programPattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
+    if (intent === 'SCHEDULE' && !schedulePattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
+    const tokens = tokenizeForRelevanceGuard(question);
+    if (tokens.length >= 3) {
+      const overlap = tokens.filter(tok => lower.includes(tok)).length;
+      if (overlap === 0 && intent !== 'GENERAL') return false;
+    }
+    return true;
+  });
+
+  const nonLowConfidence = filtered.filter(s => !s.item.lowConfidence);
+  if (nonLowConfidence.length > 0) return nonLowConfidence;
+  if (filtered.length > 0) return filtered;
+
+  return scored.filter((s) => {
+    const chunk = String((s.item && s.item.chunk) || '').trim();
+    if (!chunk) return false;
+    const lower = chunk.toLowerCase();
+    return !metadataPattern.test(lower) && !(legalPattern.test(lower) && intent !== 'GENERAL');
+  });
 }
 
 function normalizeChunkForHash(chunk) {
@@ -2339,6 +2822,22 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
       safeText = safeText.slice(0, MAX_INGEST_CHARS);
     }
 
+    const ocrInfo = estimateOcrConfidence(safeText);
+    const cleanedText = cleanDocumentText(safeText);
+    const validation = validateIngestion(cleanedText, chunkText(cleanedText, 900, 150));
+    logger.info({ trainingId, status: validation.status, ...validation, lowOcrConfidence: ocrInfo.lowConfidence }, '[RAG] Ingestion validation');
+    if (!validation.valid) {
+      return {
+        success: false,
+        status: 'rejected',
+        reason: validation.reason,
+        charCount: validation.charCount,
+        wordCount: validation.wordCount,
+        chunkCount: validation.chunkCount,
+        meaningfulChunks: validation.meaningfulChunks
+      };
+    }
+
     const chunkSize = (typeof opts.chunkSize === 'number' && Number.isFinite(opts.chunkSize) && opts.chunkSize > 0)
       ? Math.floor(opts.chunkSize)
       : 900;
@@ -2346,7 +2845,7 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
       ? Math.floor(opts.overlap)
       : 150;
 
-    let chunks = chunkText(safeText, chunkSize, overlap);
+    let chunks = chunkText(cleanedText, chunkSize, overlap);
 
     // Limit number of chunks per training
     if (chunks.length > MAX_INGEST_CHUNKS) {
@@ -2370,6 +2869,10 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
         trainingId,
         chunk,
         chunkHash: h,
+        sectionTitle: extractSectionTitle(chunk),
+        chunkType: tagChunkType(chunk),
+        lowConfidence: ocrInfo.lowConfidence,
+        ocrQualityScore: ocrInfo.ratio,
         embedding,
         source,
         createdAt: new Date().toISOString(),
@@ -2378,6 +2881,34 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
         uploadedById: uploadedById || null
       });
       existingHashes.add(key);
+    }
+
+    const documentSummary = generateDocumentSummary(cleanedText);
+    if (documentSummary) {
+      const summaryText = `Ringkasan dokumen:\n${documentSummary}`;
+      const summaryHash = chunkHash(summaryText);
+      const summaryKey = hashKeyFor(divisionKey, summaryHash);
+      if (!existingHashes.has(summaryKey)) {
+        const embedding = await computeEmbedding(summaryText);
+        const summaryId = crypto.randomUUID();
+        filteredIndex.push({
+          id: summaryId,
+          trainingId,
+          chunk: summaryText,
+          chunkHash: summaryHash,
+          sectionTitle: 'Ringkasan dokumen',
+          chunkType: 'GENERAL',
+          isSummary: true,
+          lowConfidence: ocrInfo.lowConfidence,
+          ocrQualityScore: ocrInfo.ratio,
+          embedding,
+          source,
+          createdAt: new Date().toISOString(),
+          divisionKey: divisionKey || null,
+          filename: filename || null,
+          uploadedById: uploadedById || null
+        });
+      }
     }
 
     saveIndex(filteredIndex);
@@ -3955,7 +4486,7 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   };
 }
 
-async function query(question, topK = 3, options = null) {
+async function query(question, topK = 8, options = null) {
   try {
     const opts = (options && typeof options === 'object') ? options : {};
     const index = loadIndex();
@@ -4136,8 +4667,24 @@ async function query(question, topK = 3, options = null) {
     }
 
     const qEmb = await computeEmbedding(normalizedUserQ || currentUserQ || question);
-    const scored = indexForQuery.map(item => ({ item, score: cosineSimilarity(qEmb, item.embedding) }));
-    scored.sort((a, b) => b.score - a.score);
+    const intent = detectIntent(question);
+    const scored = indexForQuery.map(item => {
+      const semanticScore = cosineSimilarity(qEmb, item.embedding);
+      const compositeScore = computeChunkCompositeScore(item, question, intent, semanticScore);
+      return { item, score: semanticScore, compositeScore };
+    });
+    scored.sort((a, b) => b.compositeScore - a.compositeScore);
+
+    const relevantScored = filterRelevantChunks(question, scored);
+    if (relevantScored.length > 0) {
+      // Keep the retriever order while focusing on relevant document types.
+      const topIds = new Set(relevantScored.slice(0, Math.max(topK, 8)).map(s => s.item.id));
+      const reRanked = scored.filter(s => topIds.has(s.item.id));
+      if (reRanked.length > 0) {
+        scored.length = 0;
+        scored.push(...reRanked);
+      }
+    }
 
     // Confidence score is based on the best cosine similarity from retrieval.
     // Typical range is [-1, 1] (often behaves like [0, 1] for relevant matches).
@@ -4155,7 +4702,7 @@ async function query(question, topK = 3, options = null) {
       : (Number.isFinite(minConfidenceEnv) ? minConfidenceEnv : null);
 
     const minScoreOverride = (typeof opts.minScore === 'number' && Number.isFinite(opts.minScore)) ? opts.minScore : null;
-    let minScore = minScoreOverride !== null ? minScoreOverride : parseFloat(process.env.RAG_MIN_SCORE || '0.3');
+    let minScore = minScoreOverride !== null ? minScoreOverride : parseFloat(process.env.RAG_MIN_SCORE || '0.6');
 
     // Optional strict mode to reduce off-topic answers.
     // - For short/ambiguous questions, require higher similarity.
@@ -4602,12 +5149,9 @@ async function query(question, topK = 3, options = null) {
     }
 
     // Build context dari chunk teratas untuk generative RAG.
-    // Untuk beberapa jenis pertanyaan (misalnya jadwal pendaftaran), kita
-    // perlu mengirim konteks yang lebih lengkap dari seluruh dokumen training.
-    let context = buildExtendedContextForQuestion(question, top);
-    if (!context) {
-      context = top.map(t => `Source (${t.trainingId}):\n${t.chunk}`).join('\n\n---\n\n');
-    }
+    // Dengan ringkasan multi-dokumen, AI dapat menarik jawaban dari beberapa
+    // potongan dokumen dan tetap menjaga grounding pada data training.
+    const context = buildRagAnswerContext(question, top);
 
     // Rule-based extraction untuk beasiswa/prestasi tertentu agar jawaban tidak drift.
     const scholarship = tryStructuredScholarshipAnswer(question, context);
@@ -4630,6 +5174,36 @@ async function query(question, topK = 3, options = null) {
     const questionForAnswer = conversationContext
       ? `Konteks percakapan terbaru:\n${conversationContext}\n\nPertanyaan user saat ini:\n${answerQuestion}`
       : answerQuestion;
+
+    // SMART INFERENCE: assess consistency before rejecting
+    const consistency = assessContextConsistency(top, question);
+    const inference = consistency.isConsistent ? inferConclusion(top, question) : null;
+    const confidenceTier = determineConfidenceTier(null, confidenceScoreTop, top, consistency, question);
+
+    // If confidence is MEDIUM and there is consistency, try inference instead of immediate fallback
+    if ((confidenceTier === 'MEDIUM' || (minConfidenceScore !== null && confidenceScoreTop < minConfidenceScore)) && consistency.isConsistent && inference) {
+      const inferredAnswer = buildInferredAnswer(top, question, 'MEDIUM', inference);
+      if (inferredAnswer) {
+        return {
+          success: true,
+          answer: formatRagAnswer(cleanAnswerLanguage(inferredAnswer), 'rag-inference-medium', 'MEDIUM', question),
+          source: 'rag-inference-medium',
+          contexts: top,
+          confidenceScore: consistency.score,
+          confidenceTier: 'MEDIUM',
+          consistency: consistency,
+          debug: {
+            divisionKey: divisionKey || null,
+            includeGlobal,
+            usedGlobalFallback,
+            minScoreUsed: minScore,
+            topScore: confidenceScoreTop,
+            inference: inference,
+            consistency: consistency
+          }
+        };
+      }
+    }
 
     // Confidence threshold (optional): if the best retrieval match is below the threshold,
     // treat it as "no answer" so upstream can fallback/handover instead of forcing an AI reply.
@@ -4782,7 +5356,9 @@ async function query(question, topK = 3, options = null) {
       answer: finalAnswer,
       source: aiResult.model || 'ai',
       contexts: top,
-      confidenceScore: confidenceScoreTop
+      contextSummary: buildMultiDocSummary(top, question),
+      confidenceScore: confidenceScoreTop,
+      confidenceTier: 'HIGH'
     };
   } catch (err) {
     logger.error({ err: err.message }, '[RAG] Query error');
