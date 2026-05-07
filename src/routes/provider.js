@@ -5905,6 +5905,33 @@ module.exports = function (provider) {
           replyDeadlineTimer = null;
 
           if (outboundStarted || outboundSent || timeoutFired) return;
+
+          // Guard: avoid sending the same timeout/fallback message if the
+          // last bot message in the session already contains the same text.
+          // This prevents duplicate "Tunggu sebentar..." messages when
+          // multiple inbound webhooks race or session state still shows the
+          // fallback message as last outbound.
+          try {
+            const latestSession = await withTimeout(
+              prisma.session.findUnique({ where: { chatId } }),
+              PROVIDER_DB_TIMEOUT_MS,
+              'Session lookup before timeout failed'
+            );
+            const latestData = (latestSession && latestSession.data) ? latestSession.data : {};
+            const lastBot = (typeof getLastBotMessageFromSessionData === 'function')
+              ? getLastBotMessageFromSessionData(latestData)
+              : null;
+            const normLastBot = String(lastBot || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const normFallback = String(timeoutFallbackMessage || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (normLastBot && normFallback && normLastBot === normFallback) {
+              // mark fired so other code knows we decided not to send a fallback
+              timeoutFired = true;
+              return;
+            }
+          } catch (e) {
+            // non-fatal: if session lookup fails, fall back to sending the message
+          }
+
           timeoutFired = true;
           outboundSent = true;
           timeoutSendPromise = sendBotMessageOriginal(chatId, timeoutFallbackMessage);
@@ -9325,6 +9352,37 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           }
 
           // Prefer a direct, contextual offer: classify the question and ask if the user wants the contact.
+          // Before offering the contact menu, try a quick RAG lookup. If RAG can
+          // confidently answer the user's program-related question (e.g. "apakah
+          // di stikom ada program internasional?"), prefer returning that answer
+          // directly instead of showing the non-marketing menu.
+          try {
+            if (isRagEnabled() && (hasActiveTrainingData || allowIndexFallbackNoDb)) {
+              const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              let ragResultOverride = null;
+              try {
+                ragResultOverride = await ragQueryWithEval(chatId, String(text || '').trim(), topK, { answerQuestion: String(text || '').trim(), strict: true });
+              } catch (e) {
+                ragResultOverride = null;
+              }
+              const ragScore = normalizeRagScore(ragResultOverride);
+              const minRagScore = Number.isFinite(parseFloat(process.env.RAG_MIN_SCORE || '0.6')) ? parseFloat(process.env.RAG_MIN_SCORE || '0.6') : 0.6;
+              // Allow a slightly lower threshold for non-marketing program queries
+              // when RAG returns concrete contexts; this prefers an informative
+              // RAG response over a generic contact menu for user convenience.
+              if (ragResultOverride && ragResultOverride.success && ragResultOverride.answer && (ragScore >= minRagScore || (Array.isArray(ragResultOverride.contexts) && ragResultOverride.contexts.length > 0 && ragScore >= 0.45))) {
+                // Return the RAG answer instead of the menu.
+                const unified = (typeof buildUnifiedResponse === 'function')
+                  ? buildUnifiedResponse(null, ragResultOverride.answer, 'text')
+                  : (`Baik, kak.\n\n${String(ragResultOverride.answer || '')}`);
+                await sendBotMessage(chatId, String(unified || '').trim());
+                return res.send({ ok: true, source: 'rag_non_marketing_override', ragUsed: true });
+              }
+            }
+          } catch (e) {
+            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Non-marketing RAG override failed');
+          }
+
           // Persist a short-lived pending flag so the next reply (YA/TIDAK) can be interpreted.
           try {
             const currentState = session ? session.state : 'root';
