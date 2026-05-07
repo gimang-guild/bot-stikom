@@ -702,7 +702,13 @@ module.exports = function (provider) {
               // or explicitly rejected. Avoid merging when RAG produced a HIGH-confidence
               // structured fee answer to prevent cross-document mixing.
               const lowConfidenceTier = ragResult && ragResult.confidenceTier && ['LOW', 'MEDIUM'].includes(String(ragResult.confidenceTier).toUpperCase());
-              const needsDbMerge = ((!extracted || (!extracted.pendaftaran && !extracted.dpp)) && programHint && prisma && prisma.trainingData && typeof prisma.trainingData.findMany === 'function') && (ragResult && (ragResult.source === 'rag-answer-rejected' || lowConfidenceTier));
+              // Do not merge DB training rows when the user's question contains
+              // an explicit suffixed wave token (e.g., "1C", "II B") because
+              // such queries must be rejected when no exact match exists.
+              const shouldAvoidDbMergeForExplicitSuffix = !!explicitWaveWithSuffixInQuestion;
+              const needsDbMerge = ((!extracted || (!extracted.pendaftaran && !extracted.dpp)) && programHint && prisma && prisma.trainingData && typeof prisma.trainingData.findMany === 'function')
+                && (ragResult && (ragResult.source === 'rag-answer-rejected' || lowConfidenceTier))
+                && !shouldAvoidDbMergeForExplicitSuffix;
               if (needsDbMerge) {
                 const qProg = String(programHint || '').trim();
                 // Keep search short to avoid huge scans.
