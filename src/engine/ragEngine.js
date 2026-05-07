@@ -3511,6 +3511,27 @@ function parseFeeStructure(chunks, queryEntities) {
   };
 
   let baseCandidates = parsedCandidates;
+  // If user requested an exact wave (e.g., '1C'), prefer chunks that match the
+  // exact wave label. Only if no exact-wave chunks exist do we fallback to
+  // selecting by waveGroup/year heuristics.
+  if (queryEntities && queryEntities.wave) {
+    try {
+      const qWaveNorm = normalizeWaveLabel(queryEntities.wave);
+      if (qWaveNorm) {
+        const exactWaveMatches = baseCandidates.filter(c => {
+          try {
+            if (!c || !c.wave) return false;
+            const cw = normalizeWaveLabel(c.wave);
+            return cw && String(cw).toUpperCase() === String(qWaveNorm).toUpperCase();
+          } catch (e) { return false; }
+        });
+        if (exactWaveMatches.length > 0) baseCandidates = exactWaveMatches;
+      }
+    } catch (e) {
+      // ignore and continue with general selection
+    }
+  }
+
   if (!queryEntities || !queryEntities.academicYear) {
     const bestYear = Math.max(...baseCandidates.map(c => parseYearKey(c.academicYear)));
     if (bestYear > 0) {
@@ -3668,6 +3689,41 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
   candidates.sort((a, b) => b.totalScore - a.totalScore);
   const topChunks = candidates.slice(0, Math.min(topK || 3, candidates.length)).map(c => c.item);
   const feeStruct = parseFeeStructure(topChunks, queryEntities);
+  // Require trusted sources for deterministic fee answers. If none of the
+  // source chunks pass the source-trust validator, reject to avoid mixing
+  // low-quality OCR or unofficial documents into a deterministic reply.
+  try {
+    const sources = Array.isArray(feeStruct && feeStruct.sourceChunks) ? feeStruct.sourceChunks : topChunks;
+    const anyTrusted = (Array.isArray(sources) ? sources : []).some(s => {
+      try {
+        return validateSourceTrust(s).trusted;
+      } catch (e) {
+        return false;
+      }
+    });
+    if (!anyTrusted) {
+      return {
+        success: true,
+        answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
+        source: 'rag-answer-rejected',
+        contexts: topChunks,
+        confidenceScore: candidates[0] ? candidates[0].totalScore : 0,
+        confidenceTier: 'LOW',
+        debug: { entity: queryEntities, reason: 'no_trusted_source_chunks', matchedChunks: topChunks.map(c => ({ id: c.id, filename: c.filename })) }
+      };
+    }
+  } catch (e) {
+    // If trust check fails unexpectedly, fall back to rejecting the structured answer.
+    return {
+      success: true,
+      answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
+      source: 'rag-answer-rejected',
+      contexts: topChunks,
+      confidenceScore: candidates[0] ? candidates[0].totalScore : 0,
+      confidenceTier: 'LOW',
+      debug: { entity: queryEntities, reason: 'trust_check_error', err: e && e.message }
+    };
+  }
   if (!feeStruct) {
     return {
       success: true,

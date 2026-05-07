@@ -5989,6 +5989,39 @@ module.exports = function (provider) {
     );
     let sessionData = (session && session.data) ? session.data : {};
 
+    // Auto-clear ephemeral pending flags when the incoming message does not
+    // look like a follow-up to the last bot question. This prevents sticky
+    // states where the bot treats unrelated questions as answers to a menu.
+    try {
+      const ephemeralKeys = [
+        'pendingFollowupChoice', 'pendingProgramSelection', 'pendingMenuCost',
+        'pendingFeeBreakdownOffer', 'pendingProgramInfoMenu', 'pendingFeeDetail',
+        'pendingScholarshipChoice', 'pendingTotalCost', 'pendingScheduleWave', 'nonMarketingMenuActive'
+      ];
+      const hasEphemeral = ephemeralKeys.some(k => sessionData && Object.prototype.hasOwnProperty.call(sessionData, k));
+      if (hasEphemeral) {
+        const lastBot = (typeof getLastBotMessageFromSessionData === 'function') ? getLastBotMessageFromSessionData(sessionData) : '';
+        const askedFollowup = lastBotLikelyAskedForFollowup(lastBot);
+        const isFollowup = isLikelyFollowupQuestion(text) && askedFollowup;
+        const explicitProgramInText = extractSpecificProgramHint(text) || extractDualDegreeHint(text) || null;
+
+        if (!isFollowup && !explicitProgramInText) {
+          try {
+            const currentState = session ? session.state : 'root';
+            const clearedData = { ...(sessionData || {}) };
+            for (const k of ephemeralKeys) delete clearedData[k];
+            await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: clearedData }, update: { state: currentState, data: clearedData } });
+            sessionData = clearedData;
+            logger.info({ chatId }, '[Provider] Cleared ephemeral pending flags due to non-followup inbound message');
+          } catch (e) {
+            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to clear ephemeral pending flags');
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] session ephemeral-cleanup failed');
+    }
+
     // If there's an active post-fee followup (post_fee_options) and the user
     // explicitly mentioned a program or dual-degree partner in this message,
     // clear the pending flag so this message is handled as a fresh fee query.
