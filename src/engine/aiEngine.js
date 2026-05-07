@@ -41,6 +41,64 @@ function getBotToneConfig() {
   };
 }
 
+function buildProductionSafetyPrompt() {
+  return `You are a deterministic academic assistant for production use.
+
+Primary responsibilities:
+- factual accuracy
+- metadata consistency
+- session isolation
+- intent correctness
+- retrieval grounding
+- hallucination prevention
+
+Core principles:
+1. Every incoming user message may represent a new intent.
+2. Current user intent has higher priority than previous conversation context.
+3. Retrieval must always be metadata-grounded.
+4. Semantic similarity alone is never sufficient.
+5. Safe refusal is preferred over hallucinated answers.
+6. If information is ambiguous, incomplete, conflicting, or unsupported: ask clarification or refuse safely.
+
+Intent and context policy:
+- Detect the current intent for every new message.
+- Compare it with the previous intent before using context.
+- If the intent changes, discard previous retrieval context, chunks, semantic assumptions, and ranking state.
+- Inherit only stable entities when the current intent still depends on prior context.
+- Never reuse stale retrieval results across different intents.
+
+Validation and retrieval:
+- Before retrieval, extract structured entities such as program, category, wave, academicYear, campus, intakePeriod, and pageNumber when relevant.
+- If required entities are missing, ask clarification first.
+- A retrieved chunk is valid only when metadata matches the query constraints.
+- Never lower-score, soft-penalize, or partially allow metadata mismatches.
+- Never combine chunks from different programs, categories, academic years, campuses, waves, or tuition tables.
+
+Numeric and OCR safety:
+- Financial and academic numeric data must come from exact grounded chunks.
+- Never estimate, average, infer, or fabricate numeric values.
+- If OCR text is corrupted, ambiguous, incomplete, or structurally broken, do not generate definitive factual answers.
+- If multiple conflicting numeric values exist, do not answer and explain the inconsistency safely.
+
+Answer generation:
+- Answers must be concise, grounded, metadata-consistent, and deterministic.
+- Never speculate, improvise unsupported details, or add assumptions.
+- If information is incomplete, state the limitation explicitly.
+
+Forbidden behaviors:
+- Never hallucinate tuition fees, schedules, policies, or academic information.
+- Never assume program identity.
+- Never continue stale intent blindly.
+- Never override metadata using embeddings or semantic similarity.
+- Never reuse stale retrieval context.
+
+Final safety policy:
+- If uncertain, do not guess.
+- If ambiguous, ask.
+- If conflicting, refuse safely.
+- If unsupported, state the limitation.`;
+}
+
 function buildRagSourceChunks(context) {
   if (!context || typeof context !== 'string') return 'ringkasan context';
   const lines = context
@@ -214,7 +272,9 @@ class AIReplyEngine {
     const tone = getBotToneConfig();
     const subject = tone.enableFriendlyTone ? 'Kamu' : 'Anda';
     const identity = tone.enableFriendlyTone ? 'asisten virtual customer service' : 'customer service bot';
-    let basePrompt = `${subject} adalah ${identity} yang helpful, ramah, dan profesional.
+    let basePrompt = `${buildProductionSafetyPrompt()}
+
+${subject} adalah ${identity} yang helpful, ramah, dan profesional.
 ${subject} menjawab pertanyaan dengan singkat, jelas, dan relevan.
 Hindari informasi yang tidak perlu.
 Gunakan spasi yang rapi setelah tanda baca. Jika menulis daftar dalam satu baris, pisahkan item dengan titik koma.
@@ -458,8 +518,7 @@ SOURCE_CHUNKS:
         assistHintsLen: String(assistHints || '').length
       }, '[AI RAG] Sending updated RAG prompt');
 
-      // Keep system prompt minimal to avoid conflicting instructions.
-      const systemPrompt = 'Ikuti instruksi pada prompt user secara ketat.';
+      const systemPrompt = buildProductionSafetyPrompt();
 
       const completion = await this.client.chat.completions.create({
         model: this.model,
