@@ -295,7 +295,7 @@ function deriveProgramAlias(raw) {
 
 function extractProgramNameFromText(raw) {
   const text = String(raw || '');
-  const match = text.match(/(?:program\s+studi|prodi|jurusan|program)\s+([A-Za-z0-9][A-Za-z0-9\s\/&-]{2,80}?)(?=[\n\r\.;,\(]|$)/i);
+  const match = text.match(/(?:program\s+studi|prodi|jurusan|program)\s+([A-Za-z0-9][A-Za-z0-9\s\/&-]*?)(?=\s+(?:TA|Tahun\s+Akademik|Gelombang|Gel|[0-9]{4})|[\n\r\.;,\(]|$)/i);
   if (!match) return null;
   return String(match[1] || '').replace(/\s+/g, ' ').trim();
 }
@@ -307,6 +307,7 @@ function normalizeProgramLabel(raw) {
   const aliasMap = [
     { pattern: /\b(?:sistem\s+komputer|\bsk\b)\b/, alias: 'SK' },
     { pattern: /\b(?:sistem\s+informasi|\bsi\b)\b/, alias: 'SI' },
+    { pattern: /\b(?:teknologi\s+informasi|\bti\b)\b/, alias: 'TI' },
     { pattern: /\b(?:bisnis\s+digital|\bbd\b)\b/, alias: 'BD' },
     { pattern: /\b(?:teknologi\s+rekayasa\s+perangkat\s+lunak|\btrpl\b)\b/, alias: 'TRPL' },
     { pattern: /\b(?:teknologi\s+komputer|\btk\b)\b/, alias: 'TK' },
@@ -319,14 +320,15 @@ function normalizeProgramLabel(raw) {
     if (item.pattern.test(lower)) return item.alias;
   }
 
-  const acronymMatch = value.match(/\b([A-Z]{2,5})\b/);
+  const extractedName = extractProgramNameFromText(value);
+  if (extractedName) return deriveProgramAlias(extractedName);
+
+  const acronymMatch = value.match(/^\s*([A-Za-z]{2,5})\s*$/);
   if (acronymMatch) {
-    const candidate = acronymMatch[1].toUpperCase();
-    if (!/^(PROGRAM|STUDI|PRODI|JURUSAN|BALI|CHINA|MALAYSIA)$/.test(candidate)) return candidate;
+    return acronymMatch[1].toUpperCase();
   }
 
-  const extractedName = extractProgramNameFromText(value) || value;
-  return deriveProgramAlias(extractedName);
+  return null;
 }
 
 function normalizeWaveLabel(raw) {
@@ -348,6 +350,25 @@ function normalizeWaveLabel(raw) {
   }
   if (/\b(khusus|special)\b/.test(text)) return 'KHUSUS';
   return null;
+}
+
+function normalizeWaveGroup(value) {
+  const raw = String(value || '').trim().toUpperCase();
+  if (!raw) return null;
+  if (raw.includes('KHUSUS')) return 'KHUSUS';
+  const m = raw.match(/([1-4])/);
+  if (!m) return raw;
+  return m[1];
+}
+
+function repairOcrNumericNoise(text) {
+  return String(text || '')
+    .replace(/\b[0-9.,olOL]+\b/g, token =>
+      String(token)
+        .replace(/[oO]/g, '0')
+        .replace(/[lI]/g, '1')
+    )
+    .replace(/[^\dRp.,\-A-Za-z ]+/g, ' ');
 }
 
 function normalizePartnerLabel(raw) {
@@ -378,11 +399,18 @@ function validateNumericGrounding(extractedValue, sourceChunks, context = '') {
   const normalizedValue = val.replace(/[^\d]/g, '');
   for (const chunk of sourceChunks) {
     const text = String(chunk && chunk.chunk ? chunk.chunk : '');
+    const repairedText = repairOcrNumericNoise(text);
     const digitsOnly = text.replace(/[^\d]/g, '');
+    const digitsOnlyRepaired = repairedText.replace(/[^\d]/g, '');
     const fname = chunk && chunk.filename ? String(chunk.filename) : '';
     const isOfficialDoc = /(?:PMB|BIAYA|RINCIAN|OFFICIAL|REGULASI|RESMI)/i.test(fname);
-    
-    if (text.includes(val) || (normalizedValue && digitsOnly.includes(normalizedValue))) {
+
+    if (
+      text.includes(val) ||
+      repairedText.includes(val) ||
+      (normalizedValue && digitsOnly.includes(normalizedValue)) ||
+      (normalizedValue && digitsOnlyRepaired.includes(normalizedValue))
+    ) {
       foundIn.push({
         filename: fname,
         isOfficial: isOfficialDoc,
@@ -2688,7 +2716,7 @@ function isHeadingLine(line) {
   if (/^#{1,6}\s*.+/.test(trimmed)) return true;
   if (/^(?:[-=]{3,})$/.test(trimmed)) return true;
   if (/^.+:\s*$/.test(trimmed) && trimmed.length < 80) return true;
-  if (/\b(BIAYA|PROGRAM STUDI|PRODI|JADWAL|GELOMBANG|SYARAT|KONTAK|PENDAFTARAN|DPP|UKT|BEBAS|POTONGAN|DISKON|FORMULIR|PENDAFTARAN)\b/i.test(trimmed)) {
+  if (/\b(BIAYA|PROGRAM STUDI|PRODI|JADWAL|GELOMBANG|SYARAT|KONTAK|PENDAFTARAN|DPP|UKT|BEBAS|POTONGAN|DISKON|FORMULIR|PENDAFTARAN|BEASISWA|DOUBLE DEGREE|INTERNASIONAL|NASIONAL|DNUI|HELP|UTB|CHINA|BALI|MALAYSIA|TAHUN AKADEMIK|HALAMAN|PAGE)\b/i.test(trimmed)) {
     if (/^[A-Z0-9\s\-\/()]{10,}$/.test(trimmed) || trimmed.split(' ').length <= 8) {
       return true;
     }
@@ -2710,11 +2738,22 @@ function splitTextToTopicBlocks(text) {
   const lines = normalized.split('\n');
   const blocks = [];
   let buffer = [];
+  let currentSection = null;
 
   const flushBuffer = () => {
     const chunk = buffer.join('\n').trim();
-    if (chunk) blocks.push(chunk);
+    if (chunk) {
+      const sectionTitle = extractSectionTitle(chunk);
+      blocks.push({
+        content: chunk,
+        section: sectionTitle,
+        entities: extractChunkEntities(chunk),
+        isTable: isTableChunk(chunk),
+        pageNumber: extractPageNumber(chunk)
+      });
+    }
     buffer = [];
+    currentSection = null;
   };
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -2725,9 +2764,18 @@ function splitTextToTopicBlocks(text) {
     }
 
     const heading = isHeadingLine(line);
+    const newSection = heading ? extractSectionTitle(line) : null;
+
     if (heading && buffer.length > 0) {
       flushBuffer();
     }
+
+    // Reset entity context on new section
+    if (newSection && newSection !== currentSection) {
+      if (buffer.length > 0) flushBuffer();
+      currentSection = newSection;
+    }
+
     buffer.push(line);
   }
   flushBuffer();
@@ -2741,8 +2789,29 @@ function extractSectionTitle(chunk) {
   const first = lines[0];
   if (/^#{1,6}\s*(.+)/.test(first)) return first.replace(/^#{1,6}\s*/, '').trim();
   if (/^.+:\s*$/.test(first)) return first.replace(/:\s*$/, '').trim();
-  if (/^[A-Z0-9\s]{10,}$/.test(first) && first.split(' ').length >= 2) return first.trim();
+  if (/^[A-Z0-9\s\-\/()]{10,}$/.test(first) && first.split(' ').length >= 2) return first.trim();
+  if (/\b(PROGRAM STUDI|PRODI|BIAYA|POTONGAN|BEASISWA|DOUBLE DEGREE|JADWAL|GELOMBANG|SYARAT)\b/i.test(first)) return first.trim();
   return null;
+}
+
+function isTableChunk(chunk) {
+  const text = String(chunk || '').trim();
+  if (!text) return false;
+  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+  if (lines.length < 3) return false;
+
+  // Look for tabular patterns: multiple columns, alignment, numbers in rows
+  const hasNumbers = lines.filter(l => /\d/.test(l)).length;
+  const hasSeparators = lines.some(l => /[-|=]{3,}/.test(l) || /\s{2,}/.test(l));
+  const consistentColumns = lines.slice(0, 5).every(l => l.split(/\s{2,}/).length >= 2);
+
+  return hasNumbers > 1 && (hasSeparators || consistentColumns);
+}
+
+function extractPageNumber(chunk) {
+  const text = String(chunk || '').toLowerCase();
+  const match = text.match(/\b(?:page|halaman|p\.?|hal\.?)\s*(\d+)\b/);
+  return match ? parseInt(match[1], 10) : null;
 }
 
 function isLegalDominantChunk(chunk) {
@@ -3114,7 +3183,9 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
   if (blocks.length === 0) return chunks;
 
   for (const block of blocks) {
-    const paras = block.split(/\n\s*\n+/g).map(p => p.trim()).filter(Boolean);
+    // Handle new block structure
+    const content = typeof block === 'string' ? block : block.content;
+    const paras = content.split(/\n\s*\n+/g).map(p => p.trim()).filter(Boolean);
     if (paras.length === 1 && paras[0].length <= size) {
       chunks.push(paras[0]);
       continue;
@@ -3161,10 +3232,12 @@ function normalizeFeeType(raw) {
 
 function extractStructuredEntities(question) {
   const q = String(question || '').toLowerCase();
+  const wave = normalizeWaveLabel(q);
   return {
     intent: detectIntent(q),
     program: normalizeProgramLabel(q),
-    wave: normalizeWaveLabel(q),
+    wave,
+    waveGroup: normalizeWaveGroup(wave),
     academicYear: normalizeAcademicYear(q),
     partner: normalizePartnerLabel(q),
     campus: normalizeCampusEntity(q),
@@ -3175,9 +3248,11 @@ function extractStructuredEntities(question) {
 
 function extractChunkEntities(chunkText) {
   const text = String(chunkText || '').toLowerCase();
+  const extractedWave = normalizeWaveLabel(text);
   return {
     program: normalizeProgramLabel(text),
-    wave: normalizeWaveLabel(text),
+    wave: extractedWave,
+    waveGroup: normalizeWaveGroup(extractedWave),
     academicYear: normalizeAcademicYear(text),
     partner: normalizePartnerLabel(text),
     campus: normalizeCampusEntity(text),
@@ -3205,10 +3280,17 @@ function extractStructuredChunkMetadata(chunkText) {
 
 function getChunkEntities(item) {
   if (!item || typeof item !== 'object') return {};
-  const fromText = extractChunkEntities(item.chunk);
+  // For new block structure, use the entities from the block if available
+  if (item.entities && typeof item.entities === 'object') {
+    return item.entities;
+  }
+  // Fallback to extracting from text
+  const fromText = extractChunkEntities(item.chunk || item.content || item);
+  const wave = item.wave || fromText.wave || null;
   return {
     program: item.program || fromText.program || null,
-    wave: item.wave || fromText.wave || null,
+    wave,
+    waveGroup: normalizeWaveGroup(item.wave || fromText.wave),
     academicYear: item.academicYear || fromText.academicYear || null,
     partner: item.partner || fromText.partner || null,
     campus: item.campus || fromText.campus || null,
@@ -3217,27 +3299,73 @@ function getChunkEntities(item) {
   };
 }
 
-function isExactEntityMismatch(queryEntities, itemEntities) {
+function isGlobalWaveDiscountChunk(chunk) {
+  const text = String(chunk || '').toLowerCase();
+  return (
+    /potongan/.test(text) &&
+    /(dpp|pendaftaran)/.test(text) &&
+    /gelombang/.test(text)
+  );
+}
+
+function canMergeFeeChunks(baseChunk, candidateChunk) {
+  if (!baseChunk || !candidateChunk) return false;
+  if (baseChunk.academicYear && candidateChunk.academicYear && baseChunk.academicYear !== candidateChunk.academicYear) return false;
+  if (baseChunk.partner && candidateChunk.partner && baseChunk.partner !== candidateChunk.partner) return false;
+  if (baseChunk.campus && candidateChunk.campus && baseChunk.campus !== candidateChunk.campus) return false;
+  return true;
+}
+
+function isExactEntityMismatch(queryEntities, itemEntities, chunkText) {
   if (!queryEntities || typeof queryEntities !== 'object') return false;
-  const keys = ['program', 'wave', 'academicYear', 'partner', 'campus'];
-  for (const key of keys) {
-    if (queryEntities[key] && !itemEntities[key]) return true;
-    if (queryEntities[key] && itemEntities[key] && queryEntities[key] !== itemEntities[key]) return true;
+  const isGlobalDiscount = isGlobalWaveDiscountChunk(chunkText);
+
+  if (queryEntities.program && itemEntities.program && queryEntities.program !== itemEntities.program && !isGlobalDiscount) return true;
+
+  if (queryEntities.wave && itemEntities.wave && queryEntities.wave !== itemEntities.wave && !isGlobalDiscount) {
+    const qGroup = normalizeWaveGroup(queryEntities.wave);
+    const cGroup = normalizeWaveGroup(itemEntities.wave);
+    if (!qGroup || !cGroup || qGroup !== cGroup) return true;
   }
+
+  if (queryEntities.waveGroup && itemEntities.waveGroup && queryEntities.waveGroup !== itemEntities.waveGroup && !isGlobalDiscount) return true;
+  if (queryEntities.academicYear && itemEntities.academicYear && queryEntities.academicYear !== itemEntities.academicYear) return true;
+  if (queryEntities.partner && itemEntities.partner && queryEntities.partner !== itemEntities.partner) return true;
+  if (queryEntities.campus && itemEntities.campus && queryEntities.campus !== itemEntities.campus) return true;
+
   return false;
 }
 
 function computeExactEntityMatchScore(queryEntities, itemEntities) {
-  if (!queryEntities || typeof queryEntities !== 'object') return 0;
+  if (!queryEntities || typeof queryEntities !== 'object') return { score: 0, rejected: false };
   let score = 0;
+  const meta = { waveGroupMatched: false };
+
   if (queryEntities.program && queryEntities.program === itemEntities.program) score += 100;
-  if (queryEntities.wave && queryEntities.wave === itemEntities.wave) score += 100;
+  if (queryEntities.wave && queryEntities.wave === itemEntities.wave) {
+    score += 100;
+  } else if (queryEntities.wave && itemEntities.wave) {
+    const qWave = normalizeWaveLabel(queryEntities.wave);
+    const cWave = normalizeWaveLabel(itemEntities.wave);
+    if (qWave && cWave) {
+      const qGroup = normalizeWaveGroup(qWave);
+      const cGroup = normalizeWaveGroup(cWave);
+      if (qGroup && cGroup && qGroup === cGroup) {
+        score += 20;
+        meta.waveGroupMatched = true;
+      } else {
+        return { score: 0, rejected: true, reason: 'wave-group-mismatch' };
+      }
+    }
+  }
+
   if (queryEntities.academicYear && queryEntities.academicYear === itemEntities.academicYear) score += 40;
   if (queryEntities.partner && queryEntities.partner === itemEntities.partner) score += 30;
   if (queryEntities.campus && queryEntities.campus === itemEntities.campus) score += 20;
   if (queryEntities.feeType && queryEntities.feeType === itemEntities.feeType) score += 15;
   if (queryEntities.jalur && queryEntities.jalur === itemEntities.jalur) score += 10;
-  return score;
+
+  return { score, rejected: false, meta };
 }
 
 function normalizeOcrMoneyText(raw) {
@@ -3250,7 +3378,8 @@ function normalizeOcrMoneyText(raw) {
 }
 
 function parseMoneyText(raw) {
-  const normalized = normalizeOcrMoneyText(raw);
+  const repaired = repairOcrNumericNoise(raw);
+  const normalized = normalizeOcrMoneyText(repaired);
   const digits = normalized.replace(/\./g, '');
   if (!/^[0-9]+$/.test(digits)) return null;
   return `Rp ${digits.replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`;
@@ -3271,11 +3400,16 @@ function validateParsedFeeStruct(feeStruct, chunk) {
 function parseFeeStructureFromChunk(item, queryEntities) {
   if (!item || typeof item !== 'object') return null;
   const chunk = String(item.chunk || '');
-  const normalized = chunk.replace(/\r\n/g, '\n');
+  const normalized = repairOcrNumericNoise(chunk.replace(/\r\n/g, '\n'));
   const ent = getChunkEntities(item);
-  if (queryEntities.program && ent.program !== queryEntities.program) return null;
-  if (queryEntities.wave && ent.wave !== queryEntities.wave) return null;
+  const isGlobalDiscount = isGlobalWaveDiscountChunk(chunk);
+
+  if (queryEntities.program && ent.program !== queryEntities.program && !isGlobalDiscount) return null;
+  if (queryEntities.wave && ent.wave !== queryEntities.wave && !isGlobalDiscount) return null;
   if (queryEntities.academicYear && ent.academicYear && ent.academicYear !== queryEntities.academicYear) return null;
+  if (queryEntities.partner && ent.partner && ent.partner !== queryEntities.partner) return null;
+  if (queryEntities.campus && ent.campus && ent.campus !== queryEntities.campus) return null;
+  if (queryEntities.waveGroup && ent.waveGroup && queryEntities.waveGroup !== ent.waveGroup && !isGlobalDiscount) return null;
 
   const findMoney = (pattern) => {
     const re = new RegExp(pattern, 'ig');
@@ -3288,20 +3422,22 @@ function parseFeeStructureFromChunk(item, queryEntities) {
     return null;
   };
 
-  const registrationFee = findMoney('(?:biaya\s+pendaftaran|pendaftaran|registrasi)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
-  const dpp = findMoney('(?:dana\s+pendidikan\s+pokok|dpp)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
-  const dppDiscount = findMoney('(?:potongan\s+dpp|diskon\s+dpp|potongan\s+dana\s+pendidikan\s+pokok)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
-  const registrationDiscount = findMoney('(?:potongan\s+(?:biaya\s+)?pendaftaran|diskon\s+pendaftaran|diskon\s+biaya\s+pendaftaran)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
-  const ukt = findMoney('(?:ukt|spp|uang\s+kuliah\s+tunggal)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
-  const scholarship = findMoney('(?:beasiswa|potongan\s+beasiswa|diskon\s+prestasi|potongan\s+prestasi)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
+  const registrationFee = isGlobalDiscount ? null : findMoney('(?<!\\b(?:potongan|diskon)\\s+)(?:biaya\\s+pendaftaran|pendaftaran|registrasi)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  const dpp = isGlobalDiscount ? null : findMoney('(?<!\\b(?:potongan|diskon)\\s+)(?:dana\\s+pendidikan\\s+pokok|dpp)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  const dppDiscount = findMoney('(?:potongan\\s+dpp|diskon\\s+dpp|potongan\\s+dana\\s+pendidikan\\s+pokok)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  const registrationDiscount = findMoney('(?:potongan\\s+(?:biaya\\s+)?pendaftaran|diskon\\s+pendaftaran|diskon\\s+biaya\\s+pendaftaran)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  const ukt = findMoney('(?:ukt|spp|uang\\s+kuliah\\s+tunggal)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  const scholarship = findMoney('(?:beasiswa|potongan\\s+beasiswa|diskon\\s+prestasi|potongan\\s+prestasi)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
 
   const hasAnyCost = registrationFee || dpp || dppDiscount || registrationDiscount || ukt || scholarship;
   if (!hasAnyCost) return null;
+  if (!isGlobalDiscount && !registrationFee && !dpp && !ukt && !scholarship) return null;
 
   const feeStruct = {
     program: ent.program || null,
     programName: item.programName || null,
     wave: ent.wave || null,
+    waveGroup: ent.waveGroup || null,
     academicYear: ent.academicYear || null,
     partner: ent.partner || null,
     campus: ent.campus || null,
@@ -3313,7 +3449,9 @@ function parseFeeStructureFromChunk(item, queryEntities) {
     registrationDiscount,
     ukt,
     scholarship,
-    rawChunk: chunk
+    isGlobalDiscount,
+    rawChunk: chunk,
+    sourceChunk: item
   };
 
   if (!validateParsedFeeStruct(feeStruct, chunk)) return null;
@@ -3322,25 +3460,72 @@ function parseFeeStructureFromChunk(item, queryEntities) {
 
 function parseFeeStructure(chunks, queryEntities) {
   if (!Array.isArray(chunks) || chunks.length === 0) return null;
-  const candidates = [];
+
+  const parsedCandidates = [];
+  const globalDiscountCandidates = [];
   for (const item of chunks) {
     const parsed = parseFeeStructureFromChunk(item, queryEntities);
-    if (parsed) candidates.push(parsed);
+    if (!parsed) continue;
+    if (parsed.isGlobalDiscount) {
+      globalDiscountCandidates.push(parsed);
+    } else {
+      parsedCandidates.push(parsed);
+    }
   }
-  if (!candidates.length) return null;
+  if (!parsedCandidates.length) return null;
 
-  const latest = candidates
-    .filter(c => c.updatedAt)
-    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0] || candidates[0];
+  const parseYearKey = (year) => {
+    if (!year) return 0;
+    const match = /^(20\d{2})/.exec(String(year));
+    return match ? parseInt(match[1], 10) : 0;
+  };
+
+  let baseCandidates = parsedCandidates;
+  if (!queryEntities || !queryEntities.academicYear) {
+    const bestYear = Math.max(...baseCandidates.map(c => parseYearKey(c.academicYear)));
+    if (bestYear > 0) {
+      baseCandidates = baseCandidates.filter(c => parseYearKey(c.academicYear) === bestYear);
+    }
+  } else {
+    baseCandidates = baseCandidates.filter(c => c.academicYear === queryEntities.academicYear);
+  }
+
+  if (!baseCandidates.length) return null;
+
+  const base = baseCandidates
+    .slice()
+    .sort((a, b) => {
+      const aYear = parseYearKey(a.academicYear);
+      const bYear = parseYearKey(b.academicYear);
+      if (bYear !== aYear) return bYear - aYear;
+      const aDate = new Date(a.updatedAt || 0).getTime();
+      const bDate = new Date(b.updatedAt || 0).getTime();
+      return bDate - aDate;
+    })[0];
+
+  const merged = { ...base, sourceChunks: [base.sourceChunk] };
+  for (const discount of globalDiscountCandidates) {
+    if (!canMergeFeeChunks(base, discount)) continue;
+    if (!base.waveGroup || !discount.waveGroup || base.waveGroup !== discount.waveGroup) continue;
+
+    if (!merged.dppDiscount && discount.dppDiscount) {
+      merged.dppDiscount = discount.dppDiscount;
+      merged.sourceChunks.push(discount.sourceChunk);
+    }
+    if (!merged.registrationDiscount && discount.registrationDiscount) {
+      merged.registrationDiscount = discount.registrationDiscount;
+      merged.sourceChunks.push(discount.sourceChunk);
+    }
+  }
 
   const numericFields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
   const conflicts = numericFields.some(field => {
-    const values = new Set(candidates.map(c => c[field] || '').filter(Boolean));
+    const values = new Set(baseCandidates.map(c => c[field] || '').filter(Boolean));
     return values.size > 1;
   });
   if (conflicts) return null;
 
-  return latest;
+  return merged;
 }
 
 function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
@@ -3348,23 +3533,46 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
   const lines = [];
   const displayProgram = feeStruct.programName ? `${feeStruct.programName}${feeStruct.program ? ` (${feeStruct.program})` : ''}` : (queryEntities.program || feeStruct.program || 'Program Studi');
   const displayWave = queryEntities.wave || feeStruct.wave || 'Gelombang';
+  const displayAcademicYear = feeStruct.academicYear || 'Tahun Akademik tidak tersedia';
+  const displayWaveGroup = feeStruct.waveGroup || normalizeWaveGroup(displayWave);
+
   lines.push(`Program Studi: ${displayProgram}`);
   lines.push(`Gelombang: ${displayWave}`);
+  lines.push(`Tahun Akademik: ${displayAcademicYear}`);
   lines.push('');
-  if (feeStruct.registrationFee) lines.push(`- Biaya pendaftaran: ${feeStruct.registrationFee}`);
-  if (feeStruct.dpp) lines.push(`- DPP: ${feeStruct.dpp}`);
-  if (feeStruct.ukt) lines.push(`- UKT / SPP: ${feeStruct.ukt}`);
-  if (feeStruct.dppDiscount) lines.push(`- Potongan DPP: ${feeStruct.dppDiscount}`);
-  if (feeStruct.registrationDiscount) lines.push(`- Potongan Pendaftaran: ${feeStruct.registrationDiscount}`);
-  if (feeStruct.scholarship) lines.push(`- Beasiswa / potongan: ${feeStruct.scholarship}`);
+  if (feeStruct.registrationFee) lines.push(`Biaya Pendaftaran:\n${feeStruct.registrationFee}`);
+  if (feeStruct.registrationDiscount) {
+    lines.push(`\nPotongan Pendaftaran Gelombang ${displayWaveGroup}:\n${feeStruct.registrationDiscount}`);
+  }
+  if (feeStruct.dpp) lines.push(`\nDPP:\n${feeStruct.dpp}`);
+  if (feeStruct.dppDiscount) {
+    lines.push(`\nPotongan DPP Gelombang ${displayWaveGroup}:\n${feeStruct.dppDiscount}`);
+  }
+  if (feeStruct.ukt) lines.push(`\nUKT:\n${feeStruct.ukt}`);
+  if (feeStruct.scholarship) lines.push(`\nBeasiswa / potongan:\n${feeStruct.scholarship}`);
   lines.push('');
-  if (feeStruct.sourceFile) lines.push(`Sumber: ${feeStruct.sourceFile}`);
-  if (feeStruct.academicYear) lines.push(`Tahun: ${feeStruct.academicYear}`);
+  const sources = new Set();
+  if (feeStruct.sourceFile) sources.add(feeStruct.sourceFile);
+  if (feeStruct.sourceChunk && feeStruct.sourceChunk.filename) sources.add(feeStruct.sourceChunk.filename);
+  if (feeStruct.sourceChunk && feeStruct.sourceChunk.trainingVersion) sources.add(`trainingVersion: ${feeStruct.sourceChunk.trainingVersion}`);
+  if (feeStruct.sourceChunks && Array.isArray(feeStruct.sourceChunks)) {
+    for (const sourceItem of feeStruct.sourceChunks) {
+      if (sourceItem && sourceItem.filename) sources.add(sourceItem.filename);
+      if (sourceItem && sourceItem.trainingVersion) sources.add(`trainingVersion: ${sourceItem.trainingVersion}`);
+    }
+  }
+  if (sources.size > 0) {
+    lines.push('Sumber:');
+    for (const source of Array.from(sources)) {
+      lines.push(`- ${source}`);
+    }
+  }
   return lines.join('\n').trim();
 }
 
 function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, topK, qEmb) {
   if (!queryEntities || queryEntities.intent !== 'COST') return null;
+  const strictCostMode = true;
   const q = String(question || '').toLowerCase();
   if (!/\b(biaya|harga|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|potongan|diskon)\b/.test(q)) return null;
   if (!queryEntities.program && !queryEntities.wave && !queryEntities.partner && !queryEntities.campus) return null;
@@ -3373,16 +3581,49 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
   for (const item of Array.isArray(indexForQuery) ? indexForQuery : []) {
     if (!item || typeof item !== 'object') continue;
     const itemEntities = getChunkEntities(item);
-    if (isExactEntityMismatch(queryEntities, itemEntities)) continue;
-    const exactMatchScore = computeExactEntityMatchScore(queryEntities, itemEntities);
-    if (exactMatchScore <= 0) continue;
+    if (isExactEntityMismatch(queryEntities, itemEntities, item.chunk)) continue;
+    const matchResult = computeExactEntityMatchScore(queryEntities, itemEntities);
+    if (!matchResult || matchResult.rejected || matchResult.score <= 0) continue;
+    const exactMatchScore = matchResult.score;
     const keywordScore = getChunkKeywordScore(item.chunk, question) * 20;
     const semanticScore = qEmb && Array.isArray(item.embedding) ? cosineSimilarity(qEmb, item.embedding) * 10 : 0;
     const totalScore = exactMatchScore + keywordScore + semanticScore;
-    candidates.push({ item, totalScore, exactMatchScore, keywordScore, semanticScore });
+    candidates.push({ item, totalScore, exactMatchScore, keywordScore, semanticScore, meta: matchResult.meta });
   }
 
   if (!candidates.length) {
+    const fallbackChunks = [];
+    for (const item of Array.isArray(indexForQuery) ? indexForQuery : []) {
+      if (!item || typeof item !== 'object') continue;
+      const itemEntities = getChunkEntities(item);
+      if (queryEntities.program && itemEntities.program && queryEntities.program !== itemEntities.program) continue;
+      const chunkText = String(item.chunk || '');
+      if (!/\b(biaya|dpp|ukt|spp|pendaftaran|potongan|diskon|uang\s+kuliah|uang\s+pendaftaran)\b/i.test(chunkText)) continue;
+      const keywordScore = getChunkKeywordScore(chunkText, question) * 20;
+      const semanticScore = qEmb && Array.isArray(item.embedding) ? cosineSimilarity(qEmb, item.embedding) * 10 : 0;
+      let totalScore = keywordScore + semanticScore;
+      if (totalScore <= 0) totalScore = 1;
+      fallbackChunks.push({ item, totalScore, keywordScore, semanticScore });
+    }
+
+    if (fallbackChunks.length) {
+      fallbackChunks.sort((a, b) => b.totalScore - a.totalScore);
+      const topChunks = fallbackChunks.slice(0, Math.min(topK || 3, fallbackChunks.length)).map(c => c.item);
+      return {
+        success: true,
+        answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
+        source: 'rag-answer-rejected',
+        contexts: topChunks,
+        confidenceScore: fallbackChunks[0].totalScore,
+        confidenceTier: 'LOW',
+        debug: {
+          entity: queryEntities,
+          matchedChunks: topChunks.map(c => ({ id: c.id, filename: c.filename, updatedAt: c.updatedAt })),
+          reason: 'cost_evidence_no_exact_candidate'
+        }
+      };
+    }
+
     return {
       success: true,
       answer: 'Data tidak ditemukan pada dokumen resmi untuk kombinasi entitas yang diminta.',
@@ -3400,7 +3641,7 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
   if (!feeStruct) {
     return {
       success: true,
-      answer: 'Data tidak ditemukan pada dokumen resmi. Informasi yang ada tidak konsisten untuk kombinasi entitas tersebut.',
+      answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
       source: 'rag-answer-rejected',
       contexts: topChunks,
       confidenceScore: candidates[0].totalScore,
@@ -3410,16 +3651,26 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
   }
 
   const answer = buildDeterministicFeeAnswer(feeStruct, queryEntities);
-  if (!answer) return null;
+  if (!answer) {
+    return {
+      success: true,
+      answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
+      source: 'rag-answer-rejected',
+      contexts: feeStruct.sourceChunks || topChunks,
+      confidenceScore: candidates[0].totalScore,
+      confidenceTier: 'LOW',
+      debug: { entity: queryEntities, feeStruct, reason: 'build_answer_failed' }
+    };
+  }
 
   return {
     success: true,
     answer,
     source: 'rag-fee-structured',
-    contexts: topChunks,
+    contexts: feeStruct.sourceChunks || topChunks,
     confidenceScore: candidates[0].totalScore,
     confidenceTier: 'HIGH',
-    debug: { entity: queryEntities, feeStruct, topChunks: topChunks.map(c => ({ id: c.id, filename: c.filename, updatedAt: c.updatedAt })) }
+    debug: { entity: queryEntities, feeStruct, topChunks: (feeStruct.sourceChunks || topChunks).map(c => ({ id: c.id, filename: c.filename, updatedAt: c.updatedAt })) }
   };
 }
 

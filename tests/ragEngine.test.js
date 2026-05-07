@@ -68,6 +68,88 @@ describe('ragEngine helpers', () => {
     expect(normalizeWaveLabel('gelombang khusus')).toBe('KHUSUS');
   });
 
+  test('tryStructuredExactCostAnswer merges global wave 1 discounts into SK 1A cost output', () => {
+    const queryEntities = { intent: 'COST', program: 'SK', wave: '1A', waveGroup: '1', academicYear: '2025', campus: 'BALI' };
+    const chunks = [
+      {
+        chunk: 'PROGRAM STUDI SISTEM KOMPUTER TA 2025/2026 Gelombang 1A\nPendaftaran 500.000\nDana Pendidikan Pokok (DPP) 11.000.000',
+        filename: 'PMB_2025_SK.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      },
+      {
+        chunk: 'Potongan Biaya Pendaftaran: Rp 200.000, Jika Mendaftar pada Gelombang 1\nPotongan DPP: Rp 1.000.000, Gelombang 1',
+        filename: 'PMB_2025_GLOBAL_DISCOUNT.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa biaya prodi sk gelombang 1A?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.answer).toContain('Program Studi:');
+    expect(result.answer).toContain('Gelombang: 1A');
+    expect(result.answer).toContain('Potongan Pendaftaran Gelombang 1');
+    expect(result.answer).toContain('Rp 200.000');
+  });
+
+  test('tryStructuredExactCostAnswer repairs OCR noise in numeric fee values', () => {
+    const queryEntities = { intent: 'COST', program: 'SK', wave: '1A', waveGroup: '1', academicYear: '2025', campus: 'BALI' };
+    const chunks = [
+      {
+        chunk: 'PROGRAM STUDI SISTEM KOMPUTER TA 2025/2026 Gelombang 1A\nPendaftaran Rp. l.OOO.OOO Pada Saat Daftar',
+        filename: 'PMB_2025_SK.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa biaya pendaftaran prodi sk gelombang 1A?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.answer).toContain('Rp 1.000.000');
+  });
+
+  test('tryStructuredExactCostAnswer prioritizes latest academic year when year not specified', () => {
+    const queryEntities = { intent: 'COST', program: 'TI', wave: '2C', waveGroup: '2' };
+    const chunks = [
+      {
+        chunk: 'PROGRAM STUDI TEKNOLOGI INFORMASI TA 2024/2025 Gelombang 2C\nPendaftaran 600.000\nDana Pendidikan Pokok (DPP) 10.500.000',
+        filename: 'PMB_2024_TI.pdf',
+        updatedAt: '2024-10-01T00:00:00.000Z',
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      },
+      {
+        chunk: 'PROGRAM STUDI TEKNOLOGI INFORMASI TA 2025/2026 Gelombang 2C\nPendaftaran 650.000\nDana Pendidikan Pokok (DPP) 11.000.000',
+        filename: 'PMB_2025_TI.pdf',
+        updatedAt: '2025-10-01T00:00:00.000Z',
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa biaya prodi ti gelombang 2C?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.answer).toContain('2025');
+    expect(result.answer).toContain('Rp 11.000.000');
+  });
+
+  test('tryStructuredExactCostAnswer rejects inconsistent exact cost queries without reliable fee evidence', () => {
+    const queryEntities = { intent: 'COST', program: 'TI', wave: '2C', waveGroup: '2', academicYear: '2025' };
+    const chunks = [
+      {
+        chunk: 'Potongan Biaya Pendaftaran: Rp 300.000, Gelombang 3',
+        filename: 'PMB_2025_TI_DISCOUNT_WRONG_WAVE.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa biaya prodi ti gelombang 2C?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.answer).toContain('Data biaya tidak dapat dipastikan');
+  });
+
   test('tryStructuredExactCostAnswer rejects explicit exact match cost query when no matching chunk exists', () => {
     const queryEntities = { intent: 'COST', program: 'SI', wave: '2A' };
     const result = tryStructuredExactCostAnswer(
