@@ -2301,8 +2301,10 @@ module.exports = function (provider) {
       extractProgramHint(normalizedPick) ||
       extractProgramHint(trimmed);
 
-    const gel = parseGelombang(trimmed) || 'I';
-    logger.info({ programPick: programPick || null, gel: gel || null, hasIndex: HAS_BUNDLED_RAG_INDEX }, '[Provider] looksLikeMustPayTotalQuestion debug');
+    // parseGelombang returns null if wave has invalid suffix (e.g., "1C", "2A")
+    // Do NOT fallback to 'I' — invalid waves should be rejected and handled by RAG engine
+    const gel = parseGelombang(trimmed);
+    logger.info({ programPick: programPick || null, gel: gel || null, hasIndex: HAS_BUNDLED_RAG_INDEX, invalidWave: gel === null }, '[Provider] looksLikeMustPayTotalQuestion debug');
     if (!programPick || !gel) return null;
     if (/^Program\s+Dual\s+Degree$/i.test(String(programPick).trim())) return null;
 
@@ -4444,25 +4446,42 @@ module.exports = function (provider) {
     if (/\bkhusus\b/.test(t)) return 'Khusus';
 
     // Prefer explicit "gelombang" mentions.
-    const m = /\bgelombang\s*([1-4]|i{1,3}|iv)\s*[a-c]?\b/i.exec(t);
+    // IMPORTANT: Capture suffix (A/B/C) separately to detect invalid wave suffixes like "1C"
+    const m = /\bgelombang\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.exec(t);
     if (m && m[1]) {
-      const v = String(m[1]).toUpperCase();
-      if (v === '1') return 'I';
-      if (v === '2') return 'II';
-      if (v === '3') return 'III';
-      if (v === '4') return 'IV';
-      if (v === 'I' || v === 'II' || v === 'III' || v === 'IV') return v;
+      const base = String(m[1]).toUpperCase();
+      const suffix = m[2] ? String(m[2]).toUpperCase() : null;
+      
+      // REJECT queries with suffix (A/B/C) on explicit wave mentions
+      // Document only has I, II, III, IV without suffix variants (except global discounts)
+      // Examples to REJECT: "1A", "1B", "1C", "gelombang I A", "gelombang 2C"
+      if (suffix) {
+        return null;  // Reject wave with explicit suffix
+      }
+      
+      if (base === '1') return 'I';
+      if (base === '2') return 'II';
+      if (base === '3') return 'III';
+      if (base === '4') return 'IV';
+      if (base === 'I' || base === 'II' || base === 'III' || base === 'IV') return base;
     }
 
     // Also accept bare roman/digit only when user indicates it is a choice.
-    if (/\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*[a-c]?\b/i.test(t)) {
-      const mm = /\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*[a-c]?\b/i.exec(t);
-      const v = mm && mm[2] ? String(mm[2]).toUpperCase() : '';
-      if (v === '1') return 'I';
-      if (v === '2') return 'II';
-      if (v === '3') return 'III';
-      if (v === '4') return 'IV';
-      if (v === 'I' || v === 'II' || v === 'III' || v === 'IV') return v;
+    if (/\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.test(t)) {
+      const mm = /\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.exec(t);
+      const base = mm && mm[2] ? String(mm[2]).toUpperCase() : '';
+      const suffix = mm[3] ? String(mm[3]).toUpperCase() : null;
+      
+      // REJECT queries with suffix (A/B/C)
+      if (suffix) {
+        return null;  // Reject wave with explicit suffix
+      }
+      
+      if (base === '1') return 'I';
+      if (base === '2') return 'II';
+      if (base === '3') return 'III';
+      if (base === '4') return 'IV';
+      if (base === 'I' || base === 'II' || base === 'III' || base === 'IV') return base;
     }
 
     return null;
