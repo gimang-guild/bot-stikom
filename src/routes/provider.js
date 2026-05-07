@@ -584,6 +584,15 @@ module.exports = function (provider) {
 
       let programHintDet = (typeof extractProgramHint === 'function') ? extractProgramHint(qForDet) : null;
       let gelDet = (typeof parseGelombang === 'function') ? parseGelombang(qForDet) : null;
+      // Detect if the user's current question contains an explicit wave token
+      // with a suffix (e.g., "1C", "II B"). If so, and parseGelombang()
+      // returned null, we should NOT fallback to session.pendingTotalCost.
+      const explicitWaveWithSuffixInQuestion = (function (txt) {
+        if (!txt || !txt.trim) return false;
+        const s = String(txt || '');
+        // Matches patterns like: "1C", "1 C", "II B", "gelombang 1C"
+        return /(?:gelombang\s*)?(?:[1-4]|i{1,3}|iv)\s*[a-c]\b/i.test(s) || /\b[1-4][a-c]\b/i.test(s);
+      })(qForDet);
 
       // Fallback: if program/gelombang not explicit in this question, try session hints
       try {
@@ -591,15 +600,19 @@ module.exports = function (provider) {
           programHintDet = sessionData.lastProgramHint;
         }
         if (!gelDet) {
-          const pending = sessionData && sessionData.pendingTotalCost ? sessionData.pendingTotalCost : null;
-          if (pending && pending.gelombang) {
-            const parsed = (typeof parseGelombang === 'function') ? parseGelombang(pending.gelombang) : null;
-            gelDet = parsed || pending.gelombang;
-          } else {
-            const lastBot = (typeof getLastBotMessageFromSessionData === 'function') ? getLastBotMessageFromSessionData(sessionData) : null;
-            if (lastBot) {
-              const parsed = (typeof parseGelombang === 'function') ? parseGelombang(lastBot) : null;
-              if (parsed) gelDet = parsed;
+          // Only fallback to session pending gelombang when the current question
+          // did NOT contain an explicit (but unparsable) suffixed wave token.
+          if (!explicitWaveWithSuffixInQuestion) {
+            const pending = sessionData && sessionData.pendingTotalCost ? sessionData.pendingTotalCost : null;
+            if (pending && pending.gelombang) {
+              const parsed = (typeof parseGelombang === 'function') ? parseGelombang(pending.gelombang) : null;
+              gelDet = parsed || pending.gelombang;
+            } else {
+              const lastBot = (typeof getLastBotMessageFromSessionData === 'function') ? getLastBotMessageFromSessionData(sessionData) : null;
+              if (lastBot) {
+                const parsed = (typeof parseGelombang === 'function') ? parseGelombang(lastBot) : null;
+                if (parsed) gelDet = parsed;
+              }
             }
           }
         }
