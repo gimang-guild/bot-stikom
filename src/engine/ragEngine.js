@@ -3073,7 +3073,7 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
 
 function detectIntent(text) {
   const q = String(text || '').toLowerCase();
-  if (/\b(biaya|mahal|pendaftaran|dpp|ukt|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran|pendidikan)\b/.test(q)) return 'COST';
+  if (/\b(biaya|mahal|dpp|ukt|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|harga)\b/.test(q)) return 'COST';
   if (/\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/.test(q)) return 'PROGRAM';
   if (/\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/.test(q)) return 'SCHEDULE';
   return 'GENERAL';
@@ -5363,7 +5363,17 @@ async function query(question, topK = 8, options = null) {
       logger.warn({ err: e.message }, '[RAG] Program-comparison rule failed');
     }
 
-    
+    if (queryEntities.intent === 'COST') {
+      try {
+        queryEmbedding = await computeEmbedding(queryForRetrieval || normalizedUserQ || currentUserQ || question);
+        const costResult = tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, 3, queryEmbedding);
+        if (costResult && costResult.answer) {
+          return wrapRagResult(cleanAnswerLanguage(costResult.answer), costResult.source || 'rag-fee-structured', costResult.confidenceTier || 'HIGH', question);
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[RAG] Structured exact-cost rule failed');
+      }
+    }
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
     if (!indexForQuery || indexForQuery.length === 0) {
@@ -5376,11 +5386,11 @@ async function query(question, topK = 8, options = null) {
       };
     }
 
-    const qEmb = await computeEmbedding(queryForRetrieval || normalizedUserQ || currentUserQ || question);
+    const qEmb = queryEmbedding || await computeEmbedding(queryForRetrieval || normalizedUserQ || currentUserQ || question);
     const intent = detectIntent(queryForRetrieval || normalizedUserQ); // Intent detection on normalized query
     const scored = indexForQuery.map(item => {
       const semanticScore = cosineSimilarity(qEmb, item.embedding);
-      const compositeScore = computeChunkCompositeScore(item, question, intent, semanticScore);
+      const compositeScore = computeChunkCompositeScore(item, question, intent, semanticScore, queryEntities);
       return { item, score: semanticScore, compositeScore };
     });
     scored.sort((a, b) => b.compositeScore - a.compositeScore);
