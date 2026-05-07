@@ -672,7 +672,8 @@ module.exports = function (provider) {
       // - a scholarship list is always shown, and
       // - when possible, convert an unstructured RAG answer into the
       //   standardized 'rincian biaya' template used elsewhere.
-      if (ragResult && ragResult.success && ragResult.answer) {
+      const skipStructuredPostProcess = ragResult && ['rag-answer-rejected', 'rag-inference-rejected'].includes(ragResult.source);
+      if (!skipStructuredPostProcess && ragResult && ragResult.success && ragResult.answer) {
         const qForCheck = (opts && opts.answerQuestion) ? String(opts.answerQuestion || '').trim() : String(question || '').trim();
         const looksLikeFee = /\b(biaya|rincian|pendaftaran|dpp|ukt|per\s*semester|biaya\s*pendidikan|potongan|diskon|gelombang|total\s+biaya)\b/i.test(qForCheck) || parseFeeDetailChoice(qForCheck);
         if (looksLikeFee) {

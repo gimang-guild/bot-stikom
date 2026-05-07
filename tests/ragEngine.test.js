@@ -33,6 +33,46 @@ describe('ragEngine helpers', () => {
     expect(result).not.toContain('Assistant:');
     expect(result).toContain('Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?');
   });
+
+  test('validateFinalAnswer rejects medium confidence numeric answers', () => {
+    const { validateFinalAnswer } = require('../src/engine/ragEngine');
+    const validation = validateFinalAnswer('Biaya pendaftaran Rp 750.000.', {
+      source: 'rag-inference-medium',
+      confidenceTier: 'MEDIUM',
+      contexts: [{ chunk: 'Biaya pendaftaran: Rp 750.000', filename: 'RINCIAN_BIAYA.pdf' }]
+    }, 'berapa biaya pendaftaran?');
+    expect(validation.valid).toBe(false);
+    expect(validation.reason).toBe('medium_with_numeric');
+  });
+
+  test('validateNumericGrounding accepts explicit numeric values from official documents', () => {
+    const { validateNumericGrounding } = require('../src/engine/ragEngine');
+    const validation = validateNumericGrounding('Rp 1.500.000', [
+      {
+        chunk: 'Biaya pendaftaran: Rp 1.500.000',
+        filename: 'RINCIAN_BIAYA.pdf',
+        ocrQualityScore: 0.95
+      }
+    ]);
+    expect(validation.valid).toBe(true);
+  });
+
+  test('validateFinalAnswer rejects high confidence numeric without explicit source evidence', () => {
+    const { validateFinalAnswer } = require('../src/engine/ragEngine');
+    const validation = validateFinalAnswer('Rp 1.500.000', {
+      source: 'ai',
+      confidenceTier: 'HIGH',
+      contexts: [{ chunk: 'Data biaya tidak tersedia di dokumen ini.', filename: 'README.txt' }]
+    }, 'berapa biaya pendaftaran?');
+    expect(validation.valid).toBe(false);
+    expect(validation.reason).toBe('numeric_not_grounded');
+  });
+
+  test('isSafeForInference blocks numeric/temporal inference questions', () => {
+    const { isSafeForInference } = require('../src/engine/ragEngine');
+    expect(isSafeForInference('berapa biaya pendaftaran?', null, 'MEDIUM')).toBe(false);
+    expect(isSafeForInference('kapan deadline pendaftaran?', null, 'MEDIUM')).toBe(false);
+  });
 });
 
 describe('ragEngine schedule overview guard', () => {
