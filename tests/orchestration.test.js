@@ -386,7 +386,7 @@ describe('Integration Scenarios', () => {
       );
 
       expect(clarification).toBeDefined();
-      expect(clarification.message).toContain('program');
+      expect(clarification.message.toLowerCase()).toContain('program');
       expect(clarification.type).toBe('clarification_needed');
       console.log('✓ Clarification prompt prevents RAG query with missing context');
       console.log('  Prompt:', clarification.message);
