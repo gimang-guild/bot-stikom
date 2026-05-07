@@ -2716,13 +2716,23 @@ function isHeadingLine(line) {
   if (/^#{1,6}\s*.+/.test(trimmed)) return true;
   if (/^(?:[-=]{3,})$/.test(trimmed)) return true;
   if (/^.+:\s*$/.test(trimmed) && trimmed.length < 80) return true;
-  if (/\b(BIAYA|PROGRAM STUDI|PRODI|JADWAL|GELOMBANG|SYARAT|KONTAK|PENDAFTARAN|DPP|UKT|BEBAS|POTONGAN|DISKON|FORMULIR|PENDAFTARAN|BEASISWA|DOUBLE DEGREE|INTERNASIONAL|NASIONAL|DNUI|HELP|UTB|CHINA|BALI|MALAYSIA|TAHUN AKADEMIK|HALAMAN|PAGE)\b/i.test(trimmed)) {
+  if (/\b(BIAYA|PROGRAM STUDI|PRODI|JADWAL|GELOMBANG|SYARAT|KONTAK|PENDAFTARAN|DPP|UKT|BEBAS|POTONGAN|DISKON|FORMULIR|PENDAFTARAN)\b/i.test(trimmed)) {
     if (/^[A-Z0-9\s\-\/()]{10,}$/.test(trimmed) || trimmed.split(' ').length <= 8) {
       return true;
     }
   }
   const allCaps = trimmed.replace(/[^A-Z0-9\s]/g, '');
   if (allCaps.length >= 12 && allCaps === trimmed && trimmed.split(' ').length >= 2) return true;
+  return false;
+}
+
+function isPageBoundaryLine(line) {
+  if (!line || typeof line !== 'string') return false;
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (/^halaman\s*[:\-]?\s*\d+$/i.test(trimmed)) return true;
+  if (/^page\s*[:\-]?\s*\d+$/i.test(trimmed)) return true;
+  if (/^\d+\s*\/\s*\d+$/.test(trimmed) && /halaman|page/i.test(line)) return true;
   return false;
 }
 
@@ -2738,22 +2748,11 @@ function splitTextToTopicBlocks(text) {
   const lines = normalized.split('\n');
   const blocks = [];
   let buffer = [];
-  let currentSection = null;
 
   const flushBuffer = () => {
     const chunk = buffer.join('\n').trim();
-    if (chunk) {
-      const sectionTitle = extractSectionTitle(chunk);
-      blocks.push({
-        content: chunk,
-        section: sectionTitle,
-        entities: extractChunkEntities(chunk),
-        isTable: isTableChunk(chunk),
-        pageNumber: extractPageNumber(chunk)
-      });
-    }
+    if (chunk) blocks.push(chunk);
     buffer = [];
-    currentSection = null;
   };
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -2764,18 +2763,10 @@ function splitTextToTopicBlocks(text) {
     }
 
     const heading = isHeadingLine(line);
-    const newSection = heading ? extractSectionTitle(line) : null;
-
-    if (heading && buffer.length > 0) {
+    const pageBreak = isPageBoundaryLine(line);
+    if ((heading || pageBreak) && buffer.length > 0) {
       flushBuffer();
     }
-
-    // Reset entity context on new section
-    if (newSection && newSection !== currentSection) {
-      if (buffer.length > 0) flushBuffer();
-      currentSection = newSection;
-    }
-
     buffer.push(line);
   }
   flushBuffer();
@@ -2789,29 +2780,25 @@ function extractSectionTitle(chunk) {
   const first = lines[0];
   if (/^#{1,6}\s*(.+)/.test(first)) return first.replace(/^#{1,6}\s*/, '').trim();
   if (/^.+:\s*$/.test(first)) return first.replace(/:\s*$/, '').trim();
-  if (/^[A-Z0-9\s\-\/()]{10,}$/.test(first) && first.split(' ').length >= 2) return first.trim();
-  if (/\b(PROGRAM STUDI|PRODI|BIAYA|POTONGAN|BEASISWA|DOUBLE DEGREE|JADWAL|GELOMBANG|SYARAT)\b/i.test(first)) return first.trim();
+  if (/^[A-Z0-9\s]{10,}$/.test(first) && first.split(' ').length >= 2) return first.trim();
   return null;
 }
 
-function isTableChunk(chunk) {
-  const text = String(chunk || '').trim();
-  if (!text) return false;
-  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-  if (lines.length < 3) return false;
-
-  // Look for tabular patterns: multiple columns, alignment, numbers in rows
-  const hasNumbers = lines.filter(l => /\d/.test(l)).length;
-  const hasSeparators = lines.some(l => /[-|=]{3,}/.test(l) || /\s{2,}/.test(l));
-  const consistentColumns = lines.slice(0, 5).every(l => l.split(/\s{2,}/).length >= 2);
-
-  return hasNumbers > 1 && (hasSeparators || consistentColumns);
+function extractChunkCategory(chunk) {
+  if (!chunk || typeof chunk !== 'string') return null;
+  const text = chunk.toLowerCase();
+  if (/\b(jadwal|gelombang|tanggal|registrasi|pengumuman|test|daftar ulang)\b/.test(text)) return 'SCHEDULE';
+  if (/\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|spp|uang kuliah)\b/.test(text)) return 'COST';
+  if (/\b(program studi|program|prodi|jalur|double degree|international|dnui|help university)\b/.test(text)) return 'PROGRAM';
+  if (/\b(kampus|partner|mitra|lokasi|alamat|telepon)\b/.test(text)) return 'INFO';
+  return null;
 }
 
-function extractPageNumber(chunk) {
-  const text = String(chunk || '').toLowerCase();
-  const match = text.match(/\b(?:page|halaman|p\.?|hal\.?)\s*(\d+)\b/);
-  return match ? parseInt(match[1], 10) : null;
+function extractPageNumberFromText(chunk) {
+  if (!chunk || typeof chunk !== 'string') return null;
+  const match = chunk.match(/(?:halaman|page)\s*[:\-]?\s*(\d+)/i);
+  if (match && match[1]) return parseInt(match[1], 10);
+  return null;
 }
 
 function isLegalDominantChunk(chunk) {
@@ -2903,14 +2890,39 @@ function computeChunkCompositeScore(item, question, intent, semanticScore, query
   const sourceTrust = scoreSourceTrust(item) / 100;
   const trustBoost = Math.max(-0.2, Math.min(0.2, sourceTrust * 0.16));
   const itemEntities = getChunkEntities(item);
-  if (queryEntities && queryEntities.intent === 'COST' && isExactEntityMismatch(queryEntities, itemEntities)) {
+  const itemCategory = String(item.category || '').toUpperCase() || null;
+  const queryCategory = queryEntities && queryEntities.category ? String(queryEntities.category).toUpperCase() : null;
+
+  if (queryEntities && queryEntities.intent === 'COST' && isExactEntityMismatch(queryEntities, itemEntities, item.chunk)) {
     return -999;
   }
-  const entityScore = queryEntities ? computeExactEntityMatchScore(queryEntities, itemEntities) / 100 : 0;
-  const exactBoost = Math.max(0, Math.min(2, entityScore));
+
+  let metadataBoost = 0;
+  if (queryEntities && queryEntities.program && itemEntities.program === queryEntities.program) metadataBoost += 1.2;
+  if (queryEntities && queryEntities.academicYear && itemEntities.academicYear === queryEntities.academicYear) metadataBoost += 0.6;
+  if (queryEntities && queryEntities.wave && itemEntities.wave === queryEntities.wave) metadataBoost += 0.6;
+  else if (queryEntities && queryEntities.wave && itemEntities.wave) {
+    const qGroup = normalizeWaveGroup(queryEntities.wave);
+    const cGroup = normalizeWaveGroup(itemEntities.wave);
+    if (qGroup && cGroup && qGroup === cGroup) metadataBoost += 0.25;
+  }
+  if (queryEntities && queryEntities.partner && itemEntities.partner === queryEntities.partner) metadataBoost += 0.4;
+  if (queryEntities && queryEntities.campus && itemEntities.campus === queryEntities.campus) metadataBoost += 0.3;
+  if (queryEntities && queryEntities.feeType && itemEntities.feeType === queryEntities.feeType) metadataBoost += 0.2;
+  if (queryCategory && itemCategory && queryCategory === itemCategory) metadataBoost += 0.8;
+  if (queryCategory && itemCategory && queryCategory !== itemCategory) return -999;
+
+  if (queryEntities && queryEntities.program && item.sectionTitle && item.sectionTitle.toLowerCase().includes(queryEntities.program.toLowerCase())) {
+    metadataBoost += 0.1;
+  }
+
+  const exactMatch = queryEntities ? computeExactEntityMatchScore(queryEntities, itemEntities) : { score: 0, rejected: false };
+  const exactBoost = exactMatch && !exactMatch.rejected ? Math.max(0, Math.min(2, exactMatch.score / 100)) : 0;
+
   const legalPenalty = isLegalDominantChunk(chunk) ? -0.2 : 0;
   const headerPenalty = isHeaderFooterChunk(chunk) ? -0.25 : 0;
-  const total = semantic * 0.10 + keywordScore * 0.18 + exactBoost + typeScore + trustBoost + legalPenalty + headerPenalty;
+  const lowOcrPenalty = item.lowConfidence ? -0.15 : 0;
+  const total = semantic * 0.10 + keywordScore * 0.18 + exactBoost + metadataBoost + typeScore + trustBoost + legalPenalty + headerPenalty + lowOcrPenalty;
   return Math.max(-1, Math.min(1, total));
 }
 
@@ -3183,9 +3195,7 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
   if (blocks.length === 0) return chunks;
 
   for (const block of blocks) {
-    // Handle new block structure
-    const content = typeof block === 'string' ? block : block.content;
-    const paras = content.split(/\n\s*\n+/g).map(p => p.trim()).filter(Boolean);
+    const paras = block.split(/\n\s*\n+/g).map(p => p.trim()).filter(Boolean);
     if (paras.length === 1 && paras[0].length <= size) {
       chunks.push(paras[0]);
       continue;
@@ -3242,7 +3252,9 @@ function extractStructuredEntities(question) {
     partner: normalizePartnerLabel(q),
     campus: normalizeCampusEntity(q),
     jalur: normalizeJalurEntity(q),
-    feeType: normalizeFeeType(q)
+    feeType: normalizeFeeType(q),
+    category: extractChunkCategory(q),
+    pageNumber: extractPageNumberFromText(q)
   };
 }
 
@@ -3273,6 +3285,9 @@ function extractStructuredChunkMetadata(chunkText) {
   }
   return {
     ...entities,
+    category: extractChunkCategory(chunk),
+    sectionTitle: sectionTitle || null,
+    pageNumber: extractPageNumberFromText(chunk),
     programName: programName || null,
     programAliases: Array.from(programAliases).filter(Boolean)
   };
@@ -3280,12 +3295,7 @@ function extractStructuredChunkMetadata(chunkText) {
 
 function getChunkEntities(item) {
   if (!item || typeof item !== 'object') return {};
-  // For new block structure, use the entities from the block if available
-  if (item.entities && typeof item.entities === 'object') {
-    return item.entities;
-  }
-  // Fallback to extracting from text
-  const fromText = extractChunkEntities(item.chunk || item.content || item);
+  const fromText = extractChunkEntities(item.chunk);
   const wave = item.wave || fromText.wave || null;
   return {
     program: item.program || fromText.program || null,
@@ -3295,7 +3305,9 @@ function getChunkEntities(item) {
     partner: item.partner || fromText.partner || null,
     campus: item.campus || fromText.campus || null,
     jalur: item.jalur || fromText.jalur || null,
-    feeType: item.feeType || fromText.feeType || null
+    feeType: item.feeType || fromText.feeType || null,
+    category: item.category || extractChunkCategory(item.chunk) || null,
+    pageNumber: item.pageNumber || extractPageNumberFromText(item.chunk) || null
   };
 }
 
@@ -3409,6 +3421,7 @@ function parseFeeStructureFromChunk(item, queryEntities) {
   if (queryEntities.academicYear && ent.academicYear && ent.academicYear !== queryEntities.academicYear) return null;
   if (queryEntities.partner && ent.partner && ent.partner !== queryEntities.partner) return null;
   if (queryEntities.campus && ent.campus && ent.campus !== queryEntities.campus) return null;
+  if (queryEntities.pageNumber && ent.pageNumber && Number(queryEntities.pageNumber) !== Number(ent.pageNumber)) return null;
   if (queryEntities.waveGroup && ent.waveGroup && queryEntities.waveGroup !== ent.waveGroup && !isGlobalDiscount) return null;
 
   const findMoney = (pattern) => {
@@ -3722,7 +3735,11 @@ function cleanDocumentText(rawText) {
     if (!trimmed) continue;
     if (metadataPattern.test(trimmed)) continue;
     if (legalPattern.test(trimmed) && !/\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|program|prodi|internasional|jadwal|gelombang)\b/i.test(trimmed)) continue;
-    if (/^\s*page\s*\d+/i.test(trimmed)) continue;
+    const pageMatch = /^\s*(?:page|halaman)\s*[:\.]?\s*(\d+)/i.exec(trimmed);
+    if (pageMatch) {
+      keep.push(`HALAMAN: ${pageMatch[1]}`);
+      continue;
+    }
     keep.push(trimmed);
   }
   return keep.join('\n').replace(/\n{3,}/g, '\n\n').trim();
@@ -3757,13 +3774,14 @@ function validateIngestion(cleanedText, chunks) {
   };
 }
 
-function filterRelevantChunks(question, scored) {
+function filterRelevantChunks(question, scored, queryEntities = null) {
   const intent = detectIntent(question);
   const costPattern = /\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran)\b/i;
   const programPattern = /\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/i;
   const schedulePattern = /\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/i;
   const metadataPattern = /\b(kop\s+surat|tanda\s+tangan|nomor\s+surat|halaman|tanggal|alamat|telepon|fax|faximile|website|www\.|email:|dokumen)\b/i;
   const legalPattern = /\b(force\s+majeure|perjanjian|kontrak|pasal|ayat|klausul|pihak\s+pertama|pihak\s+kedua|hak\s+dan\s+kewajiban|penyelesaian\s+sengketa)\b/i;
+  const categoryFilter = queryEntities && queryEntities.category ? String(queryEntities.category).toUpperCase() : null;
 
   const filtered = scored.filter((s) => {
     const chunk = String((s.item && s.item.chunk) || '').trim();
@@ -3777,6 +3795,8 @@ function filterRelevantChunks(question, scored) {
     if (intent === 'COST' && !costPattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
     if (intent === 'PROGRAM' && !programPattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
     if (intent === 'SCHEDULE' && !schedulePattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
+    if (categoryFilter && s.item.category && String(s.item.category).toUpperCase() !== categoryFilter) return false;
+    if (queryEntities && queryEntities.pageNumber && s.item.pageNumber && Number(queryEntities.pageNumber) !== Number(s.item.pageNumber)) return false;
     const tokens = tokenizeForRelevanceGuard(question);
     if (tokens.length >= 3) {
       const overlap = tokens.filter(tok => lower.includes(tok)).length;
@@ -3951,7 +3971,10 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
         partner: structured.partner || null,
         campus: structured.campus || null,
         jalur: structured.jalur || null,
-        feeType: structured.feeType || null
+        feeType: structured.feeType || null,
+        category: structured.category || null,
+        sectionTitle: structured.sectionTitle || null,
+        pageNumber: structured.pageNumber || null
       });
       existingHashes.add(key);
     }
@@ -5763,7 +5786,7 @@ async function query(question, topK = 8, options = null) {
     scored.sort((a, b) => b.compositeScore - a.compositeScore);
     applyDuplicateChunkPenalty(scored);
 
-    const relevantScored = filterRelevantChunks(question, scored);
+    const relevantScored = filterRelevantChunks(question, scored, queryEntities);
     if (relevantScored.length > 0) {
       // Keep the retriever order while focusing on relevant document types.
       const topIds = new Set(relevantScored.slice(0, Math.max(topK, 8)).map(s => s.item.id));
