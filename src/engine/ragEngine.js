@@ -3525,7 +3525,14 @@ function parseFeeStructure(chunks, queryEntities) {
             return cw && String(cw).toUpperCase() === String(qWaveNorm).toUpperCase();
           } catch (e) { return false; }
         });
-        if (exactWaveMatches.length > 0) baseCandidates = exactWaveMatches;
+        if (exactWaveMatches.length > 0) {
+          baseCandidates = exactWaveMatches;
+        } else {
+          const hasExplicitSuffix = /[a-z]$/i.test(qWaveNorm) || /khusus/i.test(qWaveNorm);
+          if (hasExplicitSuffix) {
+            return null;
+          }
+        }
       }
     } catch (e) {
       // ignore and continue with general selection

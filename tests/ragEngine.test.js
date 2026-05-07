@@ -171,6 +171,23 @@ describe('ragEngine helpers', () => {
     expect(String(result.answer || '').toLowerCase()).toMatch(/tidak ditemukan/);
   });
 
+  test('tryStructuredExactCostAnswer does not fall back to different wave for explicit suffix wave', () => {
+    const queryEntities = { intent: 'COST', program: 'SI', wave: '1C', waveGroup: '1' };
+    const chunks = [
+      {
+        chunk: 'PROGRAM STUDI SISTEM INFORMASI TA 2025/2026 Gelombang Khusus\nPendaftaran 500.000\nDana Pendidikan Pokok (DPP) 14.000.000',
+        filename: 'PMB_2025_SI.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa biaya prodi si gelombang 1C?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.source).toBe('rag-answer-rejected');
+    expect(String(result.answer || '').toLowerCase()).toMatch(/tidak ditemukan|tidak dapat dipastikan/);
+  });
+
   test('validateFinalAnswer rejects high confidence numeric without explicit source evidence', () => {
     const { validateFinalAnswer } = require('../src/engine/ragEngine');
     const validation = validateFinalAnswer('Rp 1.500.000', {
