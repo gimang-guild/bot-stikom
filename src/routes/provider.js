@@ -685,7 +685,11 @@ module.exports = function (provider) {
             // If extraction from RAG answer is incomplete or missing important parts (e.g. pendaftaran/DPP),
             // try to merge values from trainingData rows in the DB that mention the program.
             try {
-              const needsDbMerge = (!extracted || (!extracted.pendaftaran && !extracted.dpp)) && programHint && prisma && prisma.trainingData && typeof prisma.trainingData.findMany === 'function';
+              // Only merge DB training rows when the RAG answer is low/medium confidence
+              // or explicitly rejected. Avoid merging when RAG produced a HIGH-confidence
+              // structured fee answer to prevent cross-document mixing.
+              const lowConfidenceTier = ragResult && ragResult.confidenceTier && ['LOW', 'MEDIUM'].includes(String(ragResult.confidenceTier).toUpperCase());
+              const needsDbMerge = ((!extracted || (!extracted.pendaftaran && !extracted.dpp)) && programHint && prisma && prisma.trainingData && typeof prisma.trainingData.findMany === 'function') && (ragResult && (ragResult.source === 'rag-answer-rejected' || lowConfidenceTier));
               if (needsDbMerge) {
                 const qProg = String(programHint || '').trim();
                 // Keep search short to avoid huge scans.

@@ -1683,8 +1683,21 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
   if (hasSpecificPartner) {
     return null;  // Let RAG index handle the specific query
   }
+  // If the user explicitly asked about 'internasional', only show
+  // programs that are international-class (exclude national-only entries).
+  const onlyInternational = /\binternasional\b|\binternational\b|\bkelas\s+internasional\b|\binternational\s+class\b/i.test(qLower);
 
-  const programs = extractDualDegreeProgramsFromIndex();
+  let programs = extractDualDegreeProgramsFromIndex();
+  if (onlyInternational) {
+    programs = (programs || []).filter(p => /international/i.test(p.line) || p.key === 'dnui' || p.key === 'help');
+    if (!programs || programs.length === 0) {
+      return {
+        answer: 'Maaf, saya belum menemukan program Dual Degree kelas internasional di data PMB saat ini. Mau saya tampilkan semua program Dual Degree yang tersedia?',
+        source: 'rag-dual-degree-none-internasional'
+      };
+    }
+  }
+
   if (!programs || programs.length === 0) {
     // Fallback: user asked definition/what-is — provide a safe generic explanation
     if (/\bapa\s+itu\b|\bapa\b.*\bdual\s*degree\b|\bdefinisi\b.*\bdual\s*degree\b/i.test(qLower)) {
@@ -1702,7 +1715,11 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
   lines.push('');
   for (const p of programs) lines.push(`- ${p.line}`);
   lines.push('');
-  lines.push('Kakak mau info Dual Degree yang mana? Balas: UTB / DNUI / HELP.');
+  if (onlyInternational) {
+    lines.push('Kakak mau info Dual Degree yang mana? Balas: DNUI / HELP.');
+  } else {
+    lines.push('Kakak mau info Dual Degree yang mana? Balas: UTB / DNUI / HELP.');
+  }
 
   return {
     answer: lines.join('\n').trim(),
