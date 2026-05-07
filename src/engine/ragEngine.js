@@ -276,24 +276,78 @@ function normalizeQueryForRetrieval(rawQuery) {
   return q.replace(/\s{2,}/g, ' ').trim();
 }
 
+function deriveProgramAlias(raw) {
+  const candidate = String(raw || '').replace(/[\(\)\[\]\.,]/g, ' ').trim();
+  if (!candidate) return null;
+  const ignored = /^(program|studi|prodi|jurusan|teknik|teknologi|manajemen|ilmu|pendidikan|sistem|informasi|internasional|bisnis|digital|perangkat|lunak|terapan|komputer|multi|media|animasi|desain|grafis|antara|kerja|sama|double|dual|degree|bali|china|dalian)$/i;
+  const words = candidate.split(/\s+/).filter((word) => word && !ignored.test(word));
+  if (words.length === 0) return null;
+  if (words.length === 1) {
+    const token = words[0].replace(/[^A-Za-z0-9]/g, '');
+    if (token.length <= 5) return token.toUpperCase();
+    const initials = token.match(/[A-Z]/g);
+    if (initials && initials.length >= 2) return initials.join('').toUpperCase();
+    return token.slice(0, 4).toUpperCase();
+  }
+  const alias = words.map(w => w[0]).join('').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  return alias.length >= 2 ? alias.slice(0, 5) : null;
+}
+
+function extractProgramNameFromText(raw) {
+  const text = String(raw || '');
+  const match = text.match(/(?:program\s+studi|prodi|jurusan|program)\s+([A-Za-z0-9][A-Za-z0-9\s\/&-]{2,80}?)(?=[\n\r\.;,\(]|$)/i);
+  if (!match) return null;
+  return String(match[1] || '').replace(/\s+/g, ' ').trim();
+}
+
 function normalizeProgramLabel(raw) {
-  const text = String(raw || '').toLowerCase();
-  if (/\b(bd|bisnis\s+digital)\b/.test(text)) return 'BD';
-  if (/\b(si|sistem\s+informasi)\b/.test(text)) return 'SI';
-  if (/\b(ti|teknologi\s+informasi)\b/.test(text)) return 'TI';
-  if (/\b(sk|sistem\s+komputer)\b/.test(text)) return 'SK';
-  return null;
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  const lower = value.toLowerCase();
+  const aliasMap = [
+    { pattern: /\b(?:sistem\s+komputer|\bsk\b)\b/, alias: 'SK' },
+    { pattern: /\b(?:sistem\s+informasi|\bsi\b)\b/, alias: 'SI' },
+    { pattern: /\b(?:bisnis\s+digital|\bbd\b)\b/, alias: 'BD' },
+    { pattern: /\b(?:teknologi\s+rekayasa\s+perangkat\s+lunak|\btrpl\b)\b/, alias: 'TRPL' },
+    { pattern: /\b(?:teknologi\s+komputer|\btk\b)\b/, alias: 'TK' },
+    { pattern: /\b(?:manajemen\s+informatika|\bmi\b)\b/, alias: 'MI' },
+    { pattern: /\b(?:multimedia|\bmm\b)\b/, alias: 'MM' },
+    { pattern: /\b(?:animasi|\ban\b)\b/, alias: 'AN' },
+    { pattern: /\b(?:desain\s+grafis|\bdg\b)\b/, alias: 'DG' }
+  ];
+  for (const item of aliasMap) {
+    if (item.pattern.test(lower)) return item.alias;
+  }
+
+  const acronymMatch = value.match(/\b([A-Z]{2,5})\b/);
+  if (acronymMatch) {
+    const candidate = acronymMatch[1].toUpperCase();
+    if (!/^(PROGRAM|STUDI|PRODI|JURUSAN|BALI|CHINA|MALAYSIA)$/.test(candidate)) return candidate;
+  }
+
+  const extractedName = extractProgramNameFromText(value) || value;
+  return deriveProgramAlias(extractedName);
 }
 
 function normalizeWaveLabel(raw) {
-  const text = String(raw || '').toLowerCase().trim();
-  if (!text) return null;
-  if (/\bkhusus\b/.test(text)) return 'KHUSUS';
-  const match = /(?:gelombang\s*)?(khusus|[ivx]+|[0-9]+)(?:\s*([a-c]))?/i.exec(text);
-  if (!match) return null;
-  const base = match[1] ? String(match[1]).trim().toUpperCase() : null;
-  const suffix = match[2] ? ` ${String(match[2]).trim().toUpperCase()}` : '';
-  return base ? `${base}${suffix}` : null;
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  const text = value.toLowerCase().replace(/gelombang\s*/g, '').trim();
+  const romanMatch = text.match(/\b(i{1,3}|iv|v|vi|vii|viii|ix|x)\b/i);
+  if (romanMatch) {
+    const romanMap = { i: '1', ii: '2', iii: '3', iv: '4', v: '5', vi: '6', vii: '7', viii: '8', ix: '9', x: '10' };
+    const base = romanMap[romanMatch[1].toLowerCase()];
+    const suffixMatch = text.match(/\b([a-zA-Z])\b/);
+    return base ? `${base}${suffixMatch ? suffixMatch[1].toUpperCase() : ''}` : null;
+  }
+  const numericMatch = text.match(/\b([1-9][0-9]?)(?:\s*[-\/]?\s*([a-zA-Z]))?\b/);
+  if (numericMatch) {
+    const base = numericMatch[1];
+    const suffix = numericMatch[2] ? numericMatch[2].toUpperCase() : '';
+    return `${base}${suffix}`;
+  }
+  if (/\b(khusus|special)\b/.test(text)) return 'KHUSUS';
+  return null;
 }
 
 function normalizePartnerLabel(raw) {
@@ -3073,7 +3127,7 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
 
 function detectIntent(text) {
   const q = String(text || '').toLowerCase();
-  if (/\b(biaya|mahal|dpp|ukt|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|harga)\b/.test(q)) return 'COST';
+  if (/\b(berapa\s+biaya|berapa\s+harga|harga|biaya|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|potongan|diskon)\b/.test(q)) return 'COST';
   if (/\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/.test(q)) return 'PROGRAM';
   if (/\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/.test(q)) return 'SCHEDULE';
   return 'GENERAL';
@@ -3132,6 +3186,23 @@ function extractChunkEntities(chunkText) {
   };
 }
 
+function extractStructuredChunkMetadata(chunkText) {
+  const chunk = String(chunkText || '');
+  const entities = extractChunkEntities(chunk);
+  const programName = extractProgramNameFromText(chunk);
+  const programAliases = new Set();
+  if (entities.program) programAliases.add(entities.program);
+  if (programName) {
+    const alias = deriveProgramAlias(programName);
+    if (alias) programAliases.add(alias);
+  }
+  return {
+    ...entities,
+    programName: programName || null,
+    programAliases: Array.from(programAliases).filter(Boolean)
+  };
+}
+
 function getChunkEntities(item) {
   if (!item || typeof item !== 'object') return {};
   const fromText = extractChunkEntities(item.chunk);
@@ -3185,6 +3256,18 @@ function parseMoneyText(raw) {
   return `Rp ${digits.replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`;
 }
 
+function validateParsedFeeStruct(feeStruct, chunk) {
+  if (!feeStruct || !chunk) return false;
+  const numericFields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
+  for (const field of numericFields) {
+    if (feeStruct[field]) {
+      const validation = validateNumericGrounding(feeStruct[field], [{ chunk, filename: 'parsed' }]);
+      if (!validation.valid) return false;
+    }
+  }
+  return true;
+}
+
 function parseFeeStructureFromChunk(item, queryEntities) {
   if (!item || typeof item !== 'object') return null;
   const chunk = String(item.chunk || '');
@@ -3209,12 +3292,15 @@ function parseFeeStructureFromChunk(item, queryEntities) {
   const dpp = findMoney('(?:dana\s+pendidikan\s+pokok|dpp)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
   const dppDiscount = findMoney('(?:potongan\s+dpp|diskon\s+dpp|potongan\s+dana\s+pendidikan\s+pokok)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
   const registrationDiscount = findMoney('(?:potongan\s+(?:biaya\s+)?pendaftaran|diskon\s+pendaftaran|diskon\s+biaya\s+pendaftaran)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
+  const ukt = findMoney('(?:ukt|spp|uang\s+kuliah\s+tunggal)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
+  const scholarship = findMoney('(?:beasiswa|potongan\s+beasiswa|diskon\s+prestasi|potongan\s+prestasi)[^\n]{0,120}?([0-9][0-9\s\.,]{1,40})');
 
-  const hasAnyCost = registrationFee || dpp || dppDiscount || registrationDiscount;
+  const hasAnyCost = registrationFee || dpp || dppDiscount || registrationDiscount || ukt || scholarship;
   if (!hasAnyCost) return null;
 
-  return {
+  const feeStruct = {
     program: ent.program || null,
+    programName: item.programName || null,
     wave: ent.wave || null,
     academicYear: ent.academicYear || null,
     partner: ent.partner || null,
@@ -3225,8 +3311,13 @@ function parseFeeStructureFromChunk(item, queryEntities) {
     dpp,
     dppDiscount,
     registrationDiscount,
+    ukt,
+    scholarship,
     rawChunk: chunk
   };
+
+  if (!validateParsedFeeStruct(feeStruct, chunk)) return null;
+  return feeStruct;
 }
 
 function parseFeeStructure(chunks, queryEntities) {
@@ -3242,16 +3333,12 @@ function parseFeeStructure(chunks, queryEntities) {
     .filter(c => c.updatedAt)
     .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0] || candidates[0];
 
-  const distinctSources = new Set(candidates.map(c => c.sourceFile || '').filter(Boolean));
-  const allSameSource = distinctSources.size <= 1;
-  if (!allSameSource) {
-    const numericFields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount'];
-    const conflicts = numericFields.some(field => {
-      const values = new Set(candidates.map(c => c[field] || '').filter(Boolean));
-      return values.size > 1;
-    });
-    if (conflicts) return null;
-  }
+  const numericFields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
+  const conflicts = numericFields.some(field => {
+    const values = new Set(candidates.map(c => c[field] || '').filter(Boolean));
+    return values.size > 1;
+  });
+  if (conflicts) return null;
 
   return latest;
 }
@@ -3259,14 +3346,17 @@ function parseFeeStructure(chunks, queryEntities) {
 function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
   if (!feeStruct || typeof feeStruct !== 'object') return null;
   const lines = [];
-  const programLabel = queryEntities.program || feeStruct.program || 'program';
-  const waveLabel = queryEntities.wave || feeStruct.wave || 'gelombang';
-  lines.push(`Biaya Program ${programLabel} Gelombang ${waveLabel}:`);
+  const displayProgram = feeStruct.programName ? `${feeStruct.programName}${feeStruct.program ? ` (${feeStruct.program})` : ''}` : (queryEntities.program || feeStruct.program || 'Program Studi');
+  const displayWave = queryEntities.wave || feeStruct.wave || 'Gelombang';
+  lines.push(`Program Studi: ${displayProgram}`);
+  lines.push(`Gelombang: ${displayWave}`);
   lines.push('');
   if (feeStruct.registrationFee) lines.push(`- Biaya pendaftaran: ${feeStruct.registrationFee}`);
   if (feeStruct.dpp) lines.push(`- DPP: ${feeStruct.dpp}`);
+  if (feeStruct.ukt) lines.push(`- UKT / SPP: ${feeStruct.ukt}`);
   if (feeStruct.dppDiscount) lines.push(`- Potongan DPP: ${feeStruct.dppDiscount}`);
   if (feeStruct.registrationDiscount) lines.push(`- Potongan Pendaftaran: ${feeStruct.registrationDiscount}`);
+  if (feeStruct.scholarship) lines.push(`- Beasiswa / potongan: ${feeStruct.scholarship}`);
   lines.push('');
   if (feeStruct.sourceFile) lines.push(`Sumber: ${feeStruct.sourceFile}`);
   if (feeStruct.academicYear) lines.push(`Tahun: ${feeStruct.academicYear}`);
@@ -3275,6 +3365,8 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
 
 function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, topK, qEmb) {
   if (!queryEntities || queryEntities.intent !== 'COST') return null;
+  const q = String(question || '').toLowerCase();
+  if (!/\b(biaya|harga|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|potongan|diskon)\b/.test(q)) return null;
   if (!queryEntities.program && !queryEntities.wave && !queryEntities.partner && !queryEntities.campus) return null;
 
   const candidates = [];
@@ -3290,14 +3382,25 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
     candidates.push({ item, totalScore, exactMatchScore, keywordScore, semanticScore });
   }
 
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    return {
+      success: true,
+      answer: 'Data tidak ditemukan pada dokumen resmi untuk kombinasi entitas yang diminta.',
+      source: 'rag-answer-rejected',
+      contexts: [],
+      confidenceScore: 0.0,
+      confidenceTier: 'LOW',
+      debug: { entity: queryEntities, reason: 'no_exact_entity_candidate' }
+    };
+  }
+
   candidates.sort((a, b) => b.totalScore - a.totalScore);
   const topChunks = candidates.slice(0, Math.min(topK || 3, candidates.length)).map(c => c.item);
   const feeStruct = parseFeeStructure(topChunks, queryEntities);
   if (!feeStruct) {
     return {
       success: true,
-      answer: 'Data tidak ditemukan pada dokumen resmi.',
+      answer: 'Data tidak ditemukan pada dokumen resmi. Informasi yang ada tidak konsisten untuk kombinasi entitas tersebut.',
       source: 'rag-answer-rejected',
       contexts: topChunks,
       confidenceScore: candidates[0].totalScore,
@@ -3499,6 +3602,9 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
     const opts = (options && typeof options === 'object') ? options : {};
     const divisionKey = typeof opts.divisionKey === 'string' ? String(opts.divisionKey).toLowerCase().trim() : null;
     const filename = typeof opts.filename === 'string' ? opts.filename : null;
+    const sourceFile = typeof opts.sourceFile === 'string' ? opts.sourceFile : filename;
+    const fileHash = typeof opts.fileHash === 'string' ? opts.fileHash : null;
+    const trainingVersion = typeof opts.trainingVersion === 'string' ? opts.trainingVersion : null;
     const uploadedById = typeof opts.uploadedById === 'string' ? opts.uploadedById : null;
 
     const index = loadIndex();
@@ -3566,6 +3672,7 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
 
       const embedding = await computeEmbedding(chunk);
       const id = crypto.randomUUID();
+      const structured = extractStructuredChunkMetadata(chunk);
       filteredIndex.push({
         id,
         trainingId,
@@ -3584,7 +3691,16 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
         sourceFile: sourceFile || filename || null,
         fileHash: fileHash || null,
         trainingVersion: trainingVersion || null,
-        uploadedById: uploadedById || null
+        uploadedById: uploadedById || null,
+        program: structured.program || null,
+        programName: structured.programName || null,
+        programAliases: Array.isArray(structured.programAliases) ? structured.programAliases : [],
+        wave: structured.wave || null,
+        academicYear: structured.academicYear || null,
+        partner: structured.partner || null,
+        campus: structured.campus || null,
+        jalur: structured.jalur || null,
+        feeType: structured.feeType || null
       });
       existingHashes.add(key);
     }
@@ -6179,6 +6295,10 @@ module.exports = {
   removeTrainingFromIndex,
   getIndexPath,
   extractHintsFromChunks,
-  getRagStyle
+  getRagStyle,
+  normalizeProgramLabel,
+  normalizeWaveLabel,
+  extractStructuredChunkMetadata,
+  tryStructuredExactCostAnswer
 };
 

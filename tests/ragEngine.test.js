@@ -1,4 +1,4 @@
-const { chunkText, cleanAnswerLanguage, query } = require('../src/engine/ragEngine');
+const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeWaveLabel, tryStructuredExactCostAnswer } = require('../src/engine/ragEngine');
 const fs = require('fs');
 const path = require('path');
 
@@ -55,6 +55,38 @@ describe('ragEngine helpers', () => {
       }
     ]);
     expect(validation.valid).toBe(true);
+  });
+
+  test('normalizeProgramLabel derives canonical alias from full program name', () => {
+    expect(normalizeProgramLabel('Teknologi Rekayasa Perangkat Lunak')).toBe('TRPL');
+    expect(normalizeProgramLabel('Program Studi Sistem Informasi')).toBe('SI');
+  });
+
+  test('normalizeWaveLabel normalizes wave variants to compact canonical forms', () => {
+    expect(normalizeWaveLabel('gelombang 2c')).toBe('2C');
+    expect(normalizeWaveLabel('Gelombang IV A')).toBe('4A');
+    expect(normalizeWaveLabel('gelombang khusus')).toBe('KHUSUS');
+  });
+
+  test('tryStructuredExactCostAnswer rejects explicit exact match cost query when no matching chunk exists', () => {
+    const queryEntities = { intent: 'COST', program: 'SI', wave: '2A' };
+    const result = tryStructuredExactCostAnswer(
+      'berapa biaya pendaftaran prodi si gelombang 2A?',
+      queryEntities,
+      [
+        {
+          chunk: 'Biaya pendaftaran Sistem Komputer Gelombang 2A: Rp 500.000',
+          program: 'SK',
+          wave: '2A',
+          embedding: Array(64).fill(0)
+        }
+      ],
+      3,
+      Array(64).fill(0)
+    );
+    expect(result).toBeTruthy();
+    expect(result.source).toBe('rag-answer-rejected');
+    expect(String(result.answer || '').toLowerCase()).toMatch(/tidak ditemukan/);
   });
 
   test('validateFinalAnswer rejects high confidence numeric without explicit source evidence', () => {
