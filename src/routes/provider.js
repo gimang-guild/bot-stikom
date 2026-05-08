@@ -4455,7 +4455,6 @@ module.exports = function (provider) {
     const m = /\bgelombang\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.exec(t);
     if (m && m[1]) {
       const base = String(m[1]).toUpperCase();
-      // Suffix is captured but IGNORED (not used). Base wave is matched regardless.
       
       if (base === '1') return 'I';
       if (base === '2') return 'II';
@@ -4468,12 +4467,6 @@ module.exports = function (provider) {
     if (/\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.test(t)) {
       const mm = /\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.exec(t);
       const base = mm && mm[2] ? String(mm[2]).toUpperCase() : '';
-      const suffix = mm[3] ? String(mm[3]).toUpperCase() : null;
-      
-      // REJECT queries with suffix (A/B/C)
-      if (suffix) {
-        return null;  // Reject wave with explicit suffix
-      }
       
       if (base === '1') return 'I';
       if (base === '2') return 'II';
