@@ -854,14 +854,89 @@ module.exports = function (provider) {
               const feeBasics = {};
               feeBasics[programKey] = extracted;
 
+              // Prefer parsed tables from extracted content
+              let discountTableToUse = (extracted && extracted._parsedPendaftaranDiscounts) ? extracted._parsedPendaftaranDiscounts : null;
+              let dppScholarTableToUse = (extracted && extracted._parsedDppScholar) ? extracted._parsedDppScholar : null;
+
+              // If the caller requested a specific wave and we don't have parsed
+              // discount tables yet, try a best-effort fallback by scanning the
+              // local backup trainingData.json (same source used by the RAG helper).
+              const waveForFallback = (typeof gelDet !== 'undefined' && gelDet) ? String(gelDet).trim() : null;
+              if (waveForFallback && (!discountTableToUse || !dppScholarTableToUse)) {
+                try {
+                  const backupPath = path.join(__dirname, '..', '..', 'backups', 'backup-20260424-145106', 'trainingData.json');
+                  if (fs.existsSync(backupPath)) {
+                    const backupRaw = String(fs.readFileSync(backupPath, 'utf8') || '');
+                    if (backupRaw) {
+                      const backupJson = JSON.parse(backupRaw);
+                      const rows = Array.isArray(backupJson && backupJson.rows) ? backupJson.rows : [];
+                      const scanText = rows.map(r => String(r && r.content ? r.content : '')).filter(Boolean).join('\n');
+                      if (scanText) {
+                        const regSection = scanText.match(/Potongan\s*Biaya\s*Pendaftaran[\s\S]{0,900}?((?=Beasiswa\s*untuk\s*Dana\s*Pendidikan\s*Pokok)|(?=Khusus\s+Alumni|4\.)|$)/i);
+                        const dppSection = scanText.match(/Beasiswa\s*untuk\s*Dana\s*Pendidikan\s*Pokok[\s\S]{0,900}?((?=Khusus\s+Alumni|4\.)|$)/i);
+                        const regText = regSection ? regSection[0] : '';
+                        const dppText = dppSection ? dppSection[0] : '';
+
+                        const normalizeWaveLocal = (waveText) => {
+                          const w = String(waveText || '').toUpperCase().trim();
+                          if (!w) return null;
+                          if (w.includes('KHUSUS')) return 'Khusus';
+                          const m = /^((?:IV|III|II|I)|[1-9][0-9]?)(?:\s*[A-C])?$/.exec(w);
+                          if (!m) return null;
+                          const token = m[1];
+                          const map = { '1': 'I', '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI', '7': 'VII', '8': 'VIII', '9': 'IX', '10': 'X' };
+                          return map[token] || token;
+                        };
+
+                        const byWaveReg = {};
+                        const byWaveDpp = {};
+
+                        if (regText) {
+                          for (const match of regText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
+                            const waveLabel = normalizeWaveLocal(match[2]);
+                            if (!waveLabel) continue;
+                            const n = parseCompactRupiahNumber(match[1], { min: 1000, max: 50_000_000 });
+                            if (!n) continue;
+                            if (!Object.prototype.hasOwnProperty.call(byWaveReg, waveLabel)) byWaveReg[waveLabel] = n;
+                          }
+                        }
+
+                        if (dppText) {
+                          for (const match of dppText.matchAll(/Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?[\s\S]{0,80}?Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi)) {
+                            const waveLabel = normalizeWaveLocal(match[1]);
+                            if (!waveLabel) continue;
+                            const n = parseCompactRupiahNumber(match[2], { min: 1000, max: 250_000_000 });
+                            if (!n) continue;
+                            if (!Object.prototype.hasOwnProperty.call(byWaveDpp, waveLabel)) byWaveDpp[waveLabel] = n;
+                          }
+
+                          for (const match of dppText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
+                            const waveLabel = normalizeWaveLocal(match[2]);
+                            if (!waveLabel) continue;
+                            const n = parseCompactRupiahNumber(match[1], { min: 1000, max: 250_000_000 });
+                            if (!n) continue;
+                            if (!Object.prototype.hasOwnProperty.call(byWaveDpp, waveLabel)) byWaveDpp[waveLabel] = n;
+                          }
+                        }
+
+                        if (Object.keys(byWaveReg).length > 0 && !discountTableToUse) discountTableToUse = { byWave: byWaveReg };
+                        if (Object.keys(byWaveDpp).length > 0 && !dppScholarTableToUse) dppScholarTableToUse = { byWave: byWaveDpp };
+                      }
+                    }
+                  }
+                } catch (e) {
+                  // ignore fallback failures
+                }
+              }
+
               const structured = buildFastFeeAnswer(
                 programHint || prog || '',
                 'breakdown',
                 feeBasics,
                 {
-                  wave: (typeof gelDet !== 'undefined' && gelDet) ? gelDet : null,
-                  discountTable: extracted && extracted._parsedPendaftaranDiscounts ? extracted._parsedPendaftaranDiscounts : null,
-                  dppScholarTable: extracted && extracted._parsedDppScholar ? extracted._parsedDppScholar : null
+                  wave: waveForFallback,
+                  discountTable: discountTableToUse,
+                  dppScholarTable: dppScholarTableToUse
                 }
               );
               if (structured) {
