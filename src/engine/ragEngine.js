@@ -4158,10 +4158,18 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
   
   logger.info({ question: q }, '[RAG] enrollment discount helper called');
 
-  // Trigger hanya untuk pertanyaan yang jelas tentang potongan biaya
-  // Minimal harus ada kata "potongan" dan konteksnya jelas mengarah ke pendaftaran/gelombang.
-  if (!q.includes('potongan')) return null;
-  const mentionsPendaftaran = q.includes('pendaftaran') || /biaya\s+pendaftaran/i.test(q);
+  // Trigger untuk pertanyaan tentang biaya/potongan pendaftaran dengan gelombang.
+  // TRIGGER CONDITIONS (any of these):
+  // 1. Contains "potongan" (discount)
+  // 2. Contains "biaya" + "gelombang" (cost + wave info)
+  // 3. Contains "daftar" + "gelombang" (registration + wave info)
+  const hasPotongan = q.includes('potongan');
+  const hasBiayaPlusWave = q.includes('biaya') && q.includes('gelombang');
+  const hasDaftarPlusWave = q.includes('daftar') && q.includes('gelombang');
+  
+  if (!hasPotongan && !hasBiayaPlusWave && !hasDaftarPlusWave) return null;
+
+  const mentionsPendaftaran = q.includes('pendaftaran') || q.includes('daftar') || /biaya\s+(pendaftaran|prodi)/i.test(q);
   const mentionsGelombang = q.includes('gelombang');
 
   // Jika user menanyakan beasiswa berbasis ranking/prestasi (tanpa menyebut pendaftaran/gelombang),
@@ -5854,7 +5862,10 @@ async function query(question, topK = 8, options = null) {
                 const lines = [];
                 const requestedWaveMatch = /gelombang\s*([a-z0-9ivx]+)(?:\s*([a-c]))?/i.exec(question || '');
                 let requestedWave = null;
-                if (requestedWaveMatch && requestedWaveMatch[1]) requestedWave = requestedWaveMatch[1].toUpperCase();
+                if (requestedWaveMatch && requestedWaveMatch[1]) {
+                  // NORMALIZE requested wave (e.g., "1A" → "I", "2B" → "II")
+                  requestedWave = normalizeWaveLocal(`${requestedWaveMatch[1]}${requestedWaveMatch[2] || ''}`);
+                }
                 const pushTarget = (label) => {
                   if (regMap.has(label)) lines.push(`- ${regMap.get(label)} jika mendaftar pada ${label === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${label}`}`);
                   if (dppMap.has(label)) lines.push(`- ${dppMap.get(label)} untuk DPP pada ${label === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${label}`}`);
