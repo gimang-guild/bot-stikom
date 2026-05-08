@@ -335,14 +335,14 @@ function normalizeWaveLabel(raw) {
   const value = String(raw || '').trim();
   if (!value) return null;
   const text = value.toLowerCase().replace(/gelombang\s*/g, '').trim();
-  const romanMatch = text.match(/\b(i{1,3}|iv|v|vi|vii|viii|ix|x)\b/i);
+  const romanMatch = text.match(/^(i{1,3}|iv|v|vi|vii|viii|ix|x)(?:\s*([a-c]))?$/i);
   if (romanMatch) {
     const romanMap = { i: '1', ii: '2', iii: '3', iv: '4', v: '5', vi: '6', vii: '7', viii: '8', ix: '9', x: '10' };
     const base = romanMap[romanMatch[1].toLowerCase()];
-    const suffixMatch = text.match(/\b([a-zA-Z])\b/);
-    return base ? `${base}${suffixMatch ? suffixMatch[1].toUpperCase() : ''}` : null;
+    const suffix = romanMatch[2] ? romanMatch[2].toUpperCase() : '';
+    return base ? `${base}${suffix}` : null;
   }
-  const numericMatch = text.match(/\b([1-9][0-9]?)(?:\s*[-\/]?\s*([a-zA-Z]))?\b/);
+  const numericMatch = text.match(/^([1-9][0-9]?)(?:\s*[-\/]?\s*([a-zA-Z]))?$/);
   if (numericMatch) {
     const base = numericMatch[1];
     const suffix = numericMatch[2] ? numericMatch[2].toUpperCase() : '';
@@ -4151,69 +4151,68 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
 }
 
 // Coba jawab secara terstruktur khusus untuk pertanyaan potongan biaya pendaftaran
+function buildEnrollmentDiscountScanText(top) {
+  if (!top || !Array.isArray(top)) return '';
+  const parts = [];
+  for (const item of top) {
+    if (!item || typeof item !== 'object') continue;
+    if (typeof item.chunk === 'string' && item.chunk.trim()) parts.push(item.chunk);
+    if (typeof item.sectionTitle === 'string' && item.sectionTitle.trim()) parts.push(item.sectionTitle);
+    if (typeof item.filename === 'string' && item.filename.trim()) parts.push(item.filename);
+  }
+  return parts.join('\n');
+}
+
 function tryStructuredEnrollmentDiscountAnswer(question, top) {
   if (!question) return null;
-  const q = question.toLowerCase();
-  
+  const q = String(question).toLowerCase();
+
   logger.info({ question: q }, '[RAG] enrollment discount helper called');
 
-  // Trigger untuk pertanyaan tentang biaya/potongan pendaftaran dengan gelombang.
-  // TRIGGER CONDITIONS (any of these):
-  // 1. Contains "potongan" (discount)
-  // 2. Contains "biaya" + "gelombang" (cost + wave info)
-  // 3. Contains "daftar" + "gelombang" (registration + wave info)
   const hasPotongan = q.includes('potongan');
   const hasBiayaPlusWave = q.includes('biaya') && q.includes('gelombang');
   const hasDaftarPlusWave = q.includes('daftar') && q.includes('gelombang');
-  
+
   if (!hasPotongan && !hasBiayaPlusWave && !hasDaftarPlusWave) return null;
 
   const mentionsPendaftaran = q.includes('pendaftaran') || q.includes('daftar') || /biaya\s+(pendaftaran|prodi)/i.test(q);
   const mentionsGelombang = q.includes('gelombang');
 
-  // Jika user menanyakan beasiswa berbasis ranking/prestasi (tanpa menyebut pendaftaran/gelombang),
-  // jangan salah diarahkan ke potongan biaya pendaftaran.
   const scholarshipSignals = /(beasiswa|prestasi|juara|rangking|ranking|peringkat)/i;
   if (scholarshipSignals.test(q) && !mentionsPendaftaran && !mentionsGelombang) return null;
-
-  // Potongan pendaftaran umumnya dibahas per gelombang atau saat daftar.
   if (!mentionsPendaftaran && !mentionsGelombang) return null;
+
   const normalizeRequestedWave = (value) => {
-    const text = String(value || '').toUpperCase().trim();
-    if (!text) return null;
-    if (text.includes('KHUSUS')) return 'Khusus';
-    const romanMap = { '1': 'I', '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI', '7': 'VII', '8': 'VIII', '9': 'IX', '10': 'X' };
-    const numeric = /^([0-9]{1,2})([A-C])?$/.exec(text);
-    if (numeric) return romanMap[numeric[1]] || null;
-    const roman = /^(I|II|III|IV|V|VI|VII|VIII|IX|X)([A-C])?$/.exec(text);
-    if (roman) return roman[1];
-    return null;
+    const normalized = normalizeWaveLabel(String(value || '').trim());
+    if (!normalized) return null;
+    return normalized;
   };
 
   let requestedWave = null;
   let wantAll = false;
   if (q.includes('semua') || q.includes('seluruh') || q.includes('lengkap')) wantAll = true;
   if (!wantAll) {
-    const waveQueryMatch = /gelombang\s*([a-z0-9ivx]+)(?:\s*([a-c]))?/i.exec(question);
+    const waveQueryMatch = /gelombang\s*(khusus|[0-9]{1,2}|[ivx]+)(?:\s*([a-c]))?/i.exec(question);
     if (waveQueryMatch && waveQueryMatch[1]) {
       requestedWave = normalizeRequestedWave(`${waveQueryMatch[1]}${waveQueryMatch[2] || ''}`);
     }
   }
 
-  const backupPath = path.join(__dirname, '..', '..', 'backups', 'backup-20260424-145106', 'trainingData.json');
-  let scanText = '';
-  try {
-    if (fs.existsSync(backupPath)) {
-      const backupRaw = String(fs.readFileSync(backupPath, 'utf8') || '');
-      if (backupRaw) {
-        const backupJson = JSON.parse(backupRaw);
-        const rows = Array.isArray(backupJson && backupJson.rows) ? backupJson.rows : [];
-        const backupText = rows.map(row => String(row && row.content ? row.content : '')).filter(Boolean).join('\n');
-        if (backupText) scanText = backupText;
+  let scanText = buildEnrollmentDiscountScanText(top);
+  if (!scanText) {
+    const backupPath = path.join(__dirname, '..', '..', 'backups', 'backup-20260424-145106', 'trainingData.json');
+    try {
+      if (fs.existsSync(backupPath)) {
+        const backupRaw = String(fs.readFileSync(backupPath, 'utf8') || '');
+        if (backupRaw) {
+          const backupJson = JSON.parse(backupRaw);
+          const rows = Array.isArray(backupJson && backupJson.rows) ? backupJson.rows : [];
+          scanText = rows.map(row => String(row && row.content ? row.content : '')).filter(Boolean).join('\n');
+        }
       }
+    } catch (err) {
+      // ignore backup parsing issues and keep using whatever text we have
     }
-  } catch (err) {
-    // ignore backup parsing issues and keep using whatever text we have
   }
   if (!scanText) return null;
 
@@ -4225,39 +4224,40 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
   const normalizeWave = (waveText) => {
     const upper = String(waveText || '').toUpperCase().trim();
     if (!upper) return null;
-    if (upper.includes('KHUSUS')) return 'Khusus';
-    const base = /^((?:IV|III|II|I)|[1-9][0-9]?)(?:\s*[A-C])?$/.exec(upper);
-    if (!base) return null;
-    const token = base[1];
-    const arabicToRoman = { '1': 'I', '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI', '7': 'VII', '8': 'VIII', '9': 'IX', '10': 'X' };
-    return arabicToRoman[token] || token;
+    if (upper.includes('KHUSUS')) return 'KHUSUS';
+    const romanMatch = /^(I|II|III|IV|V|VI|VII|VIII|IX|X)([A-C])?$/i.exec(upper);
+    if (romanMatch) {
+      const base = normalizeWaveLabel(romanMatch[1]);
+      return base ? `${base}${romanMatch[2] ? romanMatch[2].toUpperCase() : ''}` : null;
+    }
+    const numericMatch = /^([1-9][0-9]?)([A-C])?$/.exec(upper);
+    if (numericMatch) {
+      return `${numericMatch[1]}${numericMatch[2] ? numericMatch[2].toUpperCase() : ''}`;
+    }
+    return null;
   };
 
   const regText = registrationSection ? registrationSection[0] : '';
   const dppText = dppSection ? dppSection[0] : '';
 
   if (regText) {
-    for (const match of regText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
-      const waveLabel = normalizeWave(match[2]);
+    for (const match of regText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+      const waveLabel = normalizeWave(`${match[2] || ''}${match[3] || ''}`);
       if (waveLabel) regMap.set(waveLabel, `Rp ${match[1]}`);
     }
   }
 
   if (dppText) {
-    for (const match of dppText.matchAll(/Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?[\s\S]{0,80}?Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi)) {
-      const waveLabel = normalizeWave(match[1]);
-      if (waveLabel) dppMap.set(waveLabel, `Rp ${match[2]}`);
+    for (const match of dppText.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[\s\S]{0,80}?Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi)) {
+      const waveLabel = normalizeWave(`${match[1] || ''}${match[2] || ''}`);
+      if (waveLabel) dppMap.set(waveLabel, `Rp ${match[3]}`);
     }
-
-    // Dokumen SI menulis DPP sebagai nominal diikuti keterangan gelombang.
-    // Simpan pola balik ini agar Gelombang IV tidak terlewat.
-    for (const match of dppText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
-      const waveLabel = normalizeWave(match[2]);
+    for (const match of dppText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+      const waveLabel = normalizeWave(`${match[2] || ''}${match[3] || ''}`);
       if (waveLabel && !dppMap.has(waveLabel)) dppMap.set(waveLabel, `Rp ${match[1]}`);
     }
   }
 
-  // Fallback window scan if the sections were OCR-split in an unexpected way.
   if (regMap.size === 0 || dppMap.size === 0) {
     const linesSrc = scanText.replace(/\r/g, '').split('\n');
     for (let i = 0; i < linesSrc.length; i++) {
@@ -4266,14 +4266,14 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
       if (!/(rp|potongan|gelombang|pendaftaran|dpp|dana pendidikan pokok|beasiswa)/i.test(window)) continue;
 
       const amountMatches = Array.from(window.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi));
-      const waveMatches = Array.from(window.matchAll(/Gelombang\s*(Khusus|IV|III|II|I)(?:\s*([A-C]))?/gi));
+      const waveMatches = Array.from(window.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi));
       if (amountMatches.length === 0 || waveMatches.length === 0) continue;
 
       const isReg = /pendaftaran|potongan biaya pendaftaran|mendaftar/i.test(window);
       const isDpp = /dpp|dana pendidikan pokok|beasiswa/i.test(window);
 
       for (const waveMatch of waveMatches) {
-        const waveLabel = normalizeWave(waveMatch[1]);
+        const waveLabel = normalizeWave(`${waveMatch[1]}${waveMatch[2] || ''}`);
         const amount = `Rp ${amountMatches[0][1]}`;
         if (isReg && waveLabel && !regMap.has(waveLabel)) regMap.set(waveLabel, amount);
         if (isDpp && waveLabel && !dppMap.has(waveLabel)) dppMap.set(waveLabel, amount);
@@ -4284,18 +4284,43 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
   if (regMap.size === 0 && dppMap.size === 0) return null;
 
   const lines = [];
-  const pushTarget = (label) => {
-    if (regMap.has(label)) lines.push(`- ${regMap.get(label)} jika mendaftar pada ${label === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${label}`}`);
-    if (dppMap.has(label)) lines.push(`- ${dppMap.get(label)} untuk DPP pada ${label === 'Khusus' ? 'Gelombang Khusus' : `Gelombang ${label}`}`);
+  const actualWaveLabels = new Set([...regMap.keys(), ...dppMap.keys()]);
+
+  const displayWaveLabel = (label, requested) => {
+    const canonical = label === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${label}`;
+    if (requested && requested !== label) {
+      const requestedText = requested === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${requested}`;
+      return `${requestedText} (berdasarkan ${canonical})`;
+    }
+    return canonical;
   };
 
+  const resolvedRequestedLabels = [];
   if (requestedWave && !wantAll) {
-    pushTarget(requestedWave);
+    if (actualWaveLabels.has(requestedWave)) {
+      resolvedRequestedLabels.push(requestedWave);
+    } else {
+      const broadRequest = requestedWave.replace(/[A-Z]$/, '');
+      if (broadRequest !== requestedWave && actualWaveLabels.has(broadRequest)) {
+        resolvedRequestedLabels.push(broadRequest);
+      }
+    }
+  }
+
+  const pushTarget = (label, displayWave) => {
+    if (regMap.has(label)) lines.push(`- ${regMap.get(label)} jika mendaftar pada ${displayWaveLabel(label, displayWave)}`);
+    if (dppMap.has(label)) lines.push(`- ${dppMap.get(label)} untuk DPP pada ${displayWaveLabel(label, displayWave)}`);
+  };
+
+  if (requestedWave && resolvedRequestedLabels.length > 0 && !wantAll) {
+    for (const label of resolvedRequestedLabels) {
+      pushTarget(label, requestedWave);
+    }
     if (lines.length === 0) {
-      for (const label of Array.from(new Set([...regMap.keys(), ...dppMap.keys()]))) pushTarget(label);
+      for (const label of Array.from(actualWaveLabels)) pushTarget(label, null);
     }
   } else {
-    for (const label of Array.from(new Set([...regMap.keys(), ...dppMap.keys()]))) pushTarget(label);
+    for (const label of Array.from(actualWaveLabels)) pushTarget(label, null);
   }
 
   if (lines.length === 0) return null;

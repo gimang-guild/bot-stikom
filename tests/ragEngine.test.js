@@ -94,6 +94,13 @@ describe('ragEngine helpers', () => {
     expect(result.answer).toContain('Rp 200.000');
   });
 
+  test('query returns enrollment discount output with requested wave formatting for 1A', async () => {
+    const res = await query('biaya prodi si gelombang 1A?');
+    expect(res && res.success).toBe(true);
+    expect(String(res.answer || '')).toMatch(/Gelombang\s*1A/i);
+    expect(String(res.answer || '')).toMatch(/Rp\s*250\.000/i);
+  });
+
   test('tryStructuredExactCostAnswer repairs OCR noise in numeric fee values', () => {
     const queryEntities = { intent: 'COST', program: 'SK', wave: '1A', waveGroup: '1', academicYear: '2025', campus: 'BALI' };
     const chunks = [
