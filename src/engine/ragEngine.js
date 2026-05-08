@@ -4824,17 +4824,17 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   // in scholarship/ranking contexts (e.g., "semester 1 ranking 1").
   // Also: do NOT treat the bare word "pendaftaran" as a fee trigger, because users often ask
   // "persyaratan pendaftaran" and that must not drift to biaya.
-  const mentionsCostCore = /(biaya|rincian|detail|komponen|lainnya|dpp|per\s*semester|biaya\s*semester|pembayaran|cicil|cicilan|\brp\b|rupiah)/i.test(qLower);
+  const mentionsCostCore = /(biaya|rincian|detail|komponen|lainnya|potongan|diskon|dpp|per\s*semester|biaya\s*semester|pembayaran|cicil|cicilan|\brp\b|rupiah)/i.test(qLower);
   const mentionsRegistrationFee = /(pendaftaran|registrasi)/i.test(qLower) && (mentionsCostCore || /(berapa|nominal|tarif|uang)/i.test(qLower));
   const mentionsRequirements = /(syarat|persyaratan|dokumen|berkas|formulir|lampiran)/i.test(qLower);
   if (mentionsRequirements && !mentionsCostCore) return null;
 
   const asksCost = mentionsCostCore || mentionsRegistrationFee;
   if (!asksCost) return null;
-  if (/(potongan|diskon)/i.test(qLower)) return null;
   if (/(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|tanggal)/i.test(qLower)) return null;
 
   const wantsOtherOnly = /\b(lainnya|selain\s+itu|yang\s+lain)\b/i.test(qLower);
+  const wantsDiscount = /\b(potongan|diskon)\b/i.test(qLower);
 
   // If the user asks specifically about UKT / biaya per semester (and does not ask
   // for rincian/detail/komponen), keep the answer narrowly scoped to the semester fee.
@@ -5635,6 +5635,79 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   const butirM = /Butir\s*1\s*sampai\s*dengan\s*(\d+)\s*dibayar\s*1\s*kali\s*saja\s*pada\s*awal\s*masuk/i.exec(noteText);
   if (butirM && butirM[1]) {
     note = `Catatan: Butir 1 sampai dengan ${butirM[1]} dibayar 1 kali saja pada awal masuk.`;
+  }
+
+  // If user explicitly asked about discounts, produce a template-like breakdown
+  if (wantsDiscount) {
+    const displayProgram = prettyHeader;
+    const displayWaveGroup = (queryEntities && queryEntities.wave) ? normalizeWaveGroup(queryEntities.wave) : null;
+
+    const findAmount = (pred) => {
+      const it = sortedItems.find(x => pred(String(x.label || '').toLowerCase()));
+      return it && it.amount ? it.amount : null;
+    };
+
+    const registrationAmt = findAmount(l => /pendaftaran/.test(l)) || (feeStruct && feeStruct.registrationFee) || null;
+    const registrationDiscount = (feeStruct && feeStruct.registrationDiscount) ? feeStruct.registrationDiscount : null;
+
+    const dppAmt = findAmount(l => /dana pendidikan pokok|dpp/.test(l)) || (feeStruct && feeStruct.dpp) || null;
+    const dppDiscount = (feeStruct && feeStruct.dppDiscount) ? feeStruct.dppDiscount : null;
+
+    // Collect awal masuk items (DPP + jas + kaos + tas + GMTI)
+    const awalTokens = ['dana pendidikan pokok','dpp','jas','almamater','topi','kaos','tas','gmti','gmt'];
+    const awalItems = sortedItems.filter(it => awalTokens.some(t => (it.label || '').toLowerCase().includes(t)));
+
+    const parseIntAmt = (s) => parseMoneyToInt(s || '0');
+    const formatRp = (n) => 'Rp ' + String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+
+    const subtotalAwal = awalItems.reduce((sum, it) => sum + (parseIntAmt(it.amount) || 0), 0);
+    const dppDiscountInt = parseIntAmt(dppDiscount);
+    const totalAwalAfterDiscount = subtotalAwal - (dppDiscountInt || 0);
+
+    const regAmtInt = parseIntAmt(registrationAmt);
+    const regDiscInt = parseIntAmt(registrationDiscount);
+    const regAfter = regAmtInt - (regDiscInt || 0);
+
+    const linesOut = [];
+    linesOut.push('Baik, kak. Terimakasih atas pertanyaannya.');
+    linesOut.push('');
+    linesOut.push(`Untuk program studi ${displayProgram}, rincian biaya sebagai berikut:`);
+    linesOut.push('');
+    // Pendaftaran block
+    linesOut.push('Pendaftaran:');
+    if (registrationAmt) linesOut.push(`* Biaya pendaftaran: ${registrationAmt}`);
+    if (registrationDiscount) linesOut.push(`* Potongan biaya pendaftaran (Gelombang ${displayWaveGroup || 'terkait'}): ${registrationDiscount}`);
+    if (registrationAmt) linesOut.push(`Total biaya pendaftaran (Gelombang ${displayWaveGroup || 'terkait'}): ${formatRp(regAfter)}`);
+    linesOut.push('');
+    // Awal masuk block
+    linesOut.push(`Biaya awal masuk untuk Prodi ${displayProgram}:`);
+    if (dppAmt) linesOut.push(`* DPP: ${dppAmt}`);
+    for (const it of awalItems) {
+      if (!/dana pendidikan pokok|dpp/i.test(it.label)) linesOut.push(`* ${it.label}: Rp ${it.amount}`);
+    }
+    linesOut.push(``);
+    linesOut.push(`Subtotal biaya awal masuk: ${formatRp(subtotalAwal)}`);
+    if (dppDiscount) linesOut.push(`* Potongan biaya DPP (Gelombang ${displayWaveGroup || 'terkait'}): ${dppDiscount}`);
+    linesOut.push(`Total awal masuk setelah potongan (Gelombang ${displayWaveGroup || 'terkait'}): ${formatRp(totalAwalAfterDiscount)}`);
+    linesOut.push('');
+    if (feeStruct && feeStruct.ukt) linesOut.push(`Biaya pendidikan per semester (UKT): ${feeStruct.ukt}`);
+    linesOut.push('');
+    // Scholarship suggestions
+    linesOut.push('Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:');
+    linesOut.push('* Beasiswa KIP');
+    linesOut.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
+    linesOut.push('* Beasiswa Prestasi');
+    linesOut.push('* Beasiswa Yayasan');
+    linesOut.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+    linesOut.push('* Kuliah Sambil Kerja di Luar Negeri');
+    linesOut.push('');
+    linesOut.push('Apakah Kakak ingin dijelaskan tentang?');
+    linesOut.push('* Biaya perkuliahan program studi yang lainnya');
+    linesOut.push('* Salah satu jenis beasiswa');
+    linesOut.push('* Fasilitas yang ada di ITB STIKOM Bali seperti Career Center, Inkubator Bisnis, Hi-Think (Program Persiapan Kerja di Bidang TI di Jepang) dll');
+    linesOut.push('Silahkan diketikkan.');
+
+    return { answer: linesOut.join('\n'), source: 'rag-fee-discount-breakdown' };
   }
 
   const opener = wantsOtherOnly
