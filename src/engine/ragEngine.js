@@ -4812,6 +4812,14 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   const qLower = String(currentQ || '').toLowerCase();
   if (!qLower.trim()) return null;
 
+  // REJECT: queries with explicit suffixed wave tokens (e.g., "1C", "II B", "gelombang 2A")
+  // because documents only have wave I, II, III, IV without suffix variants.
+  // These queries must be rejected, not answered via fee breakdown.
+  const hasExplicitSuffixedWave = /(?:gelombang\s*)?(?:[1-4]|i{1,3}|iv)\s*[a-c]\b/i.test(qLower) || /\b[1-4][a-c]\b/i.test(qLower);
+  if (hasExplicitSuffixedWave) {
+    return null;
+  }
+
   // Guard: users often mention "semester" in the context of ranking/beasiswa.
   // Do not route those messages to fee/cost breakdown.
   if (/(\branking\b|\bperingkat\b|\bjuara\b|\bbeasiswa\b|\bprestasi\b|\brapor\b)/i.test(qLower)) {
