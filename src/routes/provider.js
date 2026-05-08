@@ -2153,7 +2153,7 @@ module.exports = function (provider) {
       if (endM && endM.index > 0) potSection = potSection.slice(0, endM.index);
 
       const byWave = {};
-      const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+      const allowedWaveRe = /^(Khusus|I|II|III|IV|V|VI|VII|I[ABC]|II[ABC]|III[ABC]|IV[ABC])$/;
 
       // expect explicit 'Rp' in bundled corpus to avoid matching stray numbers
       const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
@@ -2164,10 +2164,11 @@ module.exports = function (provider) {
 
         const start = Math.max(0, match.index - 140);
         const ctx = potSection.slice(start, Math.min(potSection.length, match.index + 140));
-        const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx);
+        const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)\s*([A-C])?/i.exec(ctx);
         if (!waveMatch || !waveMatch[1]) continue;
 
         let wave = String(waveMatch[1]).trim();
+        const suffix = waveMatch[2] ? String(waveMatch[2]).trim().toUpperCase() : '';
         if (/khusus/i.test(wave)) {
           wave = 'Khusus';
         } else {
@@ -2177,8 +2178,9 @@ module.exports = function (provider) {
           else if (wave === '3') wave = 'III';
           else if (wave === '4') wave = 'IV';
         }
+        wave = `${wave}${suffix}`;
 
-        if (!allowedWaves.includes(wave)) continue;
+        if (!allowedWaveRe.test(wave)) continue;
         if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
 
         const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 50_000_000 });
@@ -2322,7 +2324,7 @@ module.exports = function (provider) {
           if (stopM && stopM.index > 0) beaSection = beaSection.slice(0, stopM.index);
 
           const byWave = {};
-          const allowedWaves = ['Khusus', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+          const allowedWaveRe = /^(Khusus|I|II|III|IV|V|VI|VII|I[ABC]|II[ABC]|III[ABC]|IV[ABC])$/;
 
           const regex = /Rp\.?\,?\s*([0-9][0-9.\s]{0,30})/gi;
           let match;
@@ -2333,10 +2335,11 @@ module.exports = function (provider) {
             // Search nearby for the wave label.
             const start = Math.max(0, match.index - 140);
             const tail = beaSection.slice(start, Math.min(beaSection.length, match.index + 140));
-            const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(tail);
+            const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)\s*([A-C])?/i.exec(tail);
             if (!waveMatch || !waveMatch[1]) continue;
 
             let wave = String(waveMatch[1]).trim();
+            const suffix = waveMatch[2] ? String(waveMatch[2]).trim().toUpperCase() : '';
             if (/khusus/i.test(wave)) {
               wave = 'Khusus';
             } else {
@@ -2346,8 +2349,9 @@ module.exports = function (provider) {
               else if (wave === '3') wave = 'III';
               else if (wave === '4') wave = 'IV';
             }
+            wave = `${wave}${suffix}`;
 
-            if (!allowedWaves.includes(wave)) continue;
+            if (!allowedWaveRe.test(wave)) continue;
             if (Object.prototype.hasOwnProperty.call(byWave, wave)) continue;
 
             const amt = parseCompactRupiahNumber(amountRaw, { min: 10_000, max: 250_000_000 });
@@ -2474,8 +2478,29 @@ module.exports = function (provider) {
       ? parsedDiscountTable.byWave
       : (extractedDiscountTable && extractedDiscountTable.byWave ? extractedDiscountTable.byWave : null);
 
-    const baseDiscount = byWave && Object.prototype.hasOwnProperty.call(byWave, gel)
-      ? byWave[gel]
+    const findWaveKey = (value, table) => {
+      if (!value || !table || !table.byWave) return null;
+      const raw = String(value).trim().toUpperCase().replace(/\s+/g, '');
+      if (!raw) return null;
+      if (Object.prototype.hasOwnProperty.call(table.byWave, raw)) return raw;
+      if (raw === 'KHUSUS') return 'Khusus';
+      const match = /^([1-9][0-9]?|I|II|III|IV)([A-C])?$/i.exec(raw);
+      if (!match) return null;
+      const base = String(match[1]).toUpperCase();
+      const suffix = match[2] ? match[2].toUpperCase() : '';
+      const digitToRoman = { '1': 'I', '2': 'II', '3': 'III', '4': 'IV' };
+      const romanToDigit = { 'I': '1', 'II': '2', 'III': '3', 'IV': '4' };
+      const normalizedBase = digitToRoman[base] ? digitToRoman[base] : (romanToDigit[base] || base);
+      const candidates = [`${normalizedBase}${suffix}`, `${digitToRoman[normalizedBase] || normalizedBase}${suffix}`, normalizedBase, digitToRoman[normalizedBase] || normalizedBase];
+      for (const key of candidates) {
+        if (key && Object.prototype.hasOwnProperty.call(table.byWave, key)) return key;
+      }
+      return null;
+    };
+
+    const waveKey = gel ? findWaveKey(gel, { byWave }) : null;
+    const baseDiscount = (byWave && waveKey && Object.prototype.hasOwnProperty.call(byWave, waveKey))
+      ? byWave[waveKey]
       : null;
 
     const alumniExtraValue = (parsedDiscountTable && typeof parsedDiscountTable.alumniExtra === 'number' && Number.isFinite(parsedDiscountTable.alumniExtra) && parsedDiscountTable.alumniExtra > 0)
@@ -2487,8 +2512,9 @@ module.exports = function (provider) {
     const alumniExtra = alumniExtraValue;
 
     const dppScholarTable = (table && table._parsedDppScholar) || (discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null);
-    const dppScholar = dppScholarTable && dppScholarTable.byWave && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, gel)
-      ? dppScholarTable.byWave[gel]
+    const dppWaveKey = gel ? findWaveKey(gel, dppScholarTable) : null;
+    const dppScholar = dppScholarTable && dppWaveKey && dppScholarTable.byWave && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, dppWaveKey)
+      ? dppScholarTable.byWave[dppWaveKey]
       : null;
 
     let totalAfter = baseTotal;

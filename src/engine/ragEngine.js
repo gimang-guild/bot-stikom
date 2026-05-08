@@ -334,21 +334,32 @@ function normalizeProgramLabel(raw) {
 function normalizeWaveLabel(raw) {
   const value = String(raw || '').trim();
   if (!value) return null;
-  const text = value.toLowerCase().replace(/gelombang\s*/g, '').trim();
-  const romanMatch = text.match(/^(i{1,3}|iv|v|vi|vii|viii|ix|x)(?:\s*([a-c]))?$/i);
+  const text = value.toLowerCase();
+
+  if (/\b(khusus|special)\b/.test(text)) return 'KHUSUS';
+
+  const wavePattern = /\b(?:gelombang|glmb|glw|gel|wave)\s*([ivx]{1,3}|[0-9]{1,2})(?:\s*[-\/]?\s*([a-zA-Z]))?\b/i;
+  const waveSuffixPattern = /\b([ivx]{1,3}|[0-9]{1,2})(?:\s*[-\/]?\s*([a-zA-Z]))?\s*(?:gelombang|gel|wave)\b/i;
+  const exactPattern = /^([ivx]{1,3}|[0-9]{1,2})(?:\s*[-\/]?\s*([a-zA-Z]))?$/i;
+
+  const match = wavePattern.exec(value) || waveSuffixPattern.exec(value) || exactPattern.exec(value);
+  if (!match) return null;
+
+  const token = String(match[1] || '').toLowerCase();
+  const suffix = match[2] ? match[2].toUpperCase() : '';
+  const romanMatch = token.match(/^(i{1,3}|iv|v|vi|vii|viii|ix|x)$/i);
+
   if (romanMatch) {
     const romanMap = { i: '1', ii: '2', iii: '3', iv: '4', v: '5', vi: '6', vii: '7', viii: '8', ix: '9', x: '10' };
     const base = romanMap[romanMatch[1].toLowerCase()];
-    const suffix = romanMatch[2] ? romanMatch[2].toUpperCase() : '';
     return base ? `${base}${suffix}` : null;
   }
-  const numericMatch = text.match(/^([1-9][0-9]?)(?:\s*[-\/]?\s*([a-zA-Z]))?$/);
+
+  const numericMatch = token.match(/^([1-9][0-9]?)$/);
   if (numericMatch) {
-    const base = numericMatch[1];
-    const suffix = numericMatch[2] ? numericMatch[2].toUpperCase() : '';
-    return `${base}${suffix}`;
+    return `${numericMatch[1]}${suffix}`;
   }
-  if (/\b(khusus|special)\b/.test(text)) return 'KHUSUS';
+
   return null;
 }
 
@@ -3633,24 +3644,6 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
   if (!/\b(biaya|harga|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|potongan|diskon)\b/.test(q)) return null;
   if (!queryEntities.program && !queryEntities.wave && !queryEntities.partner && !queryEntities.campus) return null;
 
-  // Early attempt: use deterministic backup parser for enrollment discounts
-  try {
-    const earlyBackup = tryStructuredEnrollmentDiscountAnswer(question, null);
-    
-    if (earlyBackup && earlyBackup.answer) {
-      return {
-        success: true,
-        answer: earlyBackup.answer,
-        source: earlyBackup.source || 'rag-fee-structured',
-        contexts: Array.isArray(earlyBackup.contexts) ? earlyBackup.contexts : [],
-        confidenceScore: null,
-        confidenceTier: 'HIGH',
-        debug: { reason: 'early_backup_used' }
-      };
-    }
-  } catch (e) {
-    // ignore backup failures and continue with normal exact-cost logic
-  }
 
   const candidates = [];
   for (const item of Array.isArray(indexForQuery) ? indexForQuery : []) {
@@ -3678,6 +3671,11 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
       const semanticScore = qEmb && Array.isArray(item.embedding) ? cosineSimilarity(qEmb, item.embedding) * 10 : 0;
       let totalScore = keywordScore + semanticScore;
       if (totalScore <= 0) totalScore = 1;
+      if (queryEntities.wave && itemEntities.wave) {
+        const qGroup = normalizeWaveGroup(queryEntities.wave);
+        const cGroup = normalizeWaveGroup(itemEntities.wave);
+        if (qGroup && cGroup && qGroup !== cGroup) continue;
+      }
       fallbackChunks.push({ item, totalScore, keywordScore, semanticScore });
     }
 
@@ -3686,8 +3684,7 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
       const topChunks = fallbackChunks.slice(0, Math.min(topK || 3, fallbackChunks.length)).map(c => c.item);
       // Before rejecting, try the deterministic backup parser for enrollment discounts.
       try {
-      
-        const backupStructured = tryStructuredEnrollmentDiscountAnswer(question, top);
+        const backupStructured = tryStructuredEnrollmentDiscountAnswer(question, topChunks);
         if (backupStructured && backupStructured.answer) {
           return {
             success: true,
@@ -3700,7 +3697,24 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
           };
         }
       } catch (e) {
-        // ignore backup helper failures and continue to original rejection
+        // ignore backup helper failures and continue to more conservative fallback
+      }
+
+      try {
+        const backupStructured = tryStructuredEnrollmentDiscountAnswer(question, null);
+        if (backupStructured && backupStructured.answer) {
+          return {
+            success: true,
+            answer: backupStructured.answer,
+            source: backupStructured.source || 'rag-fee-structured',
+            contexts: Array.isArray(backupStructured.contexts) ? backupStructured.contexts : topChunks,
+            confidenceScore: fallbackChunks[0].totalScore,
+            confidenceTier: 'HIGH',
+            debug: { entity: queryEntities, reason: 'used_backup_fallback_no_chunks' }
+          };
+        }
+      } catch (e) {
+        // ignore backup helper failures and continue to reject
       }
 
       return {
@@ -3718,27 +3732,9 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
       };
     }
 
-    // No candidates found: try deterministic backup parser before rejecting.
-    try {
-      const backupStructured = tryStructuredEnrollmentDiscountAnswer(question, null);
-      if (backupStructured && backupStructured.answer) {
-        return {
-          success: true,
-          answer: backupStructured.answer,
-          source: backupStructured.source || 'rag-fee-structured',
-          contexts: Array.isArray(backupStructured.contexts) ? backupStructured.contexts : [],
-          confidenceScore: 0.0,
-          confidenceTier: 'HIGH',
-          debug: { entity: queryEntities, reason: 'used_backup_fallback_no_candidates' }
-        };
-      }
-    } catch (e) {
-      // ignore
-    }
-
     return {
       success: true,
-      answer: 'Data tidak ditemukan pada dokumen resmi untuk kombinasi entitas yang diminta.',
+      answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia. Data tidak ditemukan pada dokumen resmi untuk kombinasi entitas yang diminta.',
       source: 'rag-answer-rejected',
       contexts: [],
       confidenceScore: 0.0,
