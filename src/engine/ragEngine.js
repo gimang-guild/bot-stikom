@@ -3635,7 +3635,7 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
 
   // Early attempt: use deterministic backup parser for enrollment discounts
   try {
-    const earlyBackup = tryStructuredEnrollmentDiscountAnswer(question, top);
+    const earlyBackup = tryStructuredEnrollmentDiscountAnswer(question, null);
     
     if (earlyBackup && earlyBackup.answer) {
       return {
@@ -3720,8 +3720,7 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
 
     // No candidates found: try deterministic backup parser before rejecting.
     try {
-      
-      const backupStructured = tryStructuredEnrollmentDiscountAnswer(question, top);
+      const backupStructured = tryStructuredEnrollmentDiscountAnswer(question, null);
       if (backupStructured && backupStructured.answer) {
         return {
           success: true,
@@ -5940,13 +5939,19 @@ async function query(question, topK = 8, options = null) {
 
     // Deterministic rule: fee breakdown for UTB/DNUI/HELP should not depend on retrieval.
     // This prevents "Tidak ada jawaban" when strict/coverage guards reject the retrieved top-K.
-    try {
-      const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null, opts);
-      if (feeBreakdownEarly && feeBreakdownEarly.answer) {
-        return wrapRagResult(cleanAnswerLanguage(feeBreakdownEarly.answer), feeBreakdownEarly.source, 'HIGH', question);
+    // SKIP this early rule if user is asking specifically about fee for a specific gelombang.
+    // If they say "biaya prodi si gelombang 1A", let the discount extractor handle it instead.
+    const feeBreakdownQCheck = String(queryForRetrieval || normalizedUserQ || currentUserQ || question || '').toLowerCase();
+    const asksAboutSpecificGelombangFee = feeBreakdownQCheck.includes('biaya') && feeBreakdownQCheck.includes('gelombang');
+    if (!asksAboutSpecificGelombangFee) {
+      try {
+        const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null, opts);
+        if (feeBreakdownEarly && feeBreakdownEarly.answer) {
+          return wrapRagResult(cleanAnswerLanguage(feeBreakdownEarly.answer), feeBreakdownEarly.source, 'HIGH', question);
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[RAG] Fee-breakdown early rule failed');
       }
-    } catch (e) {
-      logger.warn({ err: e.message }, '[RAG] Fee-breakdown early rule failed');
     }
 
     // Deterministic rule: "gelombang yang sedang dibuka sekarang" should not depend on retrieval/coverage.
@@ -6524,30 +6529,34 @@ async function query(question, topK = 8, options = null) {
     }
 
     // Coba rule khusus jadwal per gelombang (jadwal pendaftaran/testing/pengumuman/registrasi)
-    try {
-      const scheduleOverview = tryStructuredScheduleOverviewAnswer(question);
-      if (scheduleOverview) {
-        return {
-          success: true,
-          answer: formatRagAnswer(cleanAnswerLanguage(scheduleOverview.answer), scheduleOverview.source, 'HIGH', question),
-          source: scheduleOverview.source,
-          contexts: top,
-          confidenceScore: confidenceScoreTop
-        };
-      }
+    // SKIP this if user is asking specifically about biaya/potongan
+    const askingAboutFees = qLower.includes('biaya') || qLower.includes('potongan') || qLower.includes('dpp') || qLower.includes('diskon');
+    if (!askingAboutFees) {
+      try {
+        const scheduleOverview = tryStructuredScheduleOverviewAnswer(question);
+        if (scheduleOverview) {
+          return {
+            success: true,
+            answer: formatRagAnswer(cleanAnswerLanguage(scheduleOverview.answer), scheduleOverview.source, 'HIGH', question),
+            source: scheduleOverview.source,
+            contexts: top,
+            confidenceScore: confidenceScoreTop
+          };
+        }
 
-      const schedule = tryStructuredScheduleAnswer(question, top);
-      if (schedule) {
-        return {
-          success: true,
-          answer: formatRagAnswer(cleanAnswerLanguage(schedule.answer), schedule.source, 'HIGH', question),
-          source: schedule.source,
-          contexts: top,
-          confidenceScore: confidenceScoreTop
-        };
+        const schedule = tryStructuredScheduleAnswer(question, top);
+        if (schedule) {
+          return {
+            success: true,
+            answer: formatRagAnswer(cleanAnswerLanguage(schedule.answer), schedule.source, 'HIGH', question),
+            source: schedule.source,
+            contexts: top,
+            confidenceScore: confidenceScoreTop
+          };
+        }
+      } catch (e) {
+        logger.warn({ err: e.message }, '[RAG] Schedule rule failed, fallback to normal RAG');
       }
-    } catch (e) {
-      logger.warn({ err: e.message }, '[RAG] Schedule rule failed, fallback to normal RAG');
     }
 
     // Coba dulu rule-based extraction khusus potongan biaya pendaftaran
