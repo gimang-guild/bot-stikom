@@ -929,6 +929,17 @@ module.exports = function (provider) {
                 }
               }
 
+              // Debug: log what tables/values we will pass to buildFastFeeAnswer
+              try {
+                logger.info({ waveForFallback, hasParsedDiscounts: !!(extracted && extracted._parsedPendaftaranDiscounts),
+                  hasParsedDpp: !!(extracted && extracted._parsedDppScholar),
+                  discountTableKeys: discountTableToUse && discountTableToUse.byWave ? Object.keys(discountTableToUse.byWave) : null,
+                  dppTableKeys: dppScholarTableToUse && dppScholarTableToUse.byWave ? Object.keys(dppScholarTableToUse.byWave) : null
+                }, '[Provider] fee post-process debug');
+              } catch (e) {
+                // swallow logging errors
+              }
+
               const structured = buildFastFeeAnswer(
                 programHint || prog || '',
                 'breakdown',
