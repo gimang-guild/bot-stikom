@@ -881,19 +881,21 @@ module.exports = function (provider) {
                           const w = String(waveText || '').toUpperCase().trim();
                           if (!w) return null;
                           if (w.includes('KHUSUS')) return 'Khusus';
-                          const m = /^((?:IV|III|II|I)|[1-9][0-9]?)(?:\s*[A-C])?$/.exec(w);
+                          const m = /^((?:IV|III|II|I)|[1-9][0-9]?)(?:\s*([A-C]))?$/.exec(w);
                           if (!m) return null;
                           const token = m[1];
+                          const suffix = m[2] ? m[2].toUpperCase() : '';
                           const map = { '1': 'I', '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI', '7': 'VII', '8': 'VIII', '9': 'IX', '10': 'X' };
-                          return map[token] || token;
+                          const base = map[token] || token;
+                          return `${base}${suffix}`;
                         };
 
                         const byWaveReg = {};
                         const byWaveDpp = {};
 
                         if (regText) {
-                          for (const match of regText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
-                            const waveLabel = normalizeWaveLocal(match[2]);
+                          for (const match of regText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I|[1-9][0-9]?)(?:\s*([A-C]))?/gi)) {
+                            const waveLabel = normalizeWaveLocal(match[2] || match[1]);
                             if (!waveLabel) continue;
                             const n = parseCompactRupiahNumber(match[1], { min: 1000, max: 50_000_000 });
                             if (!n) continue;
@@ -902,16 +904,16 @@ module.exports = function (provider) {
                         }
 
                         if (dppText) {
-                          for (const match of dppText.matchAll(/Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?[\s\S]{0,80}?Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi)) {
-                            const waveLabel = normalizeWaveLocal(match[1]);
+                          for (const match of dppText.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[1-9][0-9]?)(?:\s*([A-C]))?[\s\S]{0,80}?Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi)) {
+                            const waveLabel = normalizeWaveLocal(`${match[1] || ''}${match[2] || ''}`);
                             if (!waveLabel) continue;
-                            const n = parseCompactRupiahNumber(match[2], { min: 1000, max: 250_000_000 });
+                            const n = parseCompactRupiahNumber(match[3], { min: 1000, max: 250_000_000 });
                             if (!n) continue;
                             if (!Object.prototype.hasOwnProperty.call(byWaveDpp, waveLabel)) byWaveDpp[waveLabel] = n;
                           }
 
-                          for (const match of dppText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
-                            const waveLabel = normalizeWaveLocal(match[2]);
+                          for (const match of dppText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I|[1-9][0-9]?)(?:\s*([A-C]))?/gi)) {
+                            const waveLabel = normalizeWaveLocal(`${match[2] || ''}${match[3] || ''}`);
                             if (!waveLabel) continue;
                             const n = parseCompactRupiahNumber(match[1], { min: 1000, max: 250_000_000 });
                             if (!n) continue;
@@ -1741,8 +1743,9 @@ module.exports = function (provider) {
     };
 
     const pendaftaran = grab([
-      /\b1\s*\.\s*Pendaftaran\s*([0-9][0-9.]{0,20})/i,
-      /\bPendaftaran\s*([0-9][0-9.]{0,20})/i
+      /\b1\s*\.\s*Pendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/i,
+      /(?:^|[\r\n])\s*(?:Biaya\s+)?Pendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/im,
+      /\bPendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/i
     ]);
 
     const dpp = grab([
@@ -2697,6 +2700,26 @@ module.exports = function (provider) {
         : (programTable && programTable._parsedDppScholar)
           ? programTable._parsedDppScholar
           : (discountKey ? extractDppScholarshipsFromBundledIndex(discountKey) : null);
+      const findWaveKey = (value, table) => {
+        if (!value || !table || !table.byWave) return null;
+        const raw = String(value).trim().toUpperCase().replace(/\s+/g, '');
+        if (!raw) return null;
+        if (Object.prototype.hasOwnProperty.call(table.byWave, raw)) return raw;
+        if (raw === 'KHUSUS') return null;
+
+        const match = /^([1-9][0-9]?|I|II|III|IV)([A-C])?$/i.exec(raw);
+        if (!match) return null;
+        const base = String(match[1]).toUpperCase();
+        const suffix = match[2] ? match[2].toUpperCase() : '';
+        const digitToRoman = { '1': 'I', '2': 'II', '3': 'III', '4': 'IV' };
+        const romanToDigit = { 'I': '1', 'II': '2', 'III': '3', 'IV': '4' };
+        const normalizedBase = digitToRoman[base] ? digitToRoman[base] : (romanToDigit[base] || base);
+        const candidates = [`${normalizedBase}${suffix}`, `${digitToRoman[normalizedBase] || normalizedBase}${suffix}`, normalizedBase, digitToRoman[normalizedBase] || normalizedBase];
+        for (const key of candidates) {
+          if (key && Object.prototype.hasOwnProperty.call(table.byWave, key)) return key;
+        }
+        return null;
+      };
       const hasAny = (tableS1Like && (tableS1Like.pendaftaran || tableS1Like.dpp || tableS1Like.atribut1 || tableS1Like.atribut2 || tableS1Like.semester)) ||
         (tableS2 && (tableS2.pendaftaran || tableS2.semester || tableS2.lunas2Tahun)) ||
         (tableD3 && (tableD3.pendaftaran || tableD3.registrasi || tableD3.semester)) ||
@@ -2717,8 +2740,9 @@ module.exports = function (provider) {
         lines.push(`* Biaya pendaftaran: (tidak tercantum)`);
       }
       let pendaftaranDiscount = 0;
-      if (discountTable && discountTable.byWave && waveOpt && Object.prototype.hasOwnProperty.call(discountTable.byWave, waveOpt)) {
-        const raw = discountTable.byWave[waveOpt];
+      const pendaftaranWave = waveOpt ? findWaveKey(waveOpt, discountTable) : null;
+      if (discountTable && discountTable.byWave && pendaftaranWave) {
+        const raw = discountTable.byWave[pendaftaranWave];
         if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) pendaftaranDiscount = raw;
       }
       // Always show potongan line for consistent template.
@@ -2748,8 +2772,9 @@ module.exports = function (provider) {
       lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
 
       let dppDiscount = 0;
-      if (dppScholarTable && dppScholarTable.byWave && waveOpt && Object.prototype.hasOwnProperty.call(dppScholarTable.byWave, waveOpt)) {
-        const raw = dppScholarTable.byWave[waveOpt];
+      const dppWave = waveOpt ? findWaveKey(waveOpt, dppScholarTable) : null;
+      if (dppScholarTable && dppScholarTable.byWave && dppWave) {
+        const raw = dppScholarTable.byWave[dppWave];
         if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) dppDiscount = raw;
       }
       // Always show potongan line for consistent template.
@@ -4536,29 +4561,21 @@ module.exports = function (provider) {
     if (/\bkhusus\b/.test(t)) return 'Khusus';
 
     // Prefer explicit "gelombang" mentions.
-    // NORMALIZE suffix (A/B/C) by ignoring it and matching to base wave.
-    // Examples: "gelombang 1C" → "I", "gelombang 2A" → "II", "gelombang III B" → "III"
+    // Preserve explicit numeric sub-waves (A/B/C) while canonicalizing the base wave.
+    // Examples: "gelombang 1C" → "1C", "gelombang 2A" → "2A", "gelombang III B" → "1B"
     const m = /\bgelombang\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.exec(t);
     if (m && m[1]) {
       const base = String(m[1]).toUpperCase();
-      
-      if (base === '1') return 'I';
-      if (base === '2') return 'II';
-      if (base === '3') return 'III';
-      if (base === '4') return 'IV';
-      if (base === 'I' || base === 'II' || base === 'III' || base === 'IV') return base;
+      const suffix = m[2] ? m[2].toUpperCase() : '';
+      return `${base}${suffix}`;
     }
 
     // Also accept bare roman/digit only when user indicates it is a choice.
     if (/\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.test(t)) {
       const mm = /\b(gel\.?|gbg)\s*([1-4]|i{1,3}|iv)\s*([a-c])?\b/i.exec(t);
       const base = mm && mm[2] ? String(mm[2]).toUpperCase() : '';
-      
-      if (base === '1') return 'I';
-      if (base === '2') return 'II';
-      if (base === '3') return 'III';
-      if (base === '4') return 'IV';
-      if (base === 'I' || base === 'II' || base === 'III' || base === 'IV') return base;
+      const suffix = mm && mm[3] ? mm[3].toUpperCase() : '';
+      return base ? `${base}${suffix}` : null;
     }
 
     return null;
