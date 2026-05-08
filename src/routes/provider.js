@@ -859,7 +859,7 @@ module.exports = function (provider) {
                 'breakdown',
                 feeBasics,
                 {
-                  wave: gelDet,
+                  wave: (typeof gelDet !== 'undefined' && gelDet) ? gelDet : null,
                   discountTable: extracted && extracted._parsedPendaftaranDiscounts ? extracted._parsedPendaftaranDiscounts : null,
                   dppScholarTable: extracted && extracted._parsedDppScholar ? extracted._parsedDppScholar : null
                 }
