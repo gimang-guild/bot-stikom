@@ -4241,6 +4241,13 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
       const waveLabel = normalizeWave(match[1]);
       if (waveLabel) dppMap.set(waveLabel, `Rp ${match[2]}`);
     }
+
+    // Dokumen SI menulis DPP sebagai nominal diikuti keterangan gelombang.
+    // Simpan pola balik ini agar Gelombang IV tidak terlewat.
+    for (const match of dppText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
+      const waveLabel = normalizeWave(match[2]);
+      if (waveLabel && !dppMap.has(waveLabel)) dppMap.set(waveLabel, `Rp ${match[1]}`);
+    }
   }
 
   // Fallback window scan if the sections were OCR-split in an unexpected way.
@@ -5836,6 +5843,10 @@ async function query(question, topK = 8, options = null) {
                 for (const match of dppText.matchAll(/Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?[\s\S]{0,80}?Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi)) {
                   const waveLabel = normalizeWaveLocal(match[1]);
                   if (waveLabel) dppMap.set(waveLabel, `Rp ${match[2]}`);
+                }
+                for (const match of dppText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
+                  const waveLabel = normalizeWaveLocal(match[2]);
+                  if (waveLabel && !dppMap.has(waveLabel)) dppMap.set(waveLabel, `Rp ${match[1]}`);
                 }
               }
 
