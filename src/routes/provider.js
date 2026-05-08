@@ -2075,7 +2075,7 @@ module.exports = function (provider) {
 
         const start = Math.max(0, match.index - 140);
         const ctx = potSection.slice(start, Math.min(potSection.length, match.index + 140));
-        const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(ctx);
+        const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(ctx);
         if (!waveMatch || !waveMatch[1]) continue;
 
         let wave = String(waveMatch[1]).trim();
@@ -2244,7 +2244,7 @@ module.exports = function (provider) {
             // Search nearby for the wave label.
             const start = Math.max(0, match.index - 140);
             const tail = beaSection.slice(start, Math.min(beaSection.length, match.index + 140));
-            const waveMatch = /Gelombang\s*(Khusus|[0-9IVX]+)/i.exec(tail) || /(Khusus|I|II|III|IV|V|VI|VII)/i.exec(tail);
+            const waveMatch = /(?:Gelombang|Gel\.?|Gbg)\s*(Khusus|[0-9IVX]+)/i.exec(tail);
             if (!waveMatch || !waveMatch[1]) continue;
 
             let wave = String(waveMatch[1]).trim();
