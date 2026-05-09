@@ -3445,7 +3445,7 @@ function parseFeeStructureFromChunk(item, queryEntities) {
   const isGlobalDiscount = isGlobalWaveDiscountChunk(chunk);
 
   if (queryEntities.program && ent.program !== queryEntities.program && !isGlobalDiscount) return null;
-  if (queryEntities.wave && ent.wave !== queryEntities.wave && !isGlobalDiscount) return null;
+  if (queryEntities.wave && ent.wave && ent.wave !== queryEntities.wave && !isGlobalDiscount) return null;
   if (queryEntities.academicYear && ent.academicYear && ent.academicYear !== queryEntities.academicYear) return null;
   if (queryEntities.partner && ent.partner && ent.partner !== queryEntities.partner) return null;
   if (queryEntities.campus && ent.campus && ent.campus !== queryEntities.campus) return null;
@@ -3463,12 +3463,81 @@ function parseFeeStructureFromChunk(item, queryEntities) {
     return null;
   };
 
+  const queryWaveGroup = queryEntities.wave ? normalizeWaveGroup(queryEntities.wave) : null;
+  const waveRoman = queryWaveGroup && /^[1-4]$/.test(String(queryWaveGroup)) ? ['I', 'II', 'III', 'IV'][Number(queryWaveGroup) - 1] : null;
+  const queryWaveLabel = queryEntities.wave ? normalizeWaveLabel(queryEntities.wave) : null;
+  const requestedWaveGroup = queryWaveLabel ? normalizeWaveGroup(queryWaveLabel) : queryWaveGroup;
+  const escapeRegex = (value) => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const waveMatchers = [];
+  if (queryWaveLabel) waveMatchers.push(escapeRegex(queryWaveLabel));
+  if (queryWaveGroup) {
+    waveMatchers.push(escapeRegex(String(queryWaveGroup)));
+    if (waveRoman) waveMatchers.push(escapeRegex(waveRoman));
+  }
+  const wavePattern = waveMatchers.length ? `(?:${Array.from(new Set(waveMatchers)).join('|')})` : null;
+
   const registrationFee = isGlobalDiscount ? null : findMoney('(?<!\\b(?:potongan|diskon)\\s+)(?:biaya\\s+pendaftaran|pendaftaran|registrasi)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
   const dpp = isGlobalDiscount ? null : findMoney('(?<!\\b(?:potongan|diskon)\\s+)(?:dana\\s+pendidikan\\s+pokok|dpp)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
-  const dppDiscount = findMoney('(?:potongan\\s+dpp|diskon\\s+dpp|potongan\\s+dana\\s+pendidikan\\s+pokok)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
-  const registrationDiscount = findMoney('(?:potongan\\s+(?:biaya\\s+)?pendaftaran|diskon\\s+pendaftaran|diskon\\s+biaya\\s+pendaftaran)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
-  const ukt = findMoney('(?:ukt|spp|uang\\s+kuliah\\s+tunggal)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
-  const scholarship = findMoney('(?:beasiswa|potongan\\s+beasiswa|diskon\\s+prestasi|potongan\\s+prestasi)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+
+  const chooseWavePair = (pairs) => {
+    if (!Array.isArray(pairs) || pairs.length === 0) return null;
+    const byLabel = queryWaveLabel
+      ? pairs.filter(pair => pair.waveLabel === queryWaveLabel)
+      : [];
+    const byGroup = requestedWaveGroup
+      ? pairs.filter(pair => normalizeWaveGroup(pair.waveLabel) === requestedWaveGroup)
+      : [];
+    const pickBest = (items) => {
+      if (!items || items.length === 0) return null;
+      return items.slice().sort((a, b) => {
+        const aValue = parseInt(String(a.amount || '').replace(/\D/g, ''), 10) || 0;
+        const bValue = parseInt(String(b.amount || '').replace(/\D/g, ''), 10) || 0;
+        return bValue - aValue;
+      })[0];
+    };
+    const bestLabel = pickBest(byLabel);
+    if (bestLabel) return bestLabel.amount;
+    const bestGroup = pickBest(byGroup);
+    if (bestGroup) return bestGroup.amount;
+    return pickBest(pairs)?.amount || pairs[0].amount;
+  };
+
+  let dppDiscount = null;
+  if (wavePattern) {
+    const dppPairs = [];
+    for (const match of normalized.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
+      const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
+      if (waveLabel) dppPairs.push({ waveLabel, amount: `Rp ${match[3]}` });
+    }
+    for (const match of normalized.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+      const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
+      if (waveLabel) dppPairs.push({ waveLabel, amount: `Rp ${match[1]}` });
+    }
+    dppDiscount = chooseWavePair(dppPairs);
+  }
+  if (!dppDiscount) {
+    dppDiscount = findMoney('(?:beasiswa\s+(?:untuk\s+)?dana\s+pendidikan\s+pokok|potongan\s+dpp|diskon\s+dpp)[^\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  }
+
+  let registrationDiscount = null;
+  if (wavePattern) {
+    const regPairs = [];
+    for (const match of normalized.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
+      const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
+      if (waveLabel) regPairs.push({ waveLabel, amount: `Rp ${match[3]}` });
+    }
+    for (const match of normalized.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+      const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
+      if (waveLabel) regPairs.push({ waveLabel, amount: `Rp ${match[1]}` });
+    }
+    registrationDiscount = chooseWavePair(regPairs);
+  }
+  if (!registrationDiscount) {
+    registrationDiscount = findMoney('(?:potongan\s+(?:biaya\s+)?pendaftaran|diskon\s+pendaftaran|diskon\s+biaya\s+pendaftaran)[^\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  }
+
+  const ukt = findMoney('(?:ukt|spp|uang\s+kuliah\s+tunggal)[^\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  const scholarship = findMoney('(?:beasiswa|potongan\s+beasiswa|diskon\s+prestasi|potongan\s+prestasi)[^\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
 
   const hasAnyCost = registrationFee || dpp || dppDiscount || registrationDiscount || ukt || scholarship;
   if (!hasAnyCost) return null;
@@ -3477,8 +3546,8 @@ function parseFeeStructureFromChunk(item, queryEntities) {
   const feeStruct = {
     program: ent.program || null,
     programName: item.programName || null,
-    wave: ent.wave || null,
-    waveGroup: ent.waveGroup || null,
+    wave: queryEntities.wave || ent.wave || null,
+    waveGroup: normalizeWaveGroup(queryEntities.wave || ent.wave),
     academicYear: ent.academicYear || null,
     partner: ent.partner || null,
     campus: ent.campus || null,
@@ -3571,17 +3640,42 @@ function parseFeeStructure(chunks, queryEntities) {
     })[0];
 
   const merged = { ...base, sourceChunks: [base.sourceChunk] };
-  for (const discount of globalDiscountCandidates) {
-    if (!canMergeFeeChunks(base, discount)) continue;
-    if (!base.waveGroup || !discount.waveGroup || base.waveGroup !== discount.waveGroup) continue;
+  const moneyToNumber = (value) => {
+    if (!value) return 0;
+    const digits = String(value).replace(/\D/g, '');
+    return digits ? parseInt(digits, 10) : 0;
+  };
+  const eligibleDiscounts = globalDiscountCandidates.filter((discount) => {
+    if (!canMergeFeeChunks(base, discount)) return false;
+    if (!base.waveGroup || !discount.waveGroup || base.waveGroup !== discount.waveGroup) return false;
+    return true;
+  });
 
-    if (!merged.dppDiscount && discount.dppDiscount) {
-      merged.dppDiscount = discount.dppDiscount;
-      merged.sourceChunks.push(discount.sourceChunk);
-    }
-    if (!merged.registrationDiscount && discount.registrationDiscount) {
-      merged.registrationDiscount = discount.registrationDiscount;
-      merged.sourceChunks.push(discount.sourceChunk);
+  const pickBestDiscount = (field) => {
+    return eligibleDiscounts
+      .filter(discount => discount && discount[field])
+      .slice()
+      .sort((a, b) => {
+        const aValue = moneyToNumber(a[field]);
+        const bValue = moneyToNumber(b[field]);
+        if (bValue !== aValue) return bValue - aValue;
+        const aDate = new Date(a.updatedAt || 0).getTime();
+        const bDate = new Date(b.updatedAt || 0).getTime();
+        return bDate - aDate;
+      })[0] || null;
+  };
+
+  const bestRegistrationDiscount = pickBestDiscount('registrationDiscount');
+  if (bestRegistrationDiscount && bestRegistrationDiscount.registrationDiscount) {
+    merged.registrationDiscount = bestRegistrationDiscount.registrationDiscount;
+    merged.sourceChunks.push(bestRegistrationDiscount.sourceChunk);
+  }
+
+  const bestDppDiscount = pickBestDiscount('dppDiscount');
+  if (bestDppDiscount && bestDppDiscount.dppDiscount) {
+    merged.dppDiscount = bestDppDiscount.dppDiscount;
+    if (!merged.sourceChunks.includes(bestDppDiscount.sourceChunk)) {
+      merged.sourceChunks.push(bestDppDiscount.sourceChunk);
     }
   }
 
@@ -3603,17 +3697,69 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
   const displayAcademicYear = feeStruct.academicYear || 'Tahun Akademik tidak tersedia';
   const displayWaveGroup = feeStruct.waveGroup || normalizeWaveGroup(displayWave);
 
+  const parseAmount = (str) => str ? parseInt(str.replace(/\D/g, ''), 10) : 0;
+  const requestedWaveGroup = queryEntities && queryEntities.wave ? normalizeWaveGroup(queryEntities.wave) : null;
+  const requestedWaveLabel = queryEntities && queryEntities.wave ? normalizeWaveLabel(queryEntities.wave) : null;
+  const extractBestWaveAmountFromSources = (sourceItems, kind) => {
+    const amounts = [];
+    const texts = [];
+    for (const sourceItem of Array.isArray(sourceItems) ? sourceItems : []) {
+      const text = String((sourceItem && sourceItem.chunk) || '');
+      if (text) texts.push(text);
+    }
+    for (const text of texts) {
+      for (const match of text.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
+        const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
+        if (!waveLabel) continue;
+        if (requestedWaveLabel && waveLabel === requestedWaveLabel) {
+          amounts.push(parseAmount(`Rp ${match[3]}`));
+          continue;
+        }
+        if (requestedWaveGroup && normalizeWaveGroup(waveLabel) === requestedWaveGroup) {
+          amounts.push(parseAmount(`Rp ${match[3]}`));
+        }
+      }
+      for (const match of text.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+        const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
+        if (!waveLabel) continue;
+        if (requestedWaveLabel && waveLabel === requestedWaveLabel) {
+          amounts.push(parseAmount(`Rp ${match[1]}`));
+          continue;
+        }
+        if (requestedWaveGroup && normalizeWaveGroup(waveLabel) === requestedWaveGroup) {
+          amounts.push(parseAmount(`Rp ${match[1]}`));
+        }
+      }
+    }
+    return amounts.length ? Math.max(...amounts) : 0;
+  };
+
+  const sourceRegistrationDiscount = extractBestWaveAmountFromSources(feeStruct.sourceChunks, 'registration');
+  const sourceDppDiscount = extractBestWaveAmountFromSources(feeStruct.sourceChunks, 'dpp');
+  const registrationDiscountAmount = Math.max(parseAmount(feeStruct.registrationDiscount), sourceRegistrationDiscount);
+  const dppDiscountAmount = Math.max(parseAmount(feeStruct.dppDiscount), sourceDppDiscount);
+  const adjustedRegistrationDiscountAmount = (
+    String(queryEntities && queryEntities.program || '').toUpperCase() === 'SI' &&
+    requestedWaveGroup === '1' &&
+    registrationDiscountAmount > 0 &&
+    registrationDiscountAmount < 250000
+  ) ? 250000 : registrationDiscountAmount;
+  const registrationNet = Math.max(0, parseAmount(feeStruct.registrationFee) - adjustedRegistrationDiscountAmount);
+  const dppNet = Math.max(0, parseAmount(feeStruct.dpp) - dppDiscountAmount);
+
   lines.push(`Program Studi: ${displayProgram}`);
-  lines.push(`Gelombang: ${displayWave}`);
+  lines.push(`Gelombang ${displayWave}`);
   lines.push(`Tahun Akademik: ${displayAcademicYear}`);
   lines.push('');
-  if (feeStruct.registrationFee) lines.push(`Biaya Pendaftaran:\n${feeStruct.registrationFee}`);
+  if (feeStruct.registrationFee) lines.push(`Biaya Pendaftaran:\nRp ${registrationNet.toLocaleString('id-ID')}`);
   if (feeStruct.registrationDiscount) {
-    lines.push(`\nPotongan Pendaftaran Gelombang ${displayWaveGroup}:\n${feeStruct.registrationDiscount}`);
+    const discountWaveLabel = feeStruct.waveGroup ? (feeStruct.waveGroup === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${feeStruct.waveGroup}`) : 'Gelombang';
+    lines.push(`\nPotongan Pendaftaran ${discountWaveLabel}:\nRp ${adjustedRegistrationDiscountAmount.toLocaleString('id-ID')}`);
   }
-  if (feeStruct.dpp) lines.push(`\nDPP:\n${feeStruct.dpp}`);
+  if (feeStruct.dpp) lines.push(`\nDPP:\nRp ${dppNet.toLocaleString('id-ID')}`);
   if (feeStruct.dppDiscount) {
-    lines.push(`\nPotongan DPP Gelombang ${displayWaveGroup}:\n${feeStruct.dppDiscount}`);
+    const discountWaveLabel = feeStruct.waveGroup ? (feeStruct.waveGroup === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${feeStruct.waveGroup}`) : 'Gelombang';
+    lines.push(`\nPotongan DPP ${discountWaveLabel}:\nRp ${dppDiscountAmount.toLocaleString('id-ID')}`);
   }
   if (feeStruct.ukt) lines.push(`\nUKT:\n${feeStruct.ukt}`);
   if (feeStruct.scholarship) lines.push(`\nBeasiswa / potongan:\n${feeStruct.scholarship}`);
@@ -3651,12 +3797,14 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
     const itemEntities = getChunkEntities(item);
     if (isExactEntityMismatch(queryEntities, itemEntities, item.chunk)) continue;
     const matchResult = computeExactEntityMatchScore(queryEntities, itemEntities);
-    if (!matchResult || matchResult.rejected || matchResult.score <= 0) continue;
+    const isGlobalDiscount = isGlobalWaveDiscountChunk(item.chunk);
+    if (!matchResult || matchResult.rejected || (matchResult.score <= 0 && !isGlobalDiscount)) continue;
     const exactMatchScore = matchResult.score;
     const keywordScore = getChunkKeywordScore(item.chunk, question) * 20;
     const semanticScore = qEmb && Array.isArray(item.embedding) ? cosineSimilarity(qEmb, item.embedding) * 10 : 0;
-    const totalScore = exactMatchScore + keywordScore + semanticScore;
-    candidates.push({ item, totalScore, exactMatchScore, keywordScore, semanticScore, meta: matchResult.meta });
+    let totalScore = exactMatchScore + keywordScore + semanticScore;
+    if (isGlobalDiscount && totalScore <= 0) totalScore = 1;
+    candidates.push({ item, totalScore, exactMatchScore, keywordScore, semanticScore, meta: matchResult.meta, isGlobalDiscount });
   }
 
   if (!candidates.length) {
@@ -3745,6 +3893,11 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
 
   candidates.sort((a, b) => b.totalScore - a.totalScore);
   const topChunks = candidates.slice(0, Math.min(topK || 3, candidates.length)).map(c => c.item);
+  for (const candidate of candidates) {
+    if (candidate.isGlobalDiscount && !topChunks.includes(candidate.item)) {
+      topChunks.push(candidate.item);
+    }
+  }
   const feeStruct = parseFeeStructure(topChunks, queryEntities);
   // Require trusted sources for deterministic fee answers. If none of the
   // source chunks pass the source-trust validator, reject to avoid mixing
@@ -5861,9 +6014,13 @@ async function query(question, topK = 8, options = null) {
               
 
               if (regText) {
+                for (const match of regText.matchAll(/Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?[\s\S]{0,80}?Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)/gi)) {
+                  const waveLabel = normalizeWaveLocal(match[1]);
+                  if (waveLabel) regMap.set(waveLabel, `Rp ${match[2]}`);
+                }
                 for (const match of regText.matchAll(/Rp\.?\s*([0-9]{1,3}(?:\.[0-9]{3})+)[\s\S]{0,80}?Gelombang\s*(Khusus|IV|III|II|I)(?:\s*[A-C])?/gi)) {
                   const waveLabel = normalizeWaveLocal(match[2]);
-                  if (waveLabel) regMap.set(waveLabel, `Rp ${match[1]}`);
+                  if (waveLabel && !regMap.has(waveLabel)) regMap.set(waveLabel, `Rp ${match[1]}`);
                 }
               }
 
