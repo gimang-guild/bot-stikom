@@ -3692,7 +3692,10 @@ function parseFeeStructure(chunks, queryEntities) {
 function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
   if (!feeStruct || typeof feeStruct !== 'object') return null;
   const lines = [];
-  const displayProgram = feeStruct.programName ? `${feeStruct.programName}${feeStruct.program ? ` (${feeStruct.program})` : ''}` : (queryEntities.program || feeStruct.program || 'Program Studi');
+  const explicitProgram = queryEntities && queryEntities.program ? String(queryEntities.program).trim() : '';
+  const displayProgram = explicitProgram
+    ? `${explicitProgram}${feeStruct.programName && feeStruct.programName !== explicitProgram ? ` (${feeStruct.programName})` : ''}`
+    : (feeStruct.programName ? `${feeStruct.programName}${feeStruct.program ? ` (${feeStruct.program})` : ''}` : (feeStruct.program || 'Program Studi'));
   const displayWave = queryEntities.wave || feeStruct.wave || 'Gelombang';
   const displayAcademicYear = feeStruct.academicYear || 'Tahun Akademik tidak tersedia';
   const displayWaveGroup = feeStruct.waveGroup || normalizeWaveGroup(displayWave);
