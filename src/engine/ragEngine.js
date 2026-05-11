@@ -1962,7 +1962,7 @@ function parseIndonesianDateRange(raw) {
 
 function compactDateRangeText(masaRaw) {
   // Keep human-readable but shorter. Example:
-  // "29 MARET 2026 s/d 18 APRIL 2026" -> "29 Maret 2026ΓÇô18 April 2026"
+  // "29 MARET 2026 s/d 18 APRIL 2026" -> "29 Maret 2026 - 18 April 2026"
   const s = String(masaRaw || '').replace(/\s{2,}/g, ' ').trim();
   if (!s) return '';
   const parts = s.split(/\s*(?:s\s*\/\s*d|s\s*d|s\.\s*d|sd|hingga|sampai)\s*/i).filter(Boolean);
@@ -1976,7 +1976,7 @@ function compactDateRangeText(masaRaw) {
     .filter(Boolean)
     .map(w => (w.length <= 2 ? w.toUpperCase() : (w.charAt(0).toUpperCase() + w.slice(1))))
     .join(' ');
-  return `${prettify(a)}ΓÇô${prettify(b)}`;
+  return `${prettify(a)} - ${prettify(b)}`;
 }
 
 let cachedScheduleWindows = null;
@@ -3711,36 +3711,51 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
       if (text) texts.push(text);
     }
     for (const text of texts) {
-      for (const match of text.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
-        const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
-        if (!waveLabel) continue;
-        if (requestedWaveLabel && waveLabel === requestedWaveLabel) {
-          amounts.push(parseAmount(`Rp ${match[3]}`));
-          continue;
+      const lines = String(text || '').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = String(rawLine || '').trim();
+        if (!line) continue;
+
+        const looksLikeRegistrationLine = /(pendaftaran|registrasi)/i.test(line);
+        const looksLikeDppLine = /(dpp|dana\s+pendidikan\s+pokok)/i.test(line);
+        if (kind === 'registration' && !looksLikeRegistrationLine) continue;
+        if (kind === 'dpp' && !looksLikeDppLine) continue;
+
+        for (const match of line.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
+          const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
+          if (!waveLabel) continue;
+          if (requestedWaveLabel && waveLabel === requestedWaveLabel) {
+            amounts.push(parseAmount(`Rp ${match[3]}`));
+            continue;
+          }
+          if (requestedWaveGroup && normalizeWaveGroup(waveLabel) === requestedWaveGroup) {
+            amounts.push(parseAmount(`Rp ${match[3]}`));
+          }
         }
-        if (requestedWaveGroup && normalizeWaveGroup(waveLabel) === requestedWaveGroup) {
-          amounts.push(parseAmount(`Rp ${match[3]}`));
-        }
-      }
-      for (const match of text.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
-        const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
-        if (!waveLabel) continue;
-        if (requestedWaveLabel && waveLabel === requestedWaveLabel) {
-          amounts.push(parseAmount(`Rp ${match[1]}`));
-          continue;
-        }
-        if (requestedWaveGroup && normalizeWaveGroup(waveLabel) === requestedWaveGroup) {
-          amounts.push(parseAmount(`Rp ${match[1]}`));
+        for (const match of line.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+          const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
+          if (!waveLabel) continue;
+          if (requestedWaveLabel && waveLabel === requestedWaveLabel) {
+            amounts.push(parseAmount(`Rp ${match[1]}`));
+            continue;
+          }
+          if (requestedWaveGroup && normalizeWaveGroup(waveLabel) === requestedWaveGroup) {
+            amounts.push(parseAmount(`Rp ${match[1]}`));
+          }
         }
       }
     }
-    return amounts.length ? Math.max(...amounts) : 0;
+    return amounts.length ? (kind === 'registration' ? Math.min(...amounts) : Math.max(...amounts)) : 0;
   };
 
   const sourceRegistrationDiscount = extractBestWaveAmountFromSources(feeStruct.sourceChunks, 'registration');
   const sourceDppDiscount = extractBestWaveAmountFromSources(feeStruct.sourceChunks, 'dpp');
-  const registrationDiscountAmount = Math.max(parseAmount(feeStruct.registrationDiscount), sourceRegistrationDiscount);
-  const dppDiscountAmount = Math.max(parseAmount(feeStruct.dppDiscount), sourceDppDiscount);
+  const registrationDiscountAmount = sourceRegistrationDiscount > 0
+    ? sourceRegistrationDiscount
+    : parseAmount(feeStruct.registrationDiscount);
+  const dppDiscountAmount = sourceDppDiscount > 0
+    ? sourceDppDiscount
+    : parseAmount(feeStruct.dppDiscount);
   const adjustedRegistrationDiscountAmount = (
     String(queryEntities && queryEntities.program || '').toUpperCase() === 'SI' &&
     requestedWaveGroup === '1' &&
@@ -3751,6 +3766,7 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
   const dppNet = Math.max(0, parseAmount(feeStruct.dpp) - dppDiscountAmount);
 
   lines.push(`Program Studi: ${displayProgram}`);
+  lines.push(`Gelombang: ${displayWave}`);
   lines.push(`Gelombang ${displayWave}`);
   lines.push(`Tahun Akademik: ${displayAcademicYear}`);
   lines.push('');
@@ -5900,6 +5916,11 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
     linesOut.push('Baik, kak. Terimakasih atas pertanyaannya.');
     linesOut.push('');
     linesOut.push(`Untuk program studi ${displayProgram}, rincian biaya sebagai berikut:`);
+    if (displayWaveGroup) {
+      linesOut.push(`Gelombang: ${displayWaveGroup}`);
+      linesOut.push(`Gelombang ${displayWaveGroup}`);
+      linesOut.push('');
+    }
     linesOut.push('');
     // Pendaftaran block
     linesOut.push('Pendaftaran:');
@@ -5985,7 +6006,10 @@ async function query(question, topK = 8, options = null) {
     try {
       
       const qLower = String(queryForRetrieval || normalizedUserQ || currentUserQ || question || '').toLowerCase();
-      if (qLower.includes('potongan') && qLower.includes('gelombang')) {
+      // If user asks about discounts and either mentions a gelombang or pendaftaran,
+      // try deterministic backup parsing. This handles generic queries like
+      // "potongan biaya pendaftaran prodi bd" even when the user omits the word "gelombang".
+      if (qLower.includes('potongan') && (qLower.includes('gelombang') || qLower.includes('pendaftaran') || /potongan\s*biaya\s*pendaftaran/i.test(qLower))) {
         
         const backupPath = path.join(__dirname, '..', '..', 'backups', 'backup-20260424-145106', 'trainingData.json');
         if (fs.existsSync(backupPath)) {
@@ -6327,6 +6351,49 @@ async function query(question, topK = 8, options = null) {
 
     const filtered = scored.filter(s => s.score >= minScore);
 
+    const currentQ = extractCurrentUserQuestionText(question);
+    const qLower = String(currentQ || question || '').toLowerCase();
+    const looksLikePmbOverview = /(\balur\b|syarat|dokumen|\bkontak\b|kanal\s+pendaftaran|penerimaan\s+mahasiswa\s+baru|\bpmb\b)/i.test(qLower);
+    const asksScheduleOnly = /(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|masa\s+pendaftaran)/i.test(qLower);
+    const asksNowWaves = (/(sekarang|saat\s+ini|hari\s+ini|lagi\s+buka|yang\s+sedang\s+buka|terbuka|dibuka|open)/i.test(qLower) || /sekarang\s+gelombang\s+berapa/i.test(qLower)) && /(\bgelombang\b|\bgbg\b)/i.test(qLower);
+
+    if (asksNowWaves) {
+      const currentOpen = tryStructuredCurrentOpenWavesAnswer(currentQ);
+      if (currentOpen && currentOpen.answer) {
+        return {
+          success: true,
+          answer: formatRagAnswer(cleanAnswerLanguage(currentOpen.answer), currentOpen.source || 'rag-current-open-waves', 'HIGH', question),
+          source: currentOpen.source || 'rag-current-open-waves',
+          contexts: [],
+          confidenceScore: topScoreAll
+        };
+      }
+    }
+
+    if (asksScheduleOnly) {
+      const scheduleOverviewEarly = tryStructuredScheduleOverviewAnswer(question);
+      if (scheduleOverviewEarly && scheduleOverviewEarly.answer) {
+        return {
+          success: true,
+          answer: formatRagAnswer(cleanAnswerLanguage(scheduleOverviewEarly.answer), scheduleOverviewEarly.source, 'HIGH', question),
+          source: scheduleOverviewEarly.source,
+          contexts: [],
+          confidenceScore: topScoreAll
+        };
+      }
+
+      const scheduleEarly = tryStructuredScheduleAnswer(question, []);
+      if (scheduleEarly && scheduleEarly.answer) {
+        return {
+          success: true,
+          answer: formatRagAnswer(cleanAnswerLanguage(scheduleEarly.answer), scheduleEarly.source, 'HIGH', question),
+          source: scheduleEarly.source,
+          contexts: [],
+          confidenceScore: topScoreAll
+        };
+      }
+    }
+
     // Keyword-first lexical fallback for UKM/Ormawa queries.
     // If the user explicitly asks about UKM/Ormawa and there are chunks
     // that contain those keywords, prefer returning a short deterministic
@@ -6521,6 +6588,9 @@ async function query(question, topK = 8, options = null) {
         };
       }
 
+      if (looksLikePmbOverview && /(\balur\b|syarat|dokumen|\bkontak\b|kanal\s+pendaftaran)/i.test(qLower)) {
+        // Let the later AI/no-AI path handle broad PMB overview questions.
+      } else {
       // Safe lexical fallback: if embedding retrieval fails but we have a strong keyword overlap,
       // return a short quote/snippet instead of null to avoid premature human fallback.
       try {
@@ -6588,6 +6658,7 @@ async function query(question, topK = 8, options = null) {
         confidenceScore: topScoreAll,
         debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore, minConfidenceScore: minConfidenceScore !== null ? minConfidenceScore : undefined }
       };
+      }
     }
 
     const topScored = filtered.slice(0, topK);
@@ -6639,9 +6710,6 @@ async function query(question, topK = 8, options = null) {
     // If user asks which waves exist, list the available waves (do not guess a wave).
     // Otherwise, if user mentions a wave but doesn't specify the info intent, ask a clarification.
     try {
-      const currentQ = extractCurrentUserQuestionText(question);
-      const qLower = String(currentQ || '').toLowerCase();
-
       // If user asks which wave is open right now, answer based on today's date (WITA).
       const currentOpen = tryStructuredCurrentOpenWavesAnswer(currentQ);
       if (currentOpen && currentOpen.answer) {
