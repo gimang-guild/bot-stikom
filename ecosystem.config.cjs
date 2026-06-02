@@ -17,7 +17,10 @@ module.exports = {
 			env_production: {
 				NODE_ENV: 'production',
 				DOTENV_CONFIG_PATH: prodEnvPath,
-				PORT: '4000'
+				PORT: '4000',
+				// WhatsApp (Fonnte) production env
+				WHATSAPP_API_KEY: 'bF5rBhvgXFffyhWW2fXE',
+				PROVIDER_WEBHOOK_TOKEN: '093245f76124d3bfc4df785f7e429042bd8e8597a331b06a73d0e3df0b99da7c'
 			}
 		},
 		{

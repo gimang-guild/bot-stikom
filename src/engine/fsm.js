@@ -1,4 +1,5 @@
 const prisma = require('../db');
+const { safeSessionUpsert } = require('../utils/sessionUpsert');
 
 // Engine FSM sederhana untuk sistem menu yang didorong angka (1,2,3...)
 // Tujuan: menyederhanakan navigasi menu berbasis numeric dan menyimpan
@@ -91,11 +92,7 @@ async function upsertSession(chatId, state, data) {
   const createPayload = hasData ? { chatId, state, data } : { chatId, state };
   const updatePayload = hasData ? { state, data } : { state };
 
-  await prisma.session.upsert({
-    where: { chatId },
-    create: createPayload,
-    update: updatePayload,
-  });
+  await safeSessionUpsert(prisma, { where: { chatId }, create: createPayload, update: updatePayload });
 }
 
 module.exports = { handleFSM, upsertSession };

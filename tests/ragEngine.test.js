@@ -2,6 +2,8 @@ const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeW
 const fs = require('fs');
 const path = require('path');
 
+const { tryStructuredProgramRecommendationAnswer } = require('../src/engine/ragEngine');
+
 describe('ragEngine helpers', () => {
   test('chunkText respects size and overlap', () => {
     const text = 'A'.repeat(3000);
@@ -24,14 +26,14 @@ describe('ragEngine helpers', () => {
     expect(result).not.toContain('Follow-up:');
     expect(result).not.toMatch(/CONFIDENCE:\s*(HIGH|LOW)/i);
     expect(result).not.toMatch(/SOURCE_CHUNKS:/i);
-    expect(result).toContain('Mau saya jelaskan juga komponen biaya lainnya atau potongan yang mungkin ada?');
+    expect(result).toContain('Mau saya jelaskan komponen biaya lain atau opsi potongan yang relevan?');
   });
 
   test('formatRagAnswer uses context-specific follow-up for scholarship answers', () => {
     const { formatRagAnswer } = require('../src/engine/ragEngine');
     const result = formatRagAnswer('Ada beberapa jenis beasiswa/potongan yang tersedia.', 'rag-test', 'HIGH', 'Apa saja beasiswa yang tersedia?');
     expect(result).not.toContain('Assistant:');
-    expect(result).toContain('Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?');
+    expect(result).toContain('Perlu saya cek opsi beasiswa atau potongan biaya yang relevan?');
   });
 
   test('validateFinalAnswer rejects medium confidence numeric answers', () => {
@@ -60,6 +62,8 @@ describe('ragEngine helpers', () => {
   test('normalizeProgramLabel derives canonical alias from full program name', () => {
     expect(normalizeProgramLabel('Teknologi Rekayasa Perangkat Lunak')).toBe('TRPL');
     expect(normalizeProgramLabel('Program Studi Sistem Informasi')).toBe('SI');
+    expect(normalizeProgramLabel('program studi informasi')).toBe('SI');
+    expect(normalizeProgramLabel('Program Studi Penyelenggara RPL')).toBe('RPL');
   });
 
   test('normalizeWaveLabel normalizes wave variants to compact canonical forms', () => {
@@ -210,6 +214,11 @@ describe('ragEngine helpers', () => {
     const { isSafeForInference } = require('../src/engine/ragEngine');
     expect(isSafeForInference('berapa biaya pendaftaran?', null, 'MEDIUM')).toBe(false);
     expect(isSafeForInference('kapan deadline pendaftaran?', null, 'MEDIUM')).toBe(false);
+  });
+
+  test('program recommendation heuristic does not trigger on curriculum detail questions', async () => {
+    const result = await tryStructuredProgramRecommendationAnswer('Program Studi: Sistem Informasi\nDi Sistem Informasi belajar apa saja?', []);
+    expect(result).toBeNull();
   });
 });
 
@@ -377,6 +386,28 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).toMatch(/UTB/i);
     expect(answer).toMatch(/DNUI/i);
     expect(answer).toMatch(/HELP/i);
+  });
+
+  test('double degree international question lists only international partners', async () => {
+    const res = await query('apakah ada di stikom program double degree internasional?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-dual-degree-list');
+
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/DNUI/i);
+    expect(answer).toMatch(/HELP/i);
+    expect(answer).not.toMatch(/UTB\b/i);
+  });
+
+  test('double degree national question lists only UTB', async () => {
+    const res = await query('apakah ada di stikom program double degree nasional?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-dual-degree-list');
+
+    const answer = String(res.answer || '');
+    expect(answer).toMatch(/UTB/i);
+    expect(answer).not.toMatch(/DNUI\b/i);
+    expect(answer).not.toMatch(/HELP\b/i);
   });
 
   test('dual/double degree discount question returns only DPP discount list (no UTB/DNUI/HELP)', async () => {

@@ -12,6 +12,7 @@
     "diag:ocr:deps": "node scripts/debugOcrDeps.js",
     "diag:pdf:text": "node scripts/debugPdfText.js",
     "verify:training:upload": "node scripts/verifyTrainingUpload.js",
+    "audit:rag:academic": "node scripts/auditAcademicRag.js",
     "rag:sync-missing": "node scripts/syncMissingRagIndex.js",
     "build:admin-css": "tailwindcss --input admin-panel.input.css --output admin-panel-legacy.css --minify",
     "dev:admin-css": "tailwindcss --input admin-panel.input.css --output admin-panel-legacy.css --watch",
@@ -35,11 +36,12 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "@prisma/client": "^5.11.1",
+    "@prisma/client": "^5.22.0",
     "@upstash/redis": "^1.36.2",
     "adm-zip": "^0.5.10",
     "axios": "^1.13.6",
     "bcrypt": "^6.0.0",
+    "bcryptjs": "^3.0.3",
     "compression": "^1.8.1",
     "cors": "^2.8.5",
     "dotenv": "^17.2.4",

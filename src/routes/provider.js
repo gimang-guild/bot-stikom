@@ -302,20 +302,7 @@ module.exports = function (provider) {
     // Match variants like: "Baik, kak. Terima kasih atas pertanyaannya." or "Baik kak, terimakasih"
     const headerRe = /^\s*(?:baik[\s,\.:-]*kak|hai[\s,\.:-]*kak)[^\S\r\n]*[\.,!?-]*\s*(?:terima\s?kasih|terimakasih|makasih)(?:\s+atas\s+pertanyaannya?)?[\s\.,!?:-]*/i;
     if (!headerRe.test(raw)) return raw;
-
-    const tone = getBotToneConfig();
-    const openingCandidates = [];
-    if (tone && tone.enabled) {
-      if (tone.opening) openingCandidates.push(tone.opening);
-      openingCandidates.push('Terima kasih, kak — saya bantu jawab ya.');
-      openingCandidates.push('Terima kasih atas pertanyaannya, kak. Ini informasinya:');
-    } else {
-      openingCandidates.push('Terima kasih, saya bantu jawab ya.');
-      openingCandidates.push('Terima kasih atas pertanyaannya. Berikut informasinya:');
-    }
-
-    const replacement = openingCandidates[0] || openingCandidates[Math.floor(Math.random() * openingCandidates.length)];
-    return raw.replace(headerRe, replacement + ' ');
+    return raw.replace(headerRe, '').replace(/^\s+/, '');
   }
 
   function buildFriendlyProcessingMessage() {
@@ -1121,7 +1108,7 @@ module.exports = function (provider) {
             }
           } catch (e) {
             // Don't let post-processing failures break RAG — log and continue.
-            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] RAG fee post-processing failed');
+            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] RAG post-processing failed');
           }
         }
       }
@@ -1538,21 +1525,66 @@ module.exports = function (provider) {
     };
     return map[r] || null;
   }
+    // Explicit fee-question detection used to avoid misrouting program-overview
+    // questions (e.g. "apa itu SI?") into the fee fast-path.
+    function isExplicitFeeQuestion(text) {
+      const t = String(text || '').toLowerCase();
+      if (!t.trim()) return false;
+      return /\b(biaya|uang\s+kuliah|ukt|spp|semester|bayar|pendaftaran|registrasi|dpp|rincian\s+biaya)\b/i.test(t);
+    }
 
-  function titleCaseWords(s) {
-    return String(s || '')
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(w => (w.length <= 2 ? w.toUpperCase() : (w.charAt(0).toUpperCase() + w.slice(1))))
-      .join(' ');
-  }
+    // Central guard: allow fast fee answers only when caller explicitly requested
+    // fee info or when we're in an active pending fee/menu flow.
+    function allowFastFeeFor(routeText, opts) {
+      const o = opts || {};
+      if (o.force) return true;
+      // feeChoice flag should not bypass explicit fee question check; only allow if actually asking about fees
+      if (o.feeChoice && isExplicitFeeQuestion(routeText)) return true;
+      if (o.pendingMenuCost || o.pendingFeeBreakdownOffer || o.pendingFeeDetail || o.pendingRegistrationCostOffer) return isExplicitFeeQuestion(routeText);
+      return isExplicitFeeQuestion(routeText);
+    }
 
-  function cleanProgramName(rawName) {
-    let s = String(rawName || '').replace(/\s{2,}/g, ' ').trim();
-    if (!s) return '';
+    function logRouteDecision(query, detectedProgram, intent, isFeeQuestionFlag, selectedRoute) {
+      try {
+        logger.info({ query, detectedProgram, intent, isFeeQuestion: !!isFeeQuestionFlag, selectedRoute }, '[Provider] Route selection');
+        try {
+          if (!global.__provider_debug_decisions) global.__provider_debug_decisions = [];
+          global.__provider_debug_decisions.push({ query, detectedProgram, intent, isFeeQuestion: !!isFeeQuestionFlag, selectedRoute, ts: Date.now() });
+        } catch (e) {
+          // ignore
+        }
+      } catch (e) {
+        // swallow
+      }
+    }
 
+    function logProgramRetrievalAudit({ question, detectedProgram, canonicalProgram, programSpecificQuestion, detectedIntent, selectedRoute, retrievalQuery, topChunks }) {
+      try {
+        const chunks = Array.isArray(topChunks) ? topChunks.slice(0, 6).map((chunk) => ({
+          id: chunk && chunk.id != null ? chunk.id : null,
+          filename: chunk && chunk.filename ? chunk.filename : null,
+          trainingId: chunk && chunk.trainingId ? chunk.trainingId : null,
+          divisionKey: chunk && chunk.divisionKey ? chunk.divisionKey : null,
+          score: typeof chunk.score === 'number' ? chunk.score : (typeof chunk.compositeScore === 'number' ? chunk.compositeScore : null),
+          snippet: String(chunk && chunk.chunk ? chunk.chunk : '').replace(/\s+/g, ' ').trim().slice(0, 200)
+        })) : [];
+
+        logger.info({ question, detectedProgram, canonicalProgram, programSpecificQuestion, detectedIntent, selectedRoute, retrievalQuery, topChunks: chunks }, '[Provider] Program retrieval audit');
+        try {
+          if (!global.__provider_debug_retrievals) global.__provider_debug_retrievals = [];
+          global.__provider_debug_retrievals.push({ question, detectedProgram, canonicalProgram, programSpecificQuestion, detectedIntent, selectedRoute, retrievalQuery, topChunks: chunks, ts: Date.now() });
+        } catch (e) {
+          // ignore
+        }
+      } catch (e) {
+        // swallow
+      }
+    }
+
+    function cleanProgramName(rawName) {
     // Remove noisy/uncertain notes that should not be shown to users.
+    let s = String(rawName || '');
+
     // Example: "(prodi spesifik tidak terlihat jelas)"
     s = s.replace(/\(\s*prodi\s+spesifik\s+tidak\s+terlihat\s+j?elas\s*\)/gi, '');
     s = s.replace(/\bprodi\s+spesifik\s+tidak\s+terlihat\s+j?elas\b/gi, '');
@@ -2785,6 +2817,7 @@ module.exports = function (provider) {
   }
 
   function buildFastFeeAnswer(program, choice, feeBasics, opts) {
+    try { logger.info({ program, choice }, '[Provider] buildFastFeeAnswer called'); } catch (e) {}
     if (!choice || !feeBasics) return null;
 
     const options = (opts && typeof opts === 'object') ? opts : {};
@@ -5271,11 +5304,6 @@ module.exports = function (provider) {
     // Remove legacy intro that duplicates the requested template.
     out = out.replace(/^(?:Baik,?\s*kak\.?\s*)?(?:Terima\s*kasih|Terimakasih)\s+atas\s+pertanyaan(?:an)?(nya)?\.?\s*\n+/i, '');
 
-    const hasNewIntro = /^\*Halo,\s*selamat\s+/i.test(out) || /^Halo,\s*selamat\s+/i.test(out);
-    const prefix = hasNewIntro
-      ? ''
-      : `*Halo, selamat ${getWitaDayPart(new Date())}*\n*Terimakasih atas pertanyaannya.*\n\n`;
-
     // Append recommended follow-up questions unless the answer already contains them.
     const alreadyHasFollowups =
       /Rekomendasi\s+pertanyaan\s+berikutnya\s*:/i.test(out) ||
@@ -5283,7 +5311,7 @@ module.exports = function (provider) {
       /Apakah\s+Kakak\s+ingin\s+dijelaskan\s+tentang\?/i.test(out);
 
     const suffix = alreadyHasFollowups ? '' : `\n\n${buildRecommendedFollowupQuestions(inboundUserText)}`;
-    return `${prefix}${out}${suffix}`.trim();
+    return `${out}${suffix}`.trim();
   }
 
   function isAcknowledgementOnly(text) {
@@ -5542,10 +5570,11 @@ module.exports = function (provider) {
     const isShort = tl.length <= parseInt(process.env.CONTEXT_FOLLOWUP_MAX_LEN || '80', 10);
     const hasQuestionWord = /\b(kapan|dimana|di\s+mana|berapa|gimana|bagaimana|kenapa|kok|apa|yang\s+mana)\b/i.test(tl);
     const hasReferential = /\b(itu|ini|tersebut|yg|yang\s+(tadi|sebelumnya|kemarin|barusan)|lanjut(kan)?|terus|trus|detail(nya)?|rincian(nya)?|jelas(in)?|maksud(nya)?)\b/i.test(tl);
+    const hasPlainApaItu = /^\s*apa\s+itu\b/i.test(tl);
     const hasQMark = t.includes('?');
 
-    // If it looks like a referential follow-up, treat it as such.
-    if (hasReferential) return true;
+    // If it looks like a referential follow-up, treat it as such, but not a plain "apa itu ..." question.
+    if (hasReferential && !hasPlainApaItu) return true;
 
     // If it's a short question, assume it may depend on prior context.
     if (isShort && (hasQuestionWord || hasQMark)) return true;
@@ -5588,7 +5617,28 @@ module.exports = function (provider) {
       }
     }
 
+    // If the text is clearly a program-specific question, allow short codes
+    // like "SI" / "TI" / "BD" / "SK" even without explicit "program studi".
+    if (looksLikeProgramSpecificQuestion(text)) {
+      const loose = /\b(ti|si|bd|sk)\b/i.exec(t);
+      if (loose && loose[1]) {
+        const code = loose[1].toLowerCase();
+        if (code === 'ti') return 'Teknologi Informasi';
+        if (code === 'si') return 'Sistem Informasi';
+        if (code === 'bd') return 'Bisnis Digital';
+        if (code === 'sk') return 'Sistem Komputer';
+      }
+    }
+
     return null;
+  }
+
+  function detectProgram(text) {
+    return extractSpecificProgramHint(text) || extractProgramHint(text) || null;
+  }
+
+  function canonicalizeProgram(rawName) {
+    return cleanProgramName(canonicalizeProgramLabel(rawName));
   }
 
   function extractNonS1ProgramHint(text) {
@@ -6165,6 +6215,9 @@ module.exports = function (provider) {
   router.post('/webhook', providerWebhookAuth, async (req, res) => {
     const chatId = req.body.chatId;
     let text = req.body.text;
+    try {
+      logger.info({ detectIntent: (typeof detectIntent === 'function' ? detectIntent(text) : null), programHint: (typeof extractProgramHint === 'function' ? extractProgramHint(text) : null) }, '[Provider DEBUG] incoming intent/programHint');
+    } catch (e) {}
     // Prefer stable WhatsApp message ids when present.
     const messageIdRaw = req.body.whatsappMessageId || req.body.messageId || req.body.id || null;
     const messageId = messageIdRaw ? String(messageIdRaw) : null;
@@ -8352,7 +8405,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               try {
                 if (allowBundledIndex) {
                   const feeBasics = extractFeeBasicsFromBundledIndex();
-                  const fast = buildFastFeeAnswer(program, 'semester', feeBasics);
+                  const routeText = String((typeof trimmed !== 'undefined' && trimmed) ? trimmed : (typeof text !== 'undefined' ? text : '')).trim();
+                  const allowFast = allowFastFeeFor(routeText, { pendingMenuCost: !!(sessionData && sessionData.pendingMenuCost) });
+                  logRouteDecision(routeText, program, (typeof detectIntent === 'function' ? detectIntent(routeText) : null), isExplicitFeeQuestion(routeText), allowFast ? 'fee_fast' : 'skip_fee_fast');
+                  const fast = allowFast ? buildFastFeeAnswer(program, 'semester', feeBasics) : null;
                   if (fast) {
                     await sendBotMessage(chatId, fast);
                     return res.send({ ok: true, source: 'pending_menu_cost_answer', program, fast: true, choice: 'semester' });
@@ -8811,29 +8867,32 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
 
             // Prefer deterministic breakdown from bundled index.
-            try {
-              if (allowBundledIndex) {
-                const feeBasics = extractFeeBasicsFromBundledIndex();
-                const fast = buildFastFeeAnswer(programHint, 'breakdown', feeBasics);
-                if (fast) {
-                  await sendBotMessage(chatId, fast);
-                  try {
-                    const currentState = session ? session.state : 'root';
-                    const prevData = sessionData || {};
-                    const newData = {
-                      ...prevData,
-                      pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programHint || null }
-                    };
-                    await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
-                  } catch (e) {
-                    logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (fee_breakdown_offer_answer_fast)');
+              try {
+                if (allowBundledIndex) {
+                  const feeBasics = extractFeeBasicsFromBundledIndex();
+                  const routeText = String((typeof trimmed !== 'undefined' && trimmed) ? trimmed : (typeof text !== 'undefined' ? text : '')).trim();
+                  const allowFast = allowFastFeeFor(routeText, { pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), feeChoice: !!feeChoice });
+                  logRouteDecision(routeText, programHint, (typeof detectIntent === 'function' ? detectIntent(routeText) : null), isExplicitFeeQuestion(routeText), allowFast ? 'fee_fast' : 'skip_fee_fast');
+                  const fast = allowFast ? buildFastFeeAnswer(programHint, 'breakdown', feeBasics) : null;
+                  if (fast) {
+                    await sendBotMessage(chatId, fast);
+                    try {
+                      const currentState = session ? session.state : 'root';
+                      const prevData = sessionData || {};
+                      const newData = {
+                        ...prevData,
+                        pendingFollowupChoice: { type: 'post_fee_options', ts: new Date().toISOString(), program: programHint || null }
+                      };
+                      await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                    } catch (e) {
+                      logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (fee_breakdown_offer_answer_fast)');
+                    }
+                    return res.send({ ok: true, source: 'fee_breakdown_offer_answer_fast', program: programHint });
                   }
-                  return res.send({ ok: true, source: 'fee_breakdown_offer_answer_fast', program: programHint });
                 }
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Fee breakdown fast path failed');
               }
-            } catch (e) {
-              logger.warn({ err: e.message }, '[Provider] Fee breakdown fast path failed');
-            }
 
             // Fallback to RAG if enabled.
             try {
@@ -10200,7 +10259,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const feeBasicsEarly = extractFeeBasicsFromBundledIndex();
             // internal debug removed
             const effectiveChoiceEarly = (programFromText && 'pendaftaran') ? 'breakdown' : 'pendaftaran';
-            const fastEarly = buildFastFeeAnswer(programFast, effectiveChoiceEarly, feeBasicsEarly, { showProgramLabel });
+            const routeTextEarly = String(trimmed || text || '').trim();
+            const allowFastEarly = allowFastFeeFor(routeTextEarly, { feeChoice: true, pendingFeeDetail: !!(sessionData && sessionData.pendingFeeDetail) });
+            logRouteDecision(routeTextEarly, programFast, (typeof detectIntent === 'function' ? detectIntent(routeTextEarly) : null), isExplicitFeeQuestion(routeTextEarly), allowFastEarly ? 'fee_fast' : 'skip_fee_fast');
+            const fastEarly = allowFastEarly ? buildFastFeeAnswer(programFast, effectiveChoiceEarly, feeBasicsEarly, { showProgramLabel }) : null;
             // internal debug removed
             if (fastEarly) {
               try {
@@ -10460,7 +10522,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               const feeBasics = extractFeeBasicsFromBundledIndex();
               if (!mentionsDiscountOrWave && feeBasics && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester')) {
                 const effectiveChoice = (programFromText && (feeChoice === 'pendaftaran' || feeChoice === 'dpp' || feeChoice === 'semester')) ? 'breakdown' : feeChoice;
-                const fast = buildFastFeeAnswer(programFast, effectiveChoice, feeBasics, { showProgramLabel });
+                const routeTextReg = String(trimmed || text || '').trim();
+                const allowFastReg = allowFastFeeFor(routeTextReg, { feeChoice: !!feeChoice, pendingFeeDetail: !!(sessionData && sessionData.pendingFeeDetail) });
+                logRouteDecision(routeTextReg, programFast, (typeof detectIntent === 'function' ? detectIntent(routeTextReg) : null), isExplicitFeeQuestion(routeTextReg), allowFastReg ? 'fee_fast' : 'skip_fee_fast');
+                const fast = allowFastReg ? buildFastFeeAnswer(programFast, effectiveChoice, feeBasics, { showProgramLabel }) : null;
                 if (fast) {
                   const shouldOfferFeeBreakdown = false;
 
@@ -11405,7 +11470,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const gel = parseGelombang(trimmedFee);
           if (gel) {
             const feeBasics = extractFeeBasicsFromBundledIndex();
-            const fast = buildFastFeeAnswer(programFromText, 'breakdown', feeBasics, { showProgramLabel: true, wave: gel });
+            const routeTextGel = String(trimmedFee || text || '').trim();
+            const allowFastGel = allowFastFeeFor(routeTextGel, { feeChoice: !!feeChoice });
+            logRouteDecision(routeTextGel, programFromText, (typeof detectIntent === 'function' ? detectIntent(routeTextGel) : null), isExplicitFeeQuestion(routeTextGel), allowFastGel ? 'fee_fast' : 'skip_fee_fast');
+            const fast = allowFastGel ? buildFastFeeAnswer(programFromText, 'breakdown', feeBasics, { showProgramLabel: true, wave: gel }) : null;
             if (fast) {
               await sendBotMessage(chatId, String(fast || '').trim());
               try {
@@ -11427,7 +11495,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         if (allowFast && !mentionsDiscountOrWave && feeChoice && allowBundledIndex) {
           const feeBasics = extractFeeBasicsFromBundledIndex();
-          const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
+          const routeTextFast = String(trimmedFee || text || '').trim();
+          const allowFastMain = allowFastFeeFor(routeTextFast, { feeChoice: !!feeChoice, pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+          logRouteDecision(routeTextFast, programFast, (typeof detectIntent === 'function' ? detectIntent(routeTextFast) : null), isExplicitFeeQuestion(routeTextFast), allowFastMain ? 'fee_fast' : 'skip_fee_fast');
+          const fast = allowFastMain ? buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel }) : null;
           if (fast) {
             const shouldOfferFeeBreakdown = feeChoice !== 'breakdown';
 
@@ -12174,7 +12245,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 try {
                   if (inferred === 'breakdown' && allowBundledIndex) {
                     const feeBasics = extractFeeBasicsFromBundledIndex();
-                    const fast = buildFastFeeAnswer(programPick, 'breakdown', feeBasics);
+                    const routeTextPick = String(pendingQuestion || text || '').trim();
+                    const allowFastPick = allowFastFeeFor(routeTextPick, { feeChoice: inferred === 'breakdown' });
+                    logRouteDecision(routeTextPick, programPick, (typeof detectIntent === 'function' ? detectIntent(routeTextPick) : null), isExplicitFeeQuestion(routeTextPick), allowFastPick ? 'fee_fast' : 'skip_fee_fast');
+                    const fast = allowFastPick ? buildFastFeeAnswer(programPick, 'breakdown', feeBasics) : null;
                     if (fast) {
                       await sendBotMessage(chatId, fast);
                       try {
@@ -12215,7 +12289,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   if (allowBundledIndex) {
                     const choice = inferred;
                     const feeBasics = extractFeeBasicsFromBundledIndex();
-                    const fast = buildFastFeeAnswer(programPick, choice, feeBasics);
+                    const routeTextPick = String(pendingQuestion || text || '').trim();
+                    const allowFastPick = allowFastFeeFor(routeTextPick, { feeChoice: choice === 'breakdown' });
+                    logRouteDecision(routeTextPick, programPick, (typeof detectIntent === 'function' ? detectIntent(routeTextPick) : null), isExplicitFeeQuestion(routeTextPick), allowFastPick ? 'fee_fast' : 'skip_fee_fast');
+                    const fast = allowFastPick ? buildFastFeeAnswer(programPick, choice, feeBasics) : null;
                     if (fast) {
                       const out = String(fast || '').trim() + offerSuffix;
                       await sendBotMessage(chatId, out.trim());
@@ -12230,13 +12307,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                           await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
                         }
                       } catch (e) {
-                        logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (tuition_fee_program_pick_fast)');
+                        logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFollowupChoice (tuition_fee_program_pick_fast fallback)');
                       }
-                      return res.send({ ok: true, source: 'tuition_fee_program_pick_fast', program: programPick, choice });
+                      return res.send({ ok: true, source: 'tuition_fee_program_pick_fast', program: programPick, choice: choice });
                     }
                   }
                 } catch (e) {
-                  logger.warn({ err: e.message }, '[Provider] Tuition-fee fast fallback failed');
+                  logger.warn({ err: e.message }, '[Provider] Tuition-fee deterministic fallback failed');
                 }
               }
 
@@ -12321,7 +12398,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         //   but add conversation transcript to improve the final answer.
         if (enableContextFollowups && trimmed && !/^\d+$/.test(trimmed) && !isSimpleGreeting(trimmed)) {
           const isUltraShort = trimmed.length <= 24;
-          const isReferential = /\b(itu|yang\s+tadi|yang\s+sebelumnya|lanjut|lanjutkan|terus|trus|detail|rincian)\b/i.test(trimmed);
+          const isReferential = /\b(?:yang\s+tadi|yang\s+sebelumnya|lanjut|lanjutkan|terus|trus|detail|rincian)\b/i.test(trimmed)
+            || (/\bitu\b/i.test(trimmed) && !/^\s*apa\s+itu\b/i.test(trimmed));
 
           // Special: if the bot just asked for 2–3 hobby/activity examples,
           // treat the user's short activity reply (e.g. "membuat robot") as a continuation.
@@ -12336,7 +12414,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const shortActivityOnly = trimmed.length <= 80 &&
               !/\b(jurusan|prodi|program\s+studi|cocok|cocoknya|cocokan|kuliah|masuk|ambil|rekomendasi|saran)\b/i.test(trimmed) &&
               !isShortAffirmation(trimmed) &&
-              !isShortNegation(trimmed);
+              !isShortNegation(trimmed) &&
+              !looksLikeProgramSpecificQuestion(trimmed);
 
             if (!ragOptions && pendingFresh && shortActivityOnly) {
               const activity = trimmed;
@@ -12416,6 +12495,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             const pending = extractPendingExplainIntentFromLastBot(ctx.lastBot);
             const answerQ = pending || (ctx.lastUser ? `Tolong jelaskan lebih detail tentang: ${ctx.lastUser}` : 'Tolong jelaskan lebih detail sesuai pembahasan sebelumnya.');
+            // Use current user message for fee detection, not pending question
+            const currentUserMessage = String(text || '');
 
             const programFromContext = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser);
             const programFromSession =
@@ -12427,8 +12508,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
             // Try deterministic bundled-index fast answer for cost breakdown follow-ups.
             // Keep this STRICT: do not hijack cicilan/skema pembayaran questions.
-            const pendingLooksLikeBreakdown = pending && /(?:rincian\s+biaya|biaya\s+pendidikan|DPP|per\s+semester|registrasi|atribut|perlengkapan)/i.test(answerQ);
-            const pendingLooksLikeInstallment = pending && /(?:cicil|cicilan|skema\s+pembayaran|pembayaran\s*(?:per\s+komponen|bertahap))/i.test(answerQ);
+            // CRITICAL: Check CURRENT USER MESSAGE, not pending question, for fee intent
+            const pendingLooksLikeBreakdown = pending && /(?:rincian\s+biaya|biaya\s+pendidikan|DPP|per\s+semester|registrasi|atribut|perlengkapan)/i.test(currentUserMessage);
+            const pendingLooksLikeInstallment = pending && /(?:cicil|cicilan|skema\s+pembayaran|pembayaran\s*(?:per\s+komponen|bertahap))/i.test(currentUserMessage);
 
             // If the bot offered a breakdown but didn't specify the program, don't auto-pick from session.
             // Ask the user to choose a program first (per tests).
@@ -12460,7 +12542,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               try {
                 console.log('[DEBUG] followup fast fee', { pending: String(pending).slice(0, 120), program, allowBundledIndex });
                 const feeBasics = extractFeeBasicsFromBundledIndex();
-                const fast = buildFastFeeAnswer(program, 'breakdown', feeBasics);
+                const routeTextFollow = String(text || '').trim();
+                const allowFastFollow = allowFastFeeFor(routeTextFollow, { pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), feeChoice: true });
+                logRouteDecision(routeTextFollow, program, (typeof detectIntent === 'function' ? detectIntent(routeTextFollow) : null), isExplicitFeeQuestion(routeTextFollow), allowFastFollow ? 'fee_fast' : 'skip_fee_fast');
+                const fast = allowFastFollow ? buildFastFeeAnswer(program, 'breakdown', feeBasics) : null;
                 if (fast) {
                   await sendBotMessage(chatId, fast);
                   try {
@@ -12532,59 +12617,59 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const hasTranscript = !!(ctx && ctx.transcript);
             const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
 
+            const explicitCurrentQuestionMatch = /\bPertanyaan user saat ini:\s*(.+)$/i.exec(trimmed);
+            const normalizedTrimmed = explicitCurrentQuestionMatch ? String(explicitCurrentQuestionMatch[1]).trim() : trimmed;
+
             // Help retrieval for short follow-ups that depend on prior context.
             // This is especially important for cost/fee questions where the follow-up
             // omits the program name (e.g. "bisa hitungkan totalnya?").
-            const referential = /\b(itu|ini|tersebut|yang\s+(tadi|sebelumnya|kemarin|barusan)|yg)\b/i.test(trimmed);
-            const looksLikeCostFollowup = /\b(total|totalnya|rincian|detail|biaya|dpp|semester|per\s*semester|pendaftaran|registrasi|potongan|diskon|gelombang)\b/i.test(trimmed);
-            const canBorrowLastUser = !!(ctx && ctx.lastUser && trimmed.length <= 80);
+            const referential = (/\b(itu|ini|tersebut|yang\s+(tadi|sebelumnya|kemarin|barusan)|yg)\b/i.test(normalizedTrimmed) && !/^\s*apa\s+itu\b/i.test(normalizedTrimmed));
+            const looksLikeCostFollowup = /\b(total|totalnya|rincian|detail|biaya|dpp|semester|per\s*semester|pendaftaran|registrasi|potongan|diskon|gelombang)\b/i.test(normalizedTrimmed);
+            const canBorrowLastUser = !!(ctx && ctx.lastUser && normalizedTrimmed.length <= 80);
 
-            // Special case: user only replies with a wave ("gelombang 1") after the bot talked about discounts/schedule/cost.
-            // Turn it into a specific question so RAG doesn't ask "Anda ingin info apa" again.
-            const gel = parseGelombang(trimmed);
+            const gel = parseGelombang(normalizedTrimmed);
             let waveSpecialHandled = false;
-            if (gel && looksLikeWaveOnlyFollowup(trimmed) && ctx && ctx.lastBot) {
+            if (gel && looksLikeWaveOnlyFollowup(normalizedTrimmed) && ctx && ctx.lastBot) {
               const inferred = inferWaveIntentFromLastBot(ctx.lastBot);
               if (inferred === 'discount') {
                 ragQuestion = `potongan biaya pendaftaran gelombang ${gel}`;
                 if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
                 if (hasTranscript) {
-                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `potongan pendaftaran gelombang ${gel}` }) };
+                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, normalizedTrimmed, { intentLabel: `potongan pendaftaran gelombang ${gel}` }) };
                 }
                 waveSpecialHandled = true;
               } else if (inferred === 'schedule') {
                 ragQuestion = `jadwal pendaftaran gelombang ${gel}`;
                 if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
                 if (hasTranscript) {
-                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `jadwal gelombang ${gel}` }) };
+                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, normalizedTrimmed, { intentLabel: `jadwal gelombang ${gel}` }) };
                 }
                 waveSpecialHandled = true;
               } else if (inferred === 'cost') {
                 ragQuestion = `rincian biaya pendaftaran gelombang ${gel}`;
                 if (programHint) ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
                 if (hasTranscript) {
-                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed, { intentLabel: `biaya untuk gelombang ${gel}` }) };
+                  ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, normalizedTrimmed, { intentLabel: `biaya untuk gelombang ${gel}` }) };
                 }
                 waveSpecialHandled = true;
               }
             }
 
-            // If not handled by the wave-only special case above, do normal follow-up anchoring.
             if (!waveSpecialHandled && !ragOptions && (referential || looksLikeCostFollowup) && canBorrowLastUser) {
-              ragQuestion = `${ctx.lastUser}\nFollow-up: ${trimmed}`;
+              ragQuestion = `${ctx.lastUser}\nFollow-up: ${normalizedTrimmed}`;
             } else if (!waveSpecialHandled && !ragOptions) {
-              ragQuestion = trimmed;
+              ragQuestion = normalizedTrimmed;
             }
 
-            // Anchor retrieval to the last known program when the follow-up is cost/total-like.
-            // This prevents drift (e.g., jumping to a different prodi) on short follow-ups.
             if (programHint && (referential || looksLikeCostFollowup) && !/^Program Studi:/i.test(ragQuestion)) {
               ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
             }
 
-            if (hasTranscript) {
-              // Use stricter follow-up instruction to prevent topic drift.
-              ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, trimmed) };
+            const isStandaloneProgramQuestion = !!extractSpecificProgramHint(text) && !referential && !looksLikeCostFollowup && normalizedTrimmed.endsWith('?');
+            const skipFollowupAnswerQuestion = isStandaloneProgramQuestion || !!explicitCurrentQuestionMatch;
+
+            if (hasTranscript && !skipFollowupAnswerQuestion) {
+              ragOptions = { conversationContext: ctx.transcript, answerQuestion: buildFollowupAnswerQuestion(ctx, normalizedTrimmed) };
             }
           }
         }
@@ -12684,7 +12769,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           if (!mentionsDiscountOrWave && feeChoice && allowBundledIndex) {
             const feeBasics = extractFeeBasicsFromBundledIndex();
-            const fast = buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel });
+            const routeTextFast = String(text || '').trim();
+            const allowFastMain = allowFastFeeFor(routeTextFast, { feeChoice: !!feeChoice, pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+            logRouteDecision(routeTextFast, programFast, (typeof detectIntent === 'function' ? detectIntent(routeTextFast) : null), isExplicitFeeQuestion(routeTextFast), allowFastMain ? 'fee_fast' : 'skip_fee_fast');
+            const fast = allowFastMain ? buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel }) : null;
             if (fast) {
               const shouldOfferFeeBreakdown =
                 (feeChoice === 'semester' || feeChoice === 'pendaftaran' || feeChoice === 'dpp') &&
@@ -12756,6 +12844,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         const ragResult = await ragQueryWithEval(chatId, ragQuestion, topK, ragOptions);
+        try {
+          const detectedProgram = detectProgram(text);
+          const canonicalProgram = detectedProgram ? canonicalizeProgram(detectedProgram) : null;
+          const programSpecificQuestion = looksLikeProgramSpecificQuestion(text);
+          const detectedIntent = (typeof detectIntent === 'function') ? detectIntent(text) : null;
+          const selectedRoute = ragResult && ragResult.source ? ragResult.source : 'rag';
+          const retrievalQuery = String(ragQuestion || '').trim();
+          const topChunks = Array.isArray(ragResult && ragResult.contexts) ? ragResult.contexts : [];
+          logProgramRetrievalAudit({ question: text, detectedProgram, canonicalProgram, programSpecificQuestion, detectedIntent, selectedRoute, retrievalQuery, topChunks });
+        } catch (e) {
+          // swallow logging failure
+        }
+
         if (ragResult.success && ragResult.answer) {
           // If RAG returns a clear "info not in data" / mismatched answer, try non-AI website excerpt fallback.
           // This improves coverage for in-scope questions that exist on the official STIKOM website.

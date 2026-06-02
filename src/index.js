@@ -42,10 +42,11 @@ function redactDatabaseUrl(raw) {
 
 function resolveDotenvPath() {
   const explicit = process.env.DOTENV_CONFIG_PATH ? String(process.env.DOTENV_CONFIG_PATH).trim() : '';
+  const hasLocalEnv = fileExists(path.join(__dirname, '..', '.env.local'));
   const hasProdLocal = fileExists(prodLocalEnvAbs);
 
   if (!isProductionEnv) {
-    return { dotenvPath: explicit || '.env', explicit: explicit || null, usedProdLocalOverride: false };
+    return { dotenvPath: explicit || (hasLocalEnv ? '.env.local' : '.env'), explicit: explicit || null, usedProdLocalOverride: false };
   }
 
   // Production:
@@ -150,6 +151,7 @@ const { MockWhatsAppProvider } = require('./providers/whatsappProvider');
 const providerRouterFactory = require('./routes/provider');
 const adminRouterFactory = require('./routes/admin');
 const watiWebhookRouter = require('./routes/watiWebhook');
+const fonnteWebhookRouter = require('./routes/fonnteWebhook');
 
 // Middleware: auth, validation, rate limit
 const { verifyToken, createAuthRoute } = require('./middleware/auth');
@@ -170,11 +172,14 @@ const { disconnect: disconnectPrisma } = require('./db');
 // Buat instance Express dan middleware dasar
 const app = express();
 
+// Check if production early so we can use it in helmet config
+const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+
 // If running behind a reverse proxy (Nginx/Cloudflare), enable trust proxy so req.ip is the real client.
 // Set TRUST_PROXY=true to force-enable. Set TRUST_PROXY=false to force-disable.
 try {
   const trustProxyEnv = String(process.env.TRUST_PROXY || '').toLowerCase();
-  const isProdEnv = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const isProdEnv = isProduction;
   const trustProxyEnabled = trustProxyEnv === 'true' || (isProdEnv && trustProxyEnv !== 'false');
   if (trustProxyEnabled) {
     app.set('trust proxy', 1);
@@ -200,17 +205,16 @@ app.use(helmet({
       frameSrc: ["'self'", 'blob:']
     }
   },
-  hsts: {
+  hsts: isProduction ? {
     maxAge: 31536000, // 1 year
     includeSubDomains: true,
     preload: true
-  }
+  } : false
 }));
 
 // === MIDDLEWARE - PENTING: Urutan middleware penting! ===
 // 2. CORS untuk admin panel / frontend
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean);
-const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
 // Backward-compat switch: explicitly allow any origin in production.
 // Recommended: keep this false and set ALLOWED_ORIGINS.
 const allowAnyOriginInProduction = String(process.env.CORS_ALLOW_ANY_ORIGIN || '').toLowerCase() === 'true';
@@ -455,10 +459,14 @@ app.use('/auth', rateLimitMiddleware(authRateLimitMax, rateLimitWindow), createA
 let provider = new MockWhatsAppProvider();
 
 const whatsappProvider = String(process.env.WHATSAPP_PROVIDER || '').toLowerCase();
+const isWhatsvaMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('whatsva.id') ||
+  whatsappProvider === 'whatsva';
 const isWatiMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati') ||
   whatsappProvider === 'wati';
+const isFonnteMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('fonnte.com') ||
+  whatsappProvider === 'fonnte';
 
-if (whatsappProvider === 'business' || whatsappProvider === 'wati') {
+if (whatsappProvider === 'business' || whatsappProvider === 'wati' || whatsappProvider === 'whatsva' || whatsappProvider === 'fonnte') {
   const { WhatsAppBusinessProvider } = require('./providers/whatsappBusinessProvider');
   
   const apiKey = process.env.WHATSAPP_API_KEY;
@@ -467,34 +475,48 @@ if (whatsappProvider === 'business' || whatsappProvider === 'wati') {
 
   const missingForMeta = !apiKey || !phoneNumberId;
   const missingForWati = !apiKey;
-  const missingCreds = isWatiMode ? missingForWati : missingForMeta;
+  const missingForWhatsva = !((process.env.WHATSAPP_INSTANCE_KEY || process.env.WHATSAPP_API_KEY || '').toString().trim());
+  const missingForFonnte = !apiKey;
+  const missingCreds = isWhatsvaMode ? missingForWhatsva : (isWatiMode ? missingForWati : (isFonnteMode ? missingForFonnte : missingForMeta));
 
   if (missingCreds) {
     logger.error(
-      isWatiMode
+      isWhatsvaMode
+        ? '[Server] ✗ WhatsVA mode: Missing credentials (WHATSAPP_INSTANCE_KEY)'
+        : isWatiMode
         ? '[Server] ✗ WATI mode: Missing credentials (WHATSAPP_API_KEY)'
+        : isFonnteMode
+        ? '[Server] ✗ Fonnte mode: Missing credentials (WHATSAPP_API_KEY)'
         : '[Server] ✗ WhatsApp Business API: Missing credentials (API_KEY or PHONE_NUMBER_ID)'
     );
     logger.warn('[Server] Falling back to Mock provider');
   } else {
     provider = new WhatsAppBusinessProvider(
-      apiKey,
-      phoneNumberId || 'wati',
+      isWhatsvaMode ? (process.env.WHATSAPP_INSTANCE_KEY || apiKey) : apiKey,
+      phoneNumberId || (isWhatsvaMode ? 'whatsva' : (isFonnteMode ? 'fonnte' : 'wati')),
       businessAccountId
     );
     
     // Setup webhook untuk incoming messages
     // - Meta Cloud API uses POST /webhook
     // - WATI should use POST /wati/webhook and forward internally to /provider/webhook
-    if (!isWatiMode) {
+    if (!isWatiMode && !isWhatsvaMode && !isFonnteMode) {
       const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'default_verify_token';
       provider.setupWebhook(app, verifyToken);
-    } else {
+    } else if (isWatiMode) {
       logger.info('[Server] WATI mode detected: skipping /webhook (Meta) handler; using /wati/webhook');
+    } else if (isFonnteMode) {
+      logger.info('[Server] Fonnte mode detected: skipping /webhook (Meta) handler; using /fonnte/webhook');
+    } else {
+      logger.info('[Server] WhatsVA mode detected: skipping /webhook (Meta) handler; using external gateway webhook');
     }
     
-    logger.info(isWatiMode
+    logger.info(isWhatsvaMode
+      ? '[Server] ✓ WhatsApp Provider: WhatsVA (production)'
+      : isWatiMode
       ? '[Server] ✓ WhatsApp Provider: WATI (production)'
+      : isFonnteMode
+      ? '[Server] ✓ WhatsApp Provider: Fonnte (production)'
       : '[Server] ✓ WhatsApp Provider: Business API (production)');
   }
 } else {
@@ -534,12 +556,20 @@ app.use('/provider', providerRouterFactory(provider));
 // Simple WATI-only webhook (no Meta/Graph API). Mount at /wati/webhook
 app.use('/wati', watiWebhookRouter);
 
+// Fonnte webhook (free gateway / unofficial API). Mount at /fonnte/webhook
+app.use('/fonnte', fonnteWebhookRouter);
+
 // Compatibility: many WATI setups point the callback to `/webhook`.
 // In WATI mode we also accept `/webhook` as an alias so inbound messages
 // are not dropped silently.
 if (isWatiMode) {
   app.use('/', watiWebhookRouter);
   logger.info('[Server] WATI mode: accepting inbound webhooks at /wati/webhook and /webhook');
+}
+
+if (isFonnteMode) {
+  app.use('/', fonnteWebhookRouter);
+  logger.info('[Server] Fonnte mode: accepting inbound webhooks at /fonnte/webhook and /webhook');
 }
 
 // Telegram webhook for incident alerts + interactive repair confirmation

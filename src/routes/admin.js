@@ -2920,6 +2920,8 @@ router.get('/whatsapp/config', async (req, res, next) => {
 
     const isWatiMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati') ||
       String(process.env.WHATSAPP_PROVIDER || '').toLowerCase() === 'wati';
+    const isFonnteMode = (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('fonnte.com') ||
+      String(process.env.WHATSAPP_PROVIDER || '').toLowerCase() === 'fonnte';
     
     const config = {
       provider: process.env.WHATSAPP_PROVIDER || 'mock',
@@ -2927,10 +2929,11 @@ router.get('/whatsapp/config', async (req, res, next) => {
       businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID ? '***' + process.env.WHATSAPP_BUSINESS_ACCOUNT_ID.slice(-6) : '',
       webhookVerifyToken: process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '',
       webhookUrl: process.env.WHATSAPP_WEBHOOK_URL || '',
-      isConfigured: isWatiMode
+      isConfigured: isWatiMode || isFonnteMode
         ? Boolean(process.env.WHATSAPP_API_KEY)
         : Boolean(process.env.WHATSAPP_API_KEY && process.env.WHATSAPP_PHONE_NUMBER_ID),
-      isWatiMode
+      isWatiMode,
+      isFonnteMode
     };
 
     res.send(config);
@@ -2990,6 +2993,12 @@ router.post('/whatsapp/config', async (req, res, next) => {
       });
     }
 
+    if ((provider === 'wati' || provider === 'fonnte') && !apiKey) {
+      return res.status(400).send({
+        error: 'API Key wajib untuk WATI/Fonnte provider'
+      });
+    }
+
     // Dalam production, simpan ke secure config service (AWS Secrets Manager, Vault, dll)
     // Untuk development, update process.env sementara
     if (apiKey) process.env.WHATSAPP_API_KEY = apiKey;
@@ -3013,7 +3022,7 @@ router.post('/whatsapp/config', async (req, res, next) => {
       config: {
         provider: process.env.WHATSAPP_PROVIDER,
         phoneNumberId: '***' + (phoneNumberId || '').slice(-6),
-        isConfigured: !!(apiKey && phoneNumberId)
+        isConfigured: provider === 'business' ? !!(apiKey && phoneNumberId) : !!apiKey
       }
     });
   } catch (err) {
@@ -3030,7 +3039,7 @@ router.post('/whatsapp/health', async (req, res, next) => {
   try {
     console.log('[POST /admin/whatsapp/health] Testing WhatsApp connection...');
 
-    if (process.env.WHATSAPP_PROVIDER !== 'business') {
+    if (!['business', 'wati', 'fonnte'].includes(String(process.env.WHATSAPP_PROVIDER || '').toLowerCase())) {
       return res.send({ 
         healthy: false, 
         error: 'WhatsApp Business API tidak diaktifkan. Provider saat ini: ' + process.env.WHATSAPP_PROVIDER 
@@ -3038,7 +3047,7 @@ router.post('/whatsapp/health', async (req, res, next) => {
     }
 
     // Cek credentials tersedia
-    if (!process.env.WHATSAPP_API_KEY || !process.env.WHATSAPP_PHONE_NUMBER_ID) {
+    if (!process.env.WHATSAPP_API_KEY || (process.env.WHATSAPP_PROVIDER === 'business' && !process.env.WHATSAPP_PHONE_NUMBER_ID)) {
       return res.send({ 
         healthy: false, 
         error: 'WhatsApp credentials belum dikonfigurasi lengkap' 

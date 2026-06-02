@@ -305,6 +305,49 @@ https://yourdomain.com/webhook?token=<WHATSAPP_WEBHOOK_VERIFY_TOKEN>
 
 Jika Anda tidak ingin token (tidak direkomendasikan), set `WATI_WEBHOOK_REQUIRE_TOKEN=false`.
 
+---
+
+## Production Setup (Fonnte)
+
+Jika Anda menggunakan **Fonnte** sebagai gateway WhatsApp, server akan menerima inbound webhook di:
+- `POST /fonnte/webhook`
+- dan juga alias `POST /webhook` saat mode Fonnte aktif
+
+### Konfigurasi environment (Fonnte)
+
+Di `.env` / `.env.production.local`:
+
+```env
+WHATSAPP_PROVIDER="fonnte"
+WHATSAPP_API_ENDPOINT="https://api.fonnte.com"
+WHATSAPP_API_KEY="<FONNTE_TOKEN>"
+
+# Opsional: amankan forwarding inbound ke /provider/webhook
+PROVIDER_WEBHOOK_TOKEN="<random panjang>"
+
+# Opsional: minta token saat webhook Fonnte dipanggil
+FONNTE_WEBHOOK_REQUIRE_TOKEN=true
+
+# URL webhook publik yang diisi di dashboard Fonnte
+WHATSAPP_WEBHOOK_URL="https://yourdomain.com/fonnte/webhook"
+```
+
+### Set URL webhook di dashboard Fonnte
+
+Rekomendasi: set callback URL Fonnte menjadi:
+
+```
+https://yourdomain.com/fonnte/webhook
+```
+
+Jika Anda ingin memanggil alias root saat mode Fonnte aktif, server juga menerima:
+
+```
+https://yourdomain.com/webhook
+```
+
+Pastikan auto read di device Fonnte = ON agar webhook masuk dengan benar.
+
 ## API Endpoints untuk WhatsApp Config
 
 ### 1. GET /admin/whatsapp/config

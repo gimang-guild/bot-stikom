@@ -100,18 +100,44 @@ function safeObjectKeys(value) {
   }
 }
 
+function firstStringFromMessageTree(message) {
+  if (!message || typeof message !== 'object') return null;
+
+  return firstNonEmptyString(
+    message.conversation,
+    message.text,
+    message.body,
+    message.caption,
+    message.messageText,
+    message.extendedTextMessage && message.extendedTextMessage.text,
+    message.imageMessage && message.imageMessage.caption,
+    message.videoMessage && message.videoMessage.caption,
+    message.documentMessage && message.documentMessage.caption,
+    message.ephemeralMessage && firstStringFromMessageTree(message.ephemeralMessage.message),
+    message.viewOnceMessage && firstStringFromMessageTree(message.viewOnceMessage.message),
+    message.viewOnceMessageV2 && firstStringFromMessageTree(message.viewOnceMessageV2.message),
+    message.templateMessage && message.templateMessage.hydratedTemplate && message.templateMessage.hydratedTemplate.hydratedContentText,
+    message.buttonsMessage && message.buttonsMessage.contentText,
+    message.listResponseMessage && message.listResponseMessage.singleSelectReply && message.listResponseMessage.singleSelectReply.selectedRowId
+  );
+}
+
 function sanitizePreview(body) {
   // Avoid logging secrets; keep only high-level shape + a few safe fields.
   const preview = {
     keys: safeObjectKeys(body),
     eventType: body?.eventType || body?.type || body?.event || null,
     waId: body?.waId || body?.data?.waId || body?.messageContact?.waId || null,
-    from: body?.from || body?.data?.from || null,
+    from: body?.from || body?.data?.from || body?.whatsapp_number || body?.data?.whatsapp_number || null,
     sender: body?.sender || body?.data?.sender || null,
     hasText: Boolean(
       (typeof body?.text === 'string' && body.text.trim()) ||
       (typeof body?.messageText === 'string' && body.messageText.trim()) ||
-      (typeof body?.data?.text === 'string' && body.data.text.trim())
+      (typeof body?.message === 'string' && body.message.trim()) ||
+      (typeof body?.pesan === 'string' && body.pesan.trim()) ||
+      (typeof body?.data?.text === 'string' && body.data.text.trim()) ||
+      (typeof body?.data?.message === 'string' && body.data.message.trim()) ||
+      (typeof body?.data?.pesan === 'string' && body.data.pesan.trim())
     ),
     id: body?.whatsappMessageId || body?.messageId || body?.id || null
   };
@@ -138,6 +164,11 @@ function extractPhoneAndText(body) {
   // Phone candidates
   const phone = firstNonEmptyString(
     body?.waId,
+    body?.whatsapp_number,
+    body?.key?.remoteJid,
+    body?.data?.key?.remoteJid,
+    body?.message?.key?.remoteJid,
+    body?.messages?.[0]?.key?.remoteJid,
     body?.senderPhone,
     body?.senderPhoneNumber,
     body?.from,
@@ -146,6 +177,7 @@ function extractPhoneAndText(body) {
     body?.sender,
     body?.senderId,
     body?.data?.waId,
+    body?.data?.whatsapp_number,
     body?.data?.senderPhone,
     body?.data?.senderPhoneNumber,
     body?.data?.from,
@@ -164,17 +196,24 @@ function extractPhoneAndText(body) {
   const text = firstNonEmptyString(
     (typeof body?.text === 'string') ? body.text : null,
     body?.messageText,
+    body?.pesan,
+    (typeof body?.message === 'string') ? body.message : null,
     body?.text?.body,
+    firstStringFromMessageTree(body?.message),
     body?.message?.text,
     body?.message?.body,
     body?.message?.text?.body,
     body?.data?.text,
     body?.data?.messageText,
+    body?.data?.pesan,
+    (typeof body?.data?.message === 'string') ? body.data.message : null,
     body?.data?.text?.body,
+    firstStringFromMessageTree(body?.data?.message),
     body?.data?.message?.text,
     body?.data?.message?.body,
     body?.data?.message?.text?.body,
     body?.data?.data?.text,
+    firstStringFromMessageTree(body?.messages?.[0]),
     body?.messages?.[0]?.text,
     body?.messages?.[0]?.text?.body,
     body?.messages?.[0]?.body
@@ -187,7 +226,11 @@ function extractPhoneAndText(body) {
     body?.message?.whatsappMessageId,
     body?.data?.message?.whatsappMessageId,
     body?.messages?.[0]?.whatsappMessageId,
-    body?.data?.messages?.[0]?.whatsappMessageId
+    body?.data?.messages?.[0]?.whatsappMessageId,
+    body?.key?.id,
+    body?.data?.key?.id,
+    body?.message?.key?.id,
+    body?.messages?.[0]?.key?.id
   );
 
   // Fallback ids (may be event ids per delivery).
@@ -199,7 +242,11 @@ function extractPhoneAndText(body) {
     body?.message?.id,
     body?.data?.message?.id,
     body?.messages?.[0]?.id,
-    body?.data?.messages?.[0]?.id
+    body?.data?.messages?.[0]?.id,
+    body?.key?.id,
+    body?.data?.key?.id,
+    body?.message?.key?.id,
+    body?.messages?.[0]?.key?.id
   );
 
   const messageId = whatsappMessageId || eventId || null;

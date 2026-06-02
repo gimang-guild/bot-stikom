@@ -1,6 +1,46 @@
+function normalizeMojibakePunctuationForWhatsapp(input) {
+  let text = String(input || '');
+  if (!text) return text;
+
+  // Common mojibake sequences we’ve observed in outbound WhatsApp messages.
+  // These typically come from double-encoding (UTF-8 bytes interpreted as Latin-1/CP1252 and re-saved).
+  // Keep replacements conservative and readability-focused.
+  const replacements = [
+    // Frequently observed in this repo (these are the literal mojibake strings)
+    [/ΓÇö/g, '-'], // em dash artifact
+    [/ΓÇô/g, '-'], // en dash artifact
+    [/ΓÇª/g, '...'], // ellipsis artifact
+    [/ΓÇ£/g, '"'],
+    [/ΓÇ¥/g, '"'],
+    [/ΓÇÿ/g, "'"],
+    [/ΓÇÖ/g, "'"],
+    [/ΓÇó/g, '-'], // bullet artifact
+
+    // Common CP1252-style mojibake (UTF-8 bytes mis-decoded as CP1252)
+    [/â€”|â€“/g, '-'],
+    [/â€¦/g, '...'],
+    [/â€œ|â€/g, '"'],
+    [/â€˜|â€™/g, "'"],
+
+    // Observed in WhatsApp output screenshot (dash/bullet artifact)
+    [/Ĉº/g, '-']
+  ];
+
+  for (const [re, replacement] of replacements) {
+    text = text.replace(re, replacement);
+  }
+
+  // Cleanup: collapse some common spacing artifacts (keep conservative).
+  text = text.replace(/\s+\n/g, '\n');
+  text = text.replace(/\n\s+/g, '\n');
+  text = text.replace(/[ \t]{2,}/g, ' ');
+
+  return text;
+}
+
 function sanitizeWhatsappText(input) {
   const enabled = String(process.env.WHATSAPP_STRIP_MARKDOWN || 'true').toLowerCase() === 'true';
-  if (!enabled) return String(input || '');
+  if (!enabled) return normalizeMojibakePunctuationForWhatsapp(String(input || ''));
 
   let text = String(input || '');
   if (!text.trim()) return text;
@@ -326,6 +366,9 @@ function sanitizeWhatsappText(input) {
     .join('\n')
     .replace(/^\n+/, '')
     .replace(/\n+$/, '');
+
+  // Final pass: normalize encoding artifacts that can show up as weird symbols in WhatsApp.
+  text = normalizeMojibakePunctuationForWhatsapp(text);
 
   return text.trim();
 }

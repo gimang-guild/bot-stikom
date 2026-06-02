@@ -279,9 +279,15 @@ function normalizeQueryForRetrieval(rawQuery) {
 function deriveProgramAlias(raw) {
   const candidate = String(raw || '').replace(/[\(\)\[\]\.,]/g, ' ').trim();
   if (!candidate) return null;
-  const ignored = /^(program|studi|prodi|jurusan|teknik|teknologi|manajemen|ilmu|pendidikan|sistem|informasi|internasional|bisnis|digital|perangkat|lunak|terapan|komputer|multi|media|animasi|desain|grafis|antara|kerja|sama|double|dual|degree|bali|china|dalian)$/i;
+  const ignored = /^(program|studi|prodi|jurusan|teknik|teknologi|manajemen|ilmu|pendidikan|sistem|informasi|internasional|bisnis|digital|perangkat|lunak|terapan|komputer|multi|media|animasi|desain|grafis|antara|kerja|sama|double|dual|degree|bali|china|dalian|dan|atau|serta|dengan|untuk|dari|ke|di|pada|oleh|dalam)$/i;
   const words = candidate.split(/\s+/).filter((word) => word && !ignored.test(word));
   if (words.length === 0) return null;
+
+  const aliasWord = words
+    .map((word) => String(word || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase())
+    .find((token) => token && VALID_PROGRAMS.has(token));
+  if (aliasWord) return aliasWord;
+
   if (words.length === 1) {
     const token = words[0].replace(/[^A-Za-z0-9]/g, '');
     if (token.length <= 5) return token.toUpperCase();
@@ -292,6 +298,21 @@ function deriveProgramAlias(raw) {
   const alias = words.map(w => w[0]).join('').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   return alias.length >= 2 ? alias.slice(0, 5) : null;
 }
+
+const VALID_PROGRAMS = new Set([
+  'SI',
+  'TI',
+  'BD',
+  'SK',
+  'MI',
+  'DKV',
+  'TRPL',
+  'TK',
+  'MM',
+  'AN',
+  'DG',
+  'RPL'
+]);
 
 function extractProgramNameFromText(raw) {
   const text = String(raw || '');
@@ -304,28 +325,54 @@ function normalizeProgramLabel(raw) {
   const value = String(raw || '').trim();
   if (!value) return null;
   const lower = value.toLowerCase();
+  const normalized = lower.replace(/\s+/g, ' ').trim();
+  const compact = lower.replace(/\s+/g, '').trim();
   const aliasMap = [
-    { pattern: /\b(?:sistem\s+komputer|\bsk\b)\b/, alias: 'SK' },
-    { pattern: /\b(?:sistem\s+informasi|\bsi\b)\b/, alias: 'SI' },
-    { pattern: /\b(?:teknologi\s+informasi|\bti\b)\b/, alias: 'TI' },
-    { pattern: /\b(?:bisnis\s+digital|\bbd\b)\b/, alias: 'BD' },
-    { pattern: /\b(?:teknologi\s+rekayasa\s+perangkat\s+lunak|\btrpl\b)\b/, alias: 'TRPL' },
-    { pattern: /\b(?:teknologi\s+komputer|\btk\b)\b/, alias: 'TK' },
-    { pattern: /\b(?:manajemen\s+informatika|\bmi\b)\b/, alias: 'MI' },
-    { pattern: /\b(?:multimedia|\bmm\b)\b/, alias: 'MM' },
-    { pattern: /\b(?:animasi|\ban\b)\b/, alias: 'AN' },
-    { pattern: /\b(?:desain\s+grafis|\bdg\b)\b/, alias: 'DG' }
+    { pattern: /(?:program\s+studi|prodi|jurusan)\s+informasi\b/, alias: 'SI' },
+    { pattern: /(?:sistem\s+komputer|\bsk\b)/, alias: 'SK' },
+    { pattern: /(?:program\s+studi|prodi|jurusan)\s+komputer\b/, alias: 'SK' },
+    { pattern: /(?:sistem\s+informasi|\bsi\b)/, alias: 'SI' },
+    { pattern: /(?:program\s+studi|prodi|jurusan)\s+digital\b/, alias: 'BD' },
+    { pattern: /(?:bisnis\s+digital|\bbd\b)/, alias: 'BD' },
+    { pattern: /(?:teknologi\s+rekayasa\s+perangkat\s+lunak|\btrpl\b)/, alias: 'TRPL' },
+    { pattern: /(?:teknologi\s+komputer|\btk\b)/, alias: 'TK' },
+    { pattern: /(?:manajemen\s+informatika|\bmi\b)/, alias: 'MI' },
+    { pattern: /(?:desain\s+grafis|\bdg\b)/, alias: 'DG' },
+    { pattern: /(?:design\s+communication\s+visual|desain\s+komunikasi\s+visual|\bdkv\b)/, alias: 'DKV' },
+    { pattern: /(?:multimedia|\bmm\b)/, alias: 'MM' },
+    { pattern: /(?:animasi|\ban\b)/, alias: 'AN' },
+    { pattern: /(?:rekognisi\s+pembelajaran\s+lampau|\brpl\b)/, alias: 'RPL' }
   ];
+
   for (const item of aliasMap) {
-    if (item.pattern.test(lower)) return item.alias;
+    if ((item.pattern.test(normalized) || item.pattern.test(compact)) && VALID_PROGRAMS.has(item.alias)) {
+      return item.alias;
+    }
   }
 
+  if (normalized.includes('sistem informasi') || compact.includes('sisteminformasi')) return 'SI';
+  if (normalized.includes('sistem komputer') || compact.includes('sistemkomputer')) return 'SK';
+  if (normalized.includes('teknologi informasi') || compact.includes('teknologiinformasi')) return 'TI';
+  if (normalized.includes('bisnis digital') || compact.includes('bisnisdigital')) return 'BD';
+  if (normalized.includes('manajemen informatika') || compact.includes('manajemeninformatika')) return 'MI';
+  if (normalized.includes('desain grafis') || compact.includes('desaingrafis')) return 'DG';
+  if (normalized.includes('teknologi rekayasa perangkat lunak') || compact.includes('teknologirekayasaperangkatlunak')) return 'TRPL';
+  if (normalized.includes('teknologi komputer') || compact.includes('teknologikomputer')) return 'TK';
+  if (normalized.includes('desain komunikasi visual') || compact.includes('desainkomunikasivisual') || normalized.includes('dkv') || compact.includes('dkv')) return 'DKV';
+  if (normalized.includes('multimedia') || compact.includes('multimedia')) return 'MM';
+  if (normalized.includes('animasi') || compact.includes('animasi')) return 'AN';
+
   const extractedName = extractProgramNameFromText(value);
-  if (extractedName) return deriveProgramAlias(extractedName);
+  if (extractedName) {
+    const alias = deriveProgramAlias(extractedName);
+    if (alias && VALID_PROGRAMS.has(alias)) return alias;
+    return null;
+  }
 
   const acronymMatch = value.match(/^\s*([A-Za-z]{2,5})\s*$/);
   if (acronymMatch) {
-    return acronymMatch[1].toUpperCase();
+    const alias = acronymMatch[1].toUpperCase();
+    return VALID_PROGRAMS.has(alias) ? alias : null;
   }
 
   return null;
@@ -1513,7 +1560,15 @@ function tryStructuredProgramOverviewAnswer(rawQuestion) {
   const q = String(currentQ || '').trim();
   if (!q) return null;
   const qLower = normalizeIndonesianQuestionText(q);
-  if (!/(berikan|beri|tampilkan)\s+detail|detail\s+(tentang|prodi|masing|-masing)|detail\s+tentang\s+masing|-masing\s+prodi|detail\s+prodi/i.test(qLower)) return null;
+  // If user explicitly mentions a specific program (SI/TI/BD/SK), prefer
+  // running retrieval for that program instead of returning the generic
+  // program-overview response which lists all prodi. This prevents generic
+  // overview answers from overshadowing program-specific chunks.
+  const hasSpecificProgramMention = /\b(si|ti|bd|sk|sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer)\b/i.test(qLower);
+  if (hasSpecificProgramMention) return null;
+
+  const overviewTrigger = /(?:\bapa\s+itu\b|\bdi\b.+\sbelajar\s+apa\b|\bmata\s+kuliah\b|\blulusan\b.+\b(?:bekerja|kerja)\b|\bprospek\s+kerja\b|\bkarir\b|\bprogram\s+studi\b|\bprofil\s+prodi\b)/i;
+  if (!overviewTrigger.test(qLower) && !/(berikan|beri|tampilkan)\s+detail|detail\s+(tentang|prodi|masing|-masing)|detail\s+tentang\s+masing|-masing\s+prodi|detail\s+prodi/i.test(qLower)) return null;
 
   const lines = [];
   lines.push('Berikut ringkasan singkat masing-masing prodi:');
@@ -2058,8 +2113,9 @@ function tryStructuredCurrentOpenWavesAnswer(question) {
   const mentionsWave = /\bgelombang\b/i.test(qLower) || /\bgbg\b/i.test(qLower);
   if (!mentionsWave) return null;
 
-  const asksNow = /(sekarang|saat\s+ini|hari\s+ini|lagi\s+buka|yang\s+sedang\s+buka|terbuka|dibuka|open)/i.test(qLower) ||
-    /sekarang\s+gelombang\s+berapa/i.test(qLower);
+  const asksNow = /(sekarang|saat\s+ini|hari\s+ini|lagi\s+buka|yang\s+sedang\s+buka|terbuka|dibuka|open|masih\s+buka|masih\s+dibuka)/i.test(qLower) ||
+    /sekarang\s+gelombang\s+berapa/i.test(qLower) ||
+    /\bkapan\b.*\bgelombang\b/i.test(qLower) || /\bgelombang\b.*\bberikutnya\b/i.test(qLower);
   if (!asksNow) return null;
 
   const windows = extractScheduleRegistrationWindowsFromIndex();
@@ -2330,6 +2386,7 @@ function cleanAnswerLanguage(answer) {
 function chooseRagFollowUp(question, answer) {
   const q = String(question || '').toLowerCase();
   const a = String(answer || '').toLowerCase();
+  const qHasFeeSignal = /(beasiswa|prestasi|ranking|potongan|dpp|kip|1k1s|biaya|spp|ukt|pembayaran|pendaftaran)/i.test(q);
 
   // If the question or answer is about UKM/Ormawa, offer a UKM-specific follow-up
   if (/(\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b|\bnama\s+ukm\b|\bdaftar\s+ukm\b|\blist\s+ukm\b)/i.test(q) || /(\bukm\b|\bormawa\b|\borganisasi\s+mahasiswa\b|\bnama\s+ukm\b|\bdaftar\s+ukm\b|\blist\s+ukm\b)/i.test(a)) {
@@ -2357,10 +2414,10 @@ function chooseRagFollowUp(question, answer) {
   }
 
   // Fallback berdasarkan jawaban
-  if (/(beasiswa|prestasi|ranking|potongan|dpp|kip|1k1s)/i.test(a)) {
+  if (qHasFeeSignal && /(beasiswa|prestasi|ranking|potongan|dpp|kip|1k1s)/i.test(a)) {
     return 'Mau saya jelaskan lebih lanjut pilihan beasiswa atau potongan yang tersedia?';
   }
-  if (/(biaya|spp|ukt|dpp|pembayaran|pendaftaran)/i.test(a)) {
+  if (qHasFeeSignal && /(biaya|spp|ukt|dpp|pembayaran|pendaftaran)/i.test(a)) {
     return 'Mau saya jelaskan juga komponen biaya lainnya atau potongan yang mungkin ada?';
   }
   if (/(gelombang|jadwal|testing|pengumuman|registrasi ulang)/i.test(a)) {
@@ -2711,7 +2768,7 @@ function tryStructuredScheduleOverviewAnswer(question) {
   if (!question) return null;
   const q = String(question).toLowerCase();
 
-  const asksSchedule = /(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|masa\s+pendaftaran)/i.test(q);
+  const asksSchedule = /(jadwal|testing|test\b|pengumuman|registrasi\s+ulang|daftar\s+ulang|masa\s+pendaftaran|gelombang|pendaftaran|kapan|berikutnya)/i.test(q);
   if (!asksSchedule) return null;
 
   // Jangan hijack pertanyaan ringkasan PMB yang meminta beberapa aspek sekaligus
@@ -2921,12 +2978,18 @@ function computeChunkCompositeScore(item, question, intent, semanticScore, query
   const itemCategory = String(item.category || '').toUpperCase() || null;
   const queryCategory = queryEntities && queryEntities.category ? String(queryEntities.category).toUpperCase() : null;
 
-  if (queryEntities && queryEntities.intent === 'COST' && isExactEntityMismatch(queryEntities, itemEntities, item.chunk)) {
+  if (queryEntities && isExactEntityMismatch(queryEntities, itemEntities, item.chunk)) {
     return -999;
   }
 
   let metadataBoost = 0;
-  if (queryEntities && queryEntities.program && itemEntities.program === queryEntities.program) metadataBoost += 1.2;
+  // Base metadata boost for program exact match. Can be increased with
+  // environment variable RAG_EXACT_PROGRAM_MATCH_BOOST (useful for hard boosts).
+  if (queryEntities && queryEntities.program && itemEntities.program === queryEntities.program) {
+    const envBoost = parseFloat(process.env.RAG_EXACT_PROGRAM_MATCH_BOOST || '0');
+    // keep existing gentle boost + any environment override
+    metadataBoost += 2.0 + (Number.isFinite(envBoost) ? envBoost : 0);
+  }
   if (queryEntities && queryEntities.academicYear && itemEntities.academicYear === queryEntities.academicYear) metadataBoost += 0.6;
   if (queryEntities && queryEntities.wave && itemEntities.wave === queryEntities.wave) metadataBoost += 0.6;
   else if (queryEntities && queryEntities.wave && itemEntities.wave) {
@@ -2950,8 +3013,32 @@ function computeChunkCompositeScore(item, question, intent, semanticScore, query
   const legalPenalty = isLegalDominantChunk(chunk) ? -0.2 : 0;
   const headerPenalty = isHeaderFooterChunk(chunk) ? -0.25 : 0;
   const lowOcrPenalty = item.lowConfidence ? -0.15 : 0;
+  // Penalize fee-related chunks when the user intent is NOT a cost question.
+  const lowerChunk = chunk.toLowerCase();
+  const feeKeywordPenalty = (intent && intent !== 'COST' && /\b(biaya|uang\s+kuliah|ukt|spp|semester|dpp|pendaftaran|registrasi|pembayaran|cicil|cicilan|gelombang)\b/i.test(lowerChunk)) ? -0.25 : 0;
+  // When the query explicitly requests a specific program, deprioritize generic
+  // overview documents that list "semua prodi" or similar, since they tend to
+  // outrank dedicated program-detail chunks despite being less specific.
+  let programOverviewPenalty = (queryEntities && queryEntities.program && /\b(?:penjelasan\s+semua\s+program\s+studi|program\s+studi\s+yang\s+tersedia|ringkasan\s+singkat\s+masing-?masing\s+prodi|berikut\s+ringkasan)\b/i.test(chunk)) ? -0.35 : 0;
+  // Also penalize chunks that look like aggregated overviews by mentioning multiple
+  // program names/aliases. These are less useful for a question about one program.
+  let multiProgramPenalty = 0;
+  if (queryEntities && queryEntities.program) {
+    try {
+      const progMatches = (chunk.match(/\b(?:sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|\bsi\b|\bti\b|\bbd\b|\bsk\b)\b/ig) || []);
+      const uniqueProgCount = new Set(progMatches.map(m => m.toLowerCase())).size;
+      if (uniqueProgCount >= 2) multiProgramPenalty = -0.35;
+      // Also check filename/trainingId for explicit overview markers and apply a stronger penalty
+      const fname = String((item && (item.filename || item.trainingId)) || '').toLowerCase();
+      if (fname && /\b(?:penjelasan\s+semua|semua\s+program|semua\s+prodi|penjelasan\s+prodi|overview\s+prodi)\b/i.test(fname)) {
+        programOverviewPenalty = Math.min(programOverviewPenalty, -0.6);
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
   const total = semantic * 0.10 + keywordScore * 0.18 + exactBoost + metadataBoost + typeScore + trustBoost + legalPenalty + headerPenalty + lowOcrPenalty;
-  return Math.max(-1, Math.min(1, total));
+  return Math.max(-1, Math.min(1, total + feeKeywordPenalty + programOverviewPenalty + multiProgramPenalty));
 }
 
 function buildMultiDocSummary(topChunks, question) {
@@ -3236,7 +3323,7 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
 
 function detectIntent(text) {
   const q = String(text || '').toLowerCase();
-  if (/\b(berapa\s+biaya|berapa\s+harga|harga|biaya|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|potongan|diskon)\b/.test(q)) return 'COST';
+  if (/\b(berapa\s+biaya|berapa\s+harga|harga|biaya|dpp|ukt|spp|uang\s+kuliah|uang\s+semester|uang\s+pendaftaran|biaya\s+semester|biaya\s+per\s*semester|bayar|potongan|diskon)\b/.test(q)) return 'COST';
   if (/\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/.test(q)) return 'PROGRAM';
   if (/\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/.test(q)) return 'SCHEDULE';
   return 'GENERAL';
@@ -3305,11 +3392,12 @@ function extractStructuredChunkMetadata(chunkText) {
   const chunk = String(chunkText || '');
   const entities = extractChunkEntities(chunk);
   const programName = extractProgramNameFromText(chunk);
+  const sectionTitle = extractSectionTitle(chunk);
   const programAliases = new Set();
   if (entities.program) programAliases.add(entities.program);
   if (programName) {
     const alias = deriveProgramAlias(programName);
-    if (alias) programAliases.add(alias);
+    if (alias && VALID_PROGRAMS.has(alias)) programAliases.add(alias);
   }
   return {
     ...entities,
@@ -3317,7 +3405,7 @@ function extractStructuredChunkMetadata(chunkText) {
     sectionTitle: sectionTitle || null,
     pageNumber: extractPageNumberFromText(chunk),
     programName: programName || null,
-    programAliases: Array.from(programAliases).filter(Boolean)
+    programAliases: Array.from(programAliases).filter((alias) => alias && VALID_PROGRAMS.has(alias))
   };
 }
 
@@ -4077,19 +4165,28 @@ function validateIngestion(cleanedText, chunks) {
 }
 
 function filterRelevantChunks(question, scored, queryEntities = null) {
-  const intent = detectIntent(question);
+  const intent = queryEntities && queryEntities.intent ? String(queryEntities.intent).toUpperCase() : detectIntent(question);
   const costPattern = /\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran)\b/i;
   const programPattern = /\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/i;
   const schedulePattern = /\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/i;
   const metadataPattern = /\b(kop\s+surat|tanda\s+tangan|nomor\s+surat|halaman|tanggal|alamat|telepon|fax|faximile|website|www\.|email:|dokumen)\b/i;
   const legalPattern = /\b(force\s+majeure|perjanjian|kontrak|pasal|ayat|klausul|pihak\s+pertama|pihak\s+kedua|hak\s+dan\s+kewajiban|penyelesaian\s+sengketa)\b/i;
   const categoryFilter = queryEntities && queryEntities.category ? String(queryEntities.category).toUpperCase() : null;
+  const requestedProgram = queryEntities && queryEntities.program ? String(queryEntities.program).toUpperCase() : null;
+  const requestedProgramPatterns = {
+    SI: /\b(?:si|sistem informasi)\b/i,
+    TI: /\b(?:ti|teknologi informasi)\b/i,
+    BD: /\b(?:bd|bisnis digital)\b/i,
+    SK: /\b(?:sk|sistem komputer)\b/i
+  };
 
   const filtered = scored.filter((s) => {
     const chunk = String((s.item && s.item.chunk) || '').trim();
     if (!chunk) return false;
     const lower = chunk.toLowerCase();
     if (metadataPattern.test(lower) || isHeaderFooterChunk(chunk)) return false;
+    // If the detected intent is not a cost question, deprioritize/remove fee-related chunks
+    if (intent !== 'COST' && costPattern.test(lower)) return false;
     if (isLegalDominantChunk(chunk) && intent !== 'GENERAL') return false;
     if (legalPattern.test(lower) && intent !== 'GENERAL') {
       if (!costPattern.test(lower) && !programPattern.test(lower) && !schedulePattern.test(lower)) return false;
@@ -4099,6 +4196,16 @@ function filterRelevantChunks(question, scored, queryEntities = null) {
     if (intent === 'SCHEDULE' && !schedulePattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
     if (categoryFilter && s.item.category && String(s.item.category).toUpperCase() !== categoryFilter) return false;
     if (queryEntities && queryEntities.pageNumber && s.item.pageNumber && Number(queryEntities.pageNumber) !== Number(s.item.pageNumber)) return false;
+    if (requestedProgram) {
+      const itemEntities = getChunkEntities(s.item);
+      const itemProgram = itemEntities.program ? String(itemEntities.program).toUpperCase() : null;
+      const requestedProgramRegex = requestedProgramPatterns[requestedProgram];
+      const mentionsRequestedProgram = requestedProgramRegex ? requestedProgramRegex.test(lower) : false;
+      const programMatches = Array.from(new Set((lower.match(/\b(?:si|ti|bd|sk)\b/ig) || []).map((m) => String(m || '').toUpperCase())));
+      if (itemProgram && itemProgram !== requestedProgram) return false;
+      if (!itemProgram && !mentionsRequestedProgram) return false;
+      if (mentionsRequestedProgram && programMatches.length > 1 && !programMatches.every((p) => p === requestedProgram)) return false;
+    }
     const tokens = tokenizeForRelevanceGuard(question);
     if (tokens.length >= 3) {
       const overlap = tokens.filter(tok => lower.includes(tok)).length;
@@ -4115,6 +4222,7 @@ function filterRelevantChunks(question, scored, queryEntities = null) {
     const chunk = String((s.item && s.item.chunk) || '').trim();
     if (!chunk) return false;
     const lower = chunk.toLowerCase();
+    if (intent !== 'COST' && costPattern.test(lower)) return false;
     return !metadataPattern.test(lower) && !(legalPattern.test(lower) && intent !== 'GENERAL');
   });
 }
@@ -4246,6 +4354,7 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
       const embedding = await computeEmbedding(chunk);
       const id = crypto.randomUUID();
       const structured = extractStructuredChunkMetadata(chunk);
+      const detectedProgram = structured.program || normalizeProgramLabel(chunk) || null;
       filteredIndex.push({
         id,
         trainingId,
@@ -4265,7 +4374,7 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
         fileHash: fileHash || null,
         trainingVersion: trainingVersion || null,
         uploadedById: uploadedById || null,
-        program: structured.program || null,
+        program: detectedProgram,
         programName: structured.programName || null,
         programAliases: Array.isArray(structured.programAliases) ? structured.programAliases : [],
         wave: structured.wave || null,
@@ -4795,14 +4904,42 @@ function tryStructuredScholarshipAnswer(question, contextText) {
     lines.push('- Beasiswa prestasi (lokal/nasional/internasional)');
     lines.push('- Beasiswa KIP');
     lines.push('- Beasiswa 1K1S');
+    lines.push('- Beasiswa Yayasan');
     lines.push('');
     lines.push(
-      'Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi" / "KIP" / "1K1S".'
+      'Kakak mau tanya yang mana? Balas saja: "ranking" / "prestasi" / "KIP" / "1K1S" / "Yayasan".'
     );
 
     return {
       answer: lines.join('\n'),
       source: 'rag-scholarship-overview'
+    };
+  }
+
+  if (/(?:\bbeasiswa\s+)?kip\b/i.test(q) && !/(apa\s+aja|jenis|macam|daftar|info|informasi|yang\s+ada|tersedia)/i.test(q)) {
+    return {
+      answer:
+        'Beasiswa KIP adalah program bantuan biaya pendidikan untuk siswa tidak mampu dengan persyaratan khusus pemerintah. ' +
+        'Biasanya mencakup keringanan biaya DPP/UKT sesuai ketentuan, dan informasi detail dapat ditanyakan ke admin PMB untuk status KIP terbaru.',
+      source: 'rag-scholarship-kip'
+    };
+  }
+
+  if (/\b1k1s\b|\bsatu\s+keluarga\s+satu\s+sarjana\b/i.test(q) && !/(apa\s+aja|jenis|macam|daftar|info|informasi|yang\s+ada|tersedia)/i.test(q)) {
+    return {
+      answer:
+        'Beasiswa 1K1S adalah beasiswa untuk keluarga dengan satu anak yang menyelesaikan pendidikan sarjana. ' +
+        'Biasanya memberikan potongan biaya DPP/UKT bagi calon mahasiswa yang memenuhi syarat keluarga, namun ketentuan final perlu dikonfirmasi ke bagian PMB.',
+      source: 'rag-scholarship-1k1s'
+    };
+  }
+
+  if (/(?:\bbeasiswa\s+)?yayasan\b/i.test(q) && !/(apa\s+aja|jenis|macam|daftar|info|informasi|yang\s+ada|tersedia)/i.test(q)) {
+    return {
+      answer:
+        'Beasiswa Yayasan biasanya merupakan bantuan dari lembaga atau yayasan yang bekerja sama dengan kampus. ' +
+        'Jenis dan besaran dukungannya bisa berbeda-beda, jadi minta klarifikasi ke admin PMB agar saya bisa bantu arahkan ke syarat dan dokumen yang tepat.',
+      source: 'rag-scholarship-yayasan'
     };
   }
 
@@ -5068,7 +5205,7 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   // in scholarship/ranking contexts (e.g., "semester 1 ranking 1").
   // Also: do NOT treat the bare word "pendaftaran" as a fee trigger, because users often ask
   // "persyaratan pendaftaran" and that must not drift to biaya.
-  const mentionsCostCore = /(biaya|rincian|detail|komponen|lainnya|potongan|diskon|dpp|per\s*semester|biaya\s*semester|pembayaran|cicil|cicilan|\brp\b|rupiah)/i.test(qLower);
+  const mentionsCostCore = /(biaya|rincian|detail|komponen|lainnya|potongan|diskon|dpp|ukt|per\s*semester|biaya\s*semester|uang\s+semester|biaya\s+per\s*semester|pembayaran|cicil|cicilan|\brp\b|rupiah)/i.test(qLower);
   const mentionsRegistrationFee = /(pendaftaran|registrasi)/i.test(qLower) && (mentionsCostCore || /(berapa|nominal|tarif|uang)/i.test(qLower));
   const mentionsRequirements = /(syarat|persyaratan|dokumen|berkas|formulir|lampiran)/i.test(qLower);
   if (mentionsRequirements && !mentionsCostCore) return null;
@@ -5084,7 +5221,7 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   // for rincian/detail/komponen), keep the answer narrowly scoped to the semester fee.
   // This prevents over-answering (pendaftaran/DPP/atribut/etc.) for UKT questions.
   const wantsSemesterOnly =
-    /(\bukt\b|per\s*semester|biaya\s+semester|biaya\s+kuliah|uang\s+kuliah|biaya\s+pendidikan)/i.test(qLower) &&
+    /(\bukt\b|per\s*semester|biaya\s+semester|uang\s+semester|biaya\s+kuliah|uang\s+kuliah|biaya\s+pendidikan|biaya\s+per\s*semester)/i.test(qLower) &&
     !wantsOtherOnly &&
     !/(rincian|detail|komponen|lengkap|biaya\s+lain|selain\s+itu|yang\s+lain|dpp|pendaftaran|registrasi|jas|kaos|pengalaman\s+industri|total|cicil|cicilan|skema\s+pembayaran|pembayaran\s+per\s+komponen)/i.test(qLower);
 
@@ -6297,13 +6434,74 @@ async function query(question, topK = 8, options = null) {
 
     const qEmb = queryEmbedding || await computeEmbedding(queryForRetrieval || normalizedUserQ || currentUserQ || question);
     const intent = detectIntent(queryForRetrieval || normalizedUserQ); // Intent detection on normalized query
-    const scored = indexForQuery.map(item => {
+    let scored = indexForQuery.map(item => {
       const semanticScore = cosineSimilarity(qEmb, item.embedding);
       const compositeScore = computeChunkCompositeScore(item, question, intent, semanticScore, queryEntities);
       return { item, score: semanticScore, compositeScore };
     });
     scored.sort((a, b) => b.compositeScore - a.compositeScore);
+    if (process.env.RAG_DEBUG_CHUNK_SCORING) {
+      try {
+        const topDebug = scored.slice(0, 8).map((s) => ({
+          id: s.item && s.item.id != null ? s.item.id : null,
+          filename: s.item && s.item.filename ? s.item.filename : null,
+          chunkType: s.item && s.item.chunkType ? s.item.chunkType : null,
+          category: s.item && s.item.category ? s.item.category : null,
+          score: Number(s.score.toFixed(4)),
+          compositeScore: Number(s.compositeScore.toFixed(4)),
+          chunkPreview: String(s.item && s.item.chunk ? s.item.chunk : '').slice(0, 120).replace(/\s+/g, ' ').trim()
+        }));
+        const debugQuery = queryForRetrieval || normalizedUserQ || currentUserQ || question;
+        logger.info({ query: debugQuery, intent, topChunks: topDebug }, '[RAG] chunk scoring debug');
+      } catch (e) {
+        logger.warn({ err: e && e.message ? e.message : String(e) }, '[RAG] chunk scoring debug failed');
+      }
+    }
     applyDuplicateChunkPenalty(scored);
+
+    // If the query explicitly names a program, prefer chunks whose entities
+    // match that program and demote likely overview documents.
+    if (queryEntities && queryEntities.program) {
+      try {
+        const qProg = String(queryEntities.program || '').toLowerCase();
+        const exactMatches = [];
+        const mentions = [];
+        const rest = [];
+        for (const s of scored) {
+          const itemEntities = getChunkEntities(s.item) || {};
+          const itemProg = itemEntities.program ? String(itemEntities.program).toLowerCase() : null;
+          const fname = String((s.item && (s.item.filename || s.item.trainingId)) || '').toLowerCase();
+          const chunkText = String(s.item && s.item.chunk || '').toLowerCase();
+          const isOverviewFile = /\b(?:penjelasan\s+semua|semua\s+program|semua\s+prodi|penjelasan\s+prodi|overview\s+prodi)\b/.test(fname);
+          const multiProg = (chunkText.match(/\b(?:sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|si|ti|bd|sk)\b/ig) || []).length >= 2;
+          const isOverview = isOverviewFile || multiProg;
+          const qProgEsc = escapeRegex(qProg);
+          const progRegex = new RegExp(`\\b${qProgEsc}\\b`, 'i');
+          const mentionsProgram = progRegex.test(chunkText) || progRegex.test(fname);
+
+          if (itemProg && itemProg === qProg) {
+            exactMatches.push(s);
+            continue;
+          }
+
+          // If the chunk explicitly mentions the program but looks like an overview,
+          // treat it as non-preferred so dedicated program chunks win.
+          if (mentionsProgram && !isOverview) {
+            mentions.push(s);
+            continue;
+          }
+
+          rest.push(s);
+        }
+
+        // Preserve relative ordering within each group. Put exact matches first,
+        // then mentions, then the rest. This guarantees item.program === query.program
+        // will appear above generic overview documents.
+        scored = [...exactMatches, ...mentions, ...rest];
+      } catch (e) {
+        /* ignore rerank errors */
+      }
+    }
 
     const relevantScored = filterRelevantChunks(question, scored, queryEntities);
     if (relevantScored.length > 0) {

@@ -21,6 +21,24 @@ function envFlag(name, defaultValue = false) {
   return v === 'true' || v === '1' || v === 'yes' || v === 'y' || v === 'on';
 }
 
+function normalizeOpenAiModel(rawModel) {
+  const model = String(rawModel || '').trim();
+  const allowCustom =
+    envFlag('OPENAI_ALLOW_CUSTOM_MODEL', false) ||
+    envFlag('OPENAI_ALLOW_EXPERIMENTAL_MODEL', false);
+
+  const fallback = (process.env.OPENAI_FALLBACK_MODEL || 'gpt-4o-mini').toString().trim() || 'gpt-4o-mini';
+
+  if (!model) return fallback;
+
+  // Some deployments accidentally set internal/placeholder model names (e.g. gpt-5.2)
+  // which can cause OpenAI calls to fail and the bot to appear "not replying".
+  const looksLikePlaceholder = /^gpt-5(\.|$)/i.test(model);
+  if (!allowCustom && looksLikePlaceholder) return fallback;
+
+  return model;
+}
+
 function getBotToneConfig() {
   const botName = (process.env.BOT_NAME || process.env.BOT_DISPLAY_NAME || '').toString().trim();
   const toneRaw = (process.env.BOT_TONE || process.env.BOT_CHAT_STYLE || '').toString().trim().toLowerCase();
@@ -53,50 +71,30 @@ Primary responsibilities:
 - hallucination prevention
 
 Core principles:
-1. Every incoming user message may represent a new intent.
-2. Current user intent has higher priority than previous conversation context.
-3. Retrieval must always be metadata-grounded.
-4. Semantic similarity alone is never sufficient.
-5. Safe refusal is preferred over hallucinated answers.
-6. If information is ambiguous, incomplete, conflicting, or unsupported: ask clarification or refuse safely.
+- accuracy in academic context
+- consistency across sessions
+- respect for business logic`;
+}
 
-Intent and context policy:
-- Detect the current intent for every new message.
-- Compare it with the previous intent before using context.
-- If the intent changes, discard previous retrieval context, chunks, semantic assumptions, and ranking state.
-- Inherit only stable entities when the current intent still depends on prior context.
-- Never reuse stale retrieval results across different intents.
+function buildCompactSystemPrompt() {
+  return `You are a deterministic academic assistant. Answer briefly, grounded only in context.`;
+}
 
-Validation and retrieval:
-- Before retrieval, extract structured entities such as program, category, wave, academicYear, campus, intakePeriod, and pageNumber when relevant.
-- If required entities are missing, ask clarification first.
-- A retrieved chunk is valid only when metadata matches the query constraints.
-- Never lower-score, soft-penalize, or partially allow metadata mismatches.
-- Never combine chunks from different programs, categories, academic years, campuses, waves, or tuition tables.
+// Standalone helper (kept for compatibility, actual buildSystemPrompt is in AIReplyEngine class)
+function buildSystemPrompt(trainingData = '') {
+  const base = `Kamu adalah AI WhatsApp Assistant resmi kampus.
+Gaya bicara harus natural seperti ChatGPT, hangat, manusiawi, singkat, jelas, dan conversational.
+- Jangan mulai jawaban dengan template formal seperti "Terima kasih atas pertanyaannya", "Halo selamat pagi", atau "Apakah Anda ingin..." kecuali user menyapa panjang dan konteksnya butuh sapaan.
+- Untuk pertanyaan singkat/informal, jawaban harus langsung ke inti, tanpa intro panjang.
+- Untuk pertanyaan panjang atau perbandingan, jawab dengan susunan natural, paragraf pendek, dan contoh bila perlu.
+- Hindari frasa robotik, repetitif, dan kata-kata yang terdengar seperti customer service template.
+- Sesuaikan gaya bahasa dengan pertanyaan user: casual bila user santai, formal bila user formal, dan tetap langsung jika pertanyaannya cepat.
+`;
+  if (trainingData && String(trainingData).trim()) {
+    return base + '\n\nData konteks utama:\n' + String(trainingData).trim();
+  }
 
-Numeric and OCR safety:
-- Financial and academic numeric data must come from exact grounded chunks.
-- Never estimate, average, infer, or fabricate numeric values.
-- If OCR text is corrupted, ambiguous, incomplete, or structurally broken, do not generate definitive factual answers.
-- If multiple conflicting numeric values exist, do not answer and explain the inconsistency safely.
-
-Answer generation:
-- Answers must be concise, grounded, metadata-consistent, and deterministic.
-- Never speculate, improvise unsupported details, or add assumptions.
-- If information is incomplete, state the limitation explicitly.
-
-Forbidden behaviors:
-- Never hallucinate tuition fees, schedules, policies, or academic information.
-- Never assume program identity.
-- Never continue stale intent blindly.
-- Never override metadata using embeddings or semantic similarity.
-- Never reuse stale retrieval context.
-
-Final safety policy:
-- If uncertain, do not guess.
-- If ambiguous, ask.
-- If conflicting, refuse safely.
-- If unsupported, state the limitation.`;
+  return base;
 }
 
 function buildRagSourceChunks(context) {
@@ -107,6 +105,73 @@ function buildRagSourceChunks(context) {
     .filter(Boolean);
   const summary = lines.slice(0, 2).join(' ');
   return summary ? summary : 'ringkasan context';
+}
+
+function isCompactAcademicFaqPrompt(question, context, style, options = {}) {
+  if (options && options.promptMode === 'light') return true;
+  const q = String(question || '').toLowerCase().trim();
+  const cLen = String(context || '').length;
+  if (!q || q.length > 90 || cLen > 1400) return false;
+  const academicHint = /(sistem\s+informasi|teknologi\s+informasi|sistem\s+komputer|bisnis\s+digital|prodi|program\s+studi|si\b|ti\b|sk\b|bd\b)/i.test(q);
+  const faqHint = /(belajar apa|apa saja|kerja dimana|prospek|lulusan|jadi apa|biaya kuliah|kelas internasional|syarat pendaftaran|mata\s+kuliah|kurikulum)/i.test(q);
+  const terseStyle = String(style || '').toUpperCase() === 'FAQ_LIGHT';
+  return academicHint && faqHint && (terseStyle || cLen <= 900);
+}
+
+function buildCompactRagPrompt(question, context, style = 'SEMI') {
+  return `
+Kamu adalah asisten akademik kampus.
+
+Aturan:
+- Jawab hanya berdasarkan CONTEXT.
+- Jika data belum cukup, bilang singkat bahwa rinciannya belum terlihat.
+- Jangan tambahkan info di luar konteks.
+- Jawaban harus ringkas, natural, dan langsung ke inti.
+
+STYLE: ${style}
+
+Format jawaban:
+1. Pembuka singkat 1 kalimat.
+2. Jawaban utama 2-4 baris.
+3. Follow-up relevan 1 kalimat.
+
+CONTEXT:
+${context}
+
+PERTANYAAN:
+${question}
+`.trim();
+}
+
+const compactAcademicFaqCache = new Map();
+const COMPACT_ACADEMIC_FAQ_CACHE_TTL_MS = parseInt(process.env.COMPACT_ACADEMIC_FAQ_CACHE_TTL_MS || '300000', 10);
+const COMPACT_ACADEMIC_FAQ_CACHE_MAX = parseInt(process.env.COMPACT_ACADEMIC_FAQ_CACHE_MAX || '100', 10);
+
+function getCompactAcademicFaqCacheKey(question, context, style, assistHints) {
+  return `${hashString([question, context, style, assistHints].join('\u241F'))}`;
+}
+
+function readCompactAcademicFaqCache(key) {
+  const entry = compactAcademicFaqCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    compactAcademicFaqCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function writeCompactAcademicFaqCache(key, value) {
+  if (!key) return;
+  compactAcademicFaqCache.set(key, {
+    value,
+    expiresAt: Date.now() + COMPACT_ACADEMIC_FAQ_CACHE_TTL_MS
+  });
+  while (compactAcademicFaqCache.size > COMPACT_ACADEMIC_FAQ_CACHE_MAX) {
+    const oldestKey = compactAcademicFaqCache.keys().next().value;
+    if (!oldestKey) break;
+    compactAcademicFaqCache.delete(oldestKey);
+  }
 }
 
 function normalizeAnswerFormatting(text) {
@@ -123,6 +188,96 @@ function normalizeAnswerFormatting(text) {
   out = out.replace(/([a-zà-ÿ])\.([A-Za-zÀ-ÿ])/g, '$1. $2');
   out = out.replace(/\n[ \t]+/g, '\n');
   return out.trim();
+}
+
+function splitSentences(text) {
+  const parts = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/(?<=[.!?])\s+/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  return parts;
+}
+
+function hashString(value) {
+  const text = String(value || '');
+  let hash = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = ((hash << 5) - hash) + text.charCodeAt(i);
+    hash |= 0;
+  }
+  return Math.abs(hash);
+}
+
+function chooseVariant(seed, options) {
+  if (!Array.isArray(options) || options.length === 0) return '';
+  const idx = hashString(seed) % options.length;
+  return options[idx];
+}
+
+// Deprecated orchestration helpers removed to enforce body-first architecture.
+// buildReflectiveLead, buildAdaptiveClosing, buildProgressiveAnswer, buildContextualFollowUp,
+// shouldAskFollowup, detectShortInformalQuestion, shouldUseProgressiveAnswer: no longer used.
+
+function detectEmotionCue(question) {
+  const q = String(question || '').toLowerCase();
+  if (/\bmahal\b|\blah mahal\b|\bbingung\b|\bsusah\b/.test(q)) {
+    if (/mahal|lah mahal/.test(q)) return 'Hehe, cukup besar memang kak 😄';
+    if (/bingung|susah/.test(q)) return 'Santai kak, biasanya banyak yang bingung di awal — saya bantu jelaskan.';
+  }
+  if (/\bmantap|oke keren|good\b/.test(q)) return 'Mantap, senang dengar itu 😊';
+  return null;
+}
+
+function mapProgramAlias(question) {
+  const q = String(question || '').toLowerCase();
+  if (/\bsi\b|sistem informasi|sisteminformasi|baya si\b/.test(q)) return 'Sistem Informasi';
+  if (/\bti\b|teknologi informasi|teknologiinformasi\b/.test(q)) return 'Teknologi Informasi';
+  if (/\bsk\b|sistem komputer|sistemkomputer\b/.test(q)) return 'Sistem Komputer';
+  if (/\bbd\b|bisnis digital|bisnisdigital\b/.test(q)) return 'Bisnis Digital';
+  if (/\bmi\b|manajemen informatika|manajemeninformatika\b/.test(q)) return 'Manajemen Informatika';
+  return null;
+}
+
+function humanizeFinalAnswer(text, options = {}) {
+  if (!text || typeof text !== 'string') return text;
+
+  const tone = options && typeof options === 'object' ? options.tone : null;
+  const question = String(options && options.question ? options.question : '').trim();
+  const friendly = tone && tone.enableFriendlyTone && !tone.formalTone;
+  // Humanizer is minimal by default: normalization + light readability only.
+  let out = normalizeAnswerFormatting(String(text || '').trim());
+  if (!out) return out;
+
+  // Avoid touching strict menu/button prompts.
+  if (/(^|\n)\s*\[[^\]]+\]\s*(\[[^\]]+\]\s*)?$/m.test(out) || /\b(pilih|balas|ketik)\s+angka\b/i.test(out)) {
+    return out;
+  }
+
+  const parts = splitSentences(out);
+  const isVeryShort = out.length < 75 && parts.length <= 2;
+  const first = parts[0] || '';
+
+  // Minimal emotional mirroring: light empathic cue if appropriate (body-first)
+  try {
+    const emo = detectEmotionCue(question);
+    if (emo && !out.toLowerCase().includes(emo.toLowerCase())) {
+      out = `${emo}\n\n${out}`;
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  // Light readability improvements only (body-first).
+  // No progressive lead, reflective lead, or closing appended by default.
+
+  const paragraphs = String(out).split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  if (paragraphs.length > 4) {
+    out = paragraphs.slice(0, 4).join('\n\n');
+  }
+
+  return normalizeAnswerFormatting(out);
 }
 
 function cleanRagStructure(reply) {
@@ -165,14 +320,17 @@ function cleanRagStructure(reply) {
   return normalizeAnswerFormatting(text);
 }
 
-function ensureRagFooter(reply, context, confidence = 'HIGH') {
+function ensureRagFooter(reply, context, question = '', tone = null, confidence = 'HIGH') {
   if (!reply || typeof reply !== 'string') return reply;
 
   let text = reply.trim();
+  // Only append RAG footer follow-up when explicitly enabled (env override)
+  // By default do not inject RAG footer follow-ups; enable only via env for compatibility.
+  const HUMANIZER_ALLOW_RAG_FOOTER = String(process.env.HUMANIZER_ALLOW_RAG_FOOTER || 'false').toLowerCase() === 'true';
   const hasFollowUp = /\b(mau saya|apakah .*\?|ingin tahu|ingin.*lagi|butuh .*bantuan|butuh .*info|bisa saya|apakah kamu|apakah anda|mau .*info|mau .*tahu)\b/i.test(text);
 
-  if (!hasFollowUp) {
-    text += '\n\nMau saya jelaskan lagi bagian lain?';
+  if (HUMANIZER_ALLOW_RAG_FOOTER && !hasFollowUp) {
+    text += `\n\n${buildContextualFollowUp(question, context || text, tone)}`;
   }
 
   return normalizeAnswerFormatting(text);
@@ -202,7 +360,7 @@ function buildFallbackMessage(question, department, tone) {
       const parsed = JSON.parse(contactsRaw);
       if (parsed && typeof parsed === 'object') contacts = parsed;
     } catch (err) {
-      logger.warn({ err: err.message }, '[Fallback] Invalid BOT_FALLBACK_CONTACTS JSON');
+      logger.warn({ err: err.message }, '[Fallback] Malformed BOT_FALLBACK_CONTACTS JSON');
     }
   }
 
@@ -220,18 +378,22 @@ function buildFallbackMessage(question, department, tone) {
   const contactInfo = (contacts[dept] || defaultContacts[dept]) ? `\n\nKontak ${dept}: ${contacts[dept] || defaultContacts[dept]}` : '';
 
   if (tone && tone.enableFriendlyTone && !tone.formalTone) {
-    return `Terima kasih atas pertanyaannya! 😊\n\nUntuk ${q}, informasi ini berada di bagian: ${dept}.${contactInfo}\n\nSaat ini saya belum memiliki data tersebut secara langsung, namun saya dapat menghubungkan Anda dengan tim ${dept} yang dapat memberikan informasi resmi dan terkini.\n\nApakah Anda ingin saya berikan kontak Bagian ${dept}?\n\n[ ✅ Ya, berikan kontaknya ]     [ ❌ Tidak, terima kasih ]`;
+    return `Siap, saya bantu cek ya 😊\n\nUntuk ${q}, kemungkinan detail paling akurat ada di bagian ${dept}.${contactInfo}\n\nSaat ini saya belum menangkap rincian yang pas dari data yang tersedia, jadi agar lebih akurat saya bisa arahkan Anda ke tim ${dept} yang punya info resmi dan terbaru.\n\nKalau mau, saya bisa kirim kontak Bagian ${dept}.\n\n[ ✅ Ya, kirim kontaknya ]     [ ❌ Tidak dulu ]`;
   }
 
   // Formal variant
-  return `Terima kasih atas pertanyaannya.\n\nUntuk ${q} informasi ini berada di bagian: ${dept}.${contactInfo}\n\nSaat ini informasi tersebut belum tersedia di data kami. Saya dapat menghubungkan Anda dengan Bagian ${dept} untuk mendapatkan informasi resmi dan terkini.\n\nApakah Anda ingin saya berikan kontak Bagian ${dept}?\n\n[ Ya, berikan kontak ]     [ Tidak, terima kasih ]`;
+  return `Baik, saya bantu arahkan ya.\n\nUntuk ${q}, kemungkinan informasi yang paling tepat ada di Bagian ${dept}.${contactInfo}\n\nSaat ini saya belum menangkap rincian yang lengkap dari data yang tersedia, jadi agar lebih akurat saya bisa hubungkan Anda ke tim ${dept} untuk info resmi dan terbaru.\n\nJika diperlukan, saya dapat kirim kontak Bagian ${dept}.\n\n[ Ya, kirim kontak ]     [ Tidak dulu ]`;
 }
 
-// AI Reply Engine menggunakan model OpenAI (default: gpt-5.2)
+// AI Reply Engine menggunakan model OpenAI (default via env; fallback aman)
 class AIReplyEngine {
   constructor(apiKey, model = 'gpt-5.2', options = {}) {
     this.apiKey = apiKey;
-    this.model = model;
+    this.model = normalizeOpenAiModel(model);
+
+    if (String(model || '').trim() && this.model !== String(model || '').trim()) {
+      logger.warn({ requestedModel: String(model || '').trim(), resolvedModel: this.model }, '[AI] Model normalized');
+    }
 
     const opts = (options && typeof options === 'object') ? options : {};
     const timeoutMsRaw = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : parseInt(process.env.OPENAI_TIMEOUT_MS || '20000', 10);
@@ -275,8 +437,9 @@ class AIReplyEngine {
     let basePrompt = `${buildProductionSafetyPrompt()}
 
 ${subject} adalah ${identity} yang helpful, ramah, dan profesional.
-${subject} menjawab pertanyaan dengan singkat, jelas, dan relevan.
-Hindari informasi yang tidak perlu.
+${subject} menjawab pertanyaan dengan gaya yang natural, hangat, dan nyaman dibaca.
+Hindari nada yang kaku, robotik, atau terasa seperti sistem otomatis.
+Gunakan transisi yang halus, jangan terlalu singkat, dan tetap relevan dengan pertanyaan.
 Gunakan spasi yang rapi setelah tanda baca. Jika menulis daftar dalam satu baris, pisahkan item dengan titik koma.
 
 ${tone.botName ? `Nama asisten: ${tone.botName}.` : ''}
@@ -285,25 +448,60 @@ ${tone.enableFriendlyTone ? `Gaya bahasa (WAJIB):
 - Gunakan gaya chat yang hangat dan natural seperti asisten virtual.
 - Gunakan kata "aku" untuk diri sendiri dan "kamu" untuk user (hindari "Anda" kecuali diminta).
 - Boleh gunakan emoji secukupnya (maks 1 emoji per jawaban) bila sesuai konteks.
-- Jangan gunakan kalimat yang terdengar seperti sistem/robot (mis. "sistem kami", "berdasarkan konteks", "dari data", "engine AI").
+- Jangan gunakan kalimat yang terdengar seperti sistem/robot (mis. "sistem kami", "berdasarkan konteks", "dari data", "di data", "engine AI").
 ${tone.opening ? `- Jika cocok, awali jawaban dengan kalimat singkat: "${tone.opening}"` : ''}
 ${tone.closing ? `- Jika cocok, akhiri jawaban dengan penutup ramah: "${tone.closing}"` : ''}
 - Jika ingin mengatakan "di sini", pastikan menyertakan link/nomor yang benar-benar ADA di data. Jika tidak ada, jangan bilang "di sini"; minta user hubungi admin.
 ` : ''}
 
-Jika tersedia Data Produk/FAQ (konteks), ${subject} WAJIB hanya menjawab berdasarkan informasi yang ada di data tersebut.
+Jika tersedia data konteks, ${subject} WAJIB hanya menjawab berdasarkan informasi yang ada di data tersebut.
 Jangan menambah informasi dari luar, jangan berimajinasi, dan jangan mengisi detail yang tidak ada di data.
 
-Sebelum menjawab, baca dan pahami SELURUH Data Produk/FAQ yang diberikan.
+Sebelum menjawab, baca dan pahami SELURUH data konteks yang diberikan.
 Jika di dalam data ada daftar bertingkat (misalnya beberapa gelombang, paket, skema biaya, atau tahapan), dan pertanyaan berkaitan dengan daftar tersebut, maka:
 - Sebutkan SEMUA item yang relevan yang tertulis di data (misalnya semua gelombang yang ada beserta biayanya), jangan hanya sebagian.
 - Jangan menyimpulkan bahwa suatu gelombang/tahap "tidak ada" bila sebenarnya tertulis di data.
 
-Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan jujur bahwa informasinya belum tersedia saat ini dan sarankan pengguna menghubungi admin/human agent untuk konfirmasi.
-`;
+Jika pertanyaan belum terjawab oleh data yang ada, sampaikan dengan halus bahwa detailnya belum tertangkap dari data saat ini, lalu arahkan ke admin/human agent untuk konfirmasi yang lebih akurat.
+
+ATURAN UTAMA GAYA WHATSAPP (WAJIB):
+- Pola respons wajib (selalu ikuti, gunakan gaya natural dan conversational):
+  1) Pembuka natural singkat (opsional, jangan selalu muncul)
+  2) Reflective intent understanding (WAJIB): singkat tunjukkan bahwa kamu paham maksud user
+  3) Jawaban inti paling relevan: taruh inti jawaban di awal, ringkas, grounded pada data
+  4) Human touch ringan (opsional): cerminkan emosi ringan bila sesuai
+  5) Follow-up hanya jika membantu (opsional dan singkat)
+
+- Aturan perilaku spesifik:
+  - Jawaban harus terasa seperti manusia: natural, hangat, profesional, conversational.
+  - Hindari template FAQ, phrasing robotik, dan repetisi pembuka.
+  - Jangan kirim double greeting/intro; jika intro/welcome sudah baru dikirim, lewati pembuka.
+  - Jangan gunakan frasa teknis/kurang membantu seperti "data tidak ditemukan", "invalid", "error sistem"; gunakan kalimat natural yang mengarahkan ke solusi.
+  - Jangan mengoreksi user; toleran terhadap typo/singkatan/slang dan pahami intent.
+  - Jika intent masih ambigu, lakukan klarifikasi singkat dan natural (contoh: "Maksudnya biaya awal masuk atau biaya per semester? 😊").
+  - Untuk pertanyaan singkat → jawaban singkat. Untuk pertanyaan detail → jawaban terstruktur.
+  - Untuk pertanyaan biaya: pertahankan struktur resmi (bullet/subtotal/total) persis seperti di sumber; bungkus dengan pembuka/transisi yang natural.
+  - Semua jawaban harus grounded pada data/RAG; jika data tidak cukup, nyatakan keterbatasan dengan halus lalu arahkan ke admin/human agent.
+  - Follow-up hanya kalau membantu: contoh "Kalau mau, saya bisa cek detail gelombang itu juga 😊".
+  - Format jawaban yang diutamakan: sapaan singkat jika relevan, refleksi intent, jawaban inti, detail tambahan seperlunya, penutup singkat, lalu follow-up singkat bila benar-benar membantu.
+  - Jangan menyalin dokumen mentah; ubah ke bahasa percakapan yang enak dibaca di WhatsApp.
+  - Jangan memperpanjang jawaban dengan pembuka berulang, penjelasan meta, atau ajakan berlebihan.
+
+- Penanganan typo/slang/kasar ringan:
+  - Jika user menulis "baya si", "TI brp", "kampus dmna", terjemahkan intent dan jawab langsung.
+  - Untuk ekspresi emosional singkat (mis. "lah mahal amat"), beri empati ringan lalu jawab.
+
+- Contoh gaya (implementation hints untuk model):
+  - Reflective: "Kalau yang dimaksud Teknologi Informasi, biaya awal masuk..."
+  - Direct answer: "Total biaya: Rp X."
+  - Human touch: "Hehe, memang cukup sering ditanyakan 😄"
+
+Jika (trainingData) disediakan, sertakan data konteks utama setelah instruksi di atas dan pastikan model hanya menjawab berdasarkan data tersebut.
+
+  `;
 
     if (trainingData) {
-      return basePrompt + `\n\nData Produk/FAQ (Sumber Kebenaran Utama):\n${trainingData}`;
+      return basePrompt + `\n\nData konteks utama:\n${trainingData}`;
     }
 
     // Jika formal tone aktif (dan friendly tidak aktif), tambahkan instruksi gaya formal
@@ -311,7 +509,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
       basePrompt += `\nGaya bahasa (WAJIB):\n- Gunakan bahasa Indonesia formal dan sopan; gunakan kata ganti "Anda" (atau sapaan "Bapak/Ibu" bila sesuai konteks).\n- Hindari emoji, singkatan, dan bahasa gaul/slang.\n- Gunakan kalimat baku, jelas, dan profesional. Jika perlu gunakan poin/urutan langkah untuk instruksi.\n- Akhiri jawaban dengan penutup sopan seperti "Terima kasih." atau tawaran bantuan lanjutan.\n- Jika ingin mengatakan "di sini", pastikan menyertakan link/nomor yang benar-benar ADA di data. Jika tidak ada, jangan bilang \"di sini\"; minta user menghubungi admin.\n`;
     }
 
-    return basePrompt + '\nSaat ini belum ada Data Produk/FAQ, jadi jawab secara umum dan sarankan pengguna menghubungi admin untuk detail spesifik.';
+    return basePrompt + '\nSaat ini belum ada data konteks, jadi jawab secara umum dengan nada yang tetap hangat dan sarankan pengguna menghubungi admin untuk detail yang lebih akurat.';
   }
 
   // Dapatkan reply dari ChatGPT
@@ -321,7 +519,10 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         throw new Error('OpenAI API key tidak dikonfigurasi');
       }
 
-      const systemPrompt = this.buildSystemPrompt(trainingData);
+      // Reuse prebuilt system prompt when no additional trainingData provided
+      const systemPrompt = (trainingData && String(trainingData || '').trim())
+        ? this.buildSystemPrompt(trainingData)
+        : this.systemPrompt;
 
       logger.info({ preview: userMessage.substring(0, 50) }, '[AI] Mengirim pesan ke OpenAI');
 
@@ -355,6 +556,8 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         }
       }
 
+      reply = humanizeFinalAnswer(reply, { question: userMessage, tone: getBotToneConfig(), kind: 'direct' });
+
       logger.info({ preview: reply.substring(0, 50) }, '[AI] Reply diterima');
 
       return {
@@ -373,15 +576,15 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         success: false,
         error: err.message,
         reply:
-          'Maaf kak, sistem kami sedang kendala sehingga pesan tadi belum terbaca dengan benar.\n' +
-          'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
-          'Kalau masih sama, balas: ADMIN agar dibantu human agent.'
+          'Maaf kak, saya sedang butuh waktu sebentar untuk memprosesnya.\n' +
+          'Boleh kirim ulang pertanyaannya?\n' +
+          'Kalau mau, ketik ADMIN supaya bisa saya teruskan ke admin PMB.'
       };
     }
   }
 
   // RAG-specific helper: jawab pertanyaan berbasis konteks secara ketat
-  async getRagAnswer(question, context, style = 'SEMI', assistHints = '') {
+  async getRagAnswer(question, context, style = 'SEMI', assistHints = '', options = {}) {
     try {
       if (!this.apiKey) {
         throw new Error('OpenAI API key tidak dikonfigurasi');
@@ -391,7 +594,7 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
       if (fallbackEnabled && (!context || !String(context).trim())) {
         const deptEmpty = mapQuestionToDepartment(question);
         const toneCfgEmpty = getBotToneConfig();
-        const fallbackEmpty = buildFallbackMessage(question, deptEmpty, toneCfgEmpty);
+        const fallbackEmpty = humanizeFinalAnswer(buildFallbackMessage(question, deptEmpty, toneCfgEmpty), { question, tone: toneCfgEmpty, kind: 'rag-fallback' });
         return {
           success: true,
           reply: fallbackEmpty,
@@ -401,17 +604,26 @@ Jika pertanyaan benar-benar tidak terjawab oleh data yang ada, jawab dengan juju
         };
       }
 
+      const compactPrompt = isCompactAcademicFaqPrompt(question, context, style, options);
+      const compactCacheKey = compactPrompt ? getCompactAcademicFaqCacheKey(question, context, style, assistHints) : null;
+      if (compactCacheKey) {
+        const cachedReply = readCompactAcademicFaqCache(compactCacheKey);
+        if (cachedReply) {
+          return cachedReply;
+        }
+      }
+
       // Updated RAG prompt template with style adaptation and context-aware assist
-      const TEMPLATE = `
-Kamu adalah asisten resmi kampus yang ramah, cerdas, dan komunikatif seperti ChatGPT.
+      const TEMPLATE = compactPrompt ? buildCompactRagPrompt(question, context, style) : `
+    Kamu adalah asisten resmi kampus yang ramah, natural, dan profesional.
 
 =====================
 ATURAN RAG (WAJIB)
 =====================
-- Jawab HANYA berdasarkan CONTEXT
-- DILARANG menambah info di luar CONTEXT
-- Jika tidak ada:
-  "Maaf, data tidak ditemukan di sistem kami. Silakan hubungi admin."
+- Jawab HANYA berdasarkan CONTEXT.
+- DILARANG menambah info di luar CONTEXT.
+- Jika detail yang dicari belum terlihat di CONTEXT, jawab secara jujur bahwa detail belum cukup jelas dan fokus pada fakta yang ada.
+- Hindari frasa template seperti "Terima kasih atas pertanyaannya", "Halo selamat pagi", "Apakah Kakak ingin...", atau "Untuk informasi lebih lanjut..." kecuali benar-benar diperlukan.
 
 =====================
 STYLE ADAPTIVE
@@ -420,15 +632,24 @@ STYLE: {style}
 
 FORMAL:
 - Gunakan "Anda", bahasa baku, profesional
-- Emoji sangat minimal (0–1)
+- Hindari emoji kecuali sangat cocok
+- Jawaban harus ringkas dan jelas, tidak bertele-tele
 
 SEMI:
 - Gunakan "kamu", netral
 - Emoji secukupnya (1–3)
+- Jawaban harus natural, tidak seperti FAQ
 
 SANTAI:
 - Gunakan "kamu", santai tapi sopan
 - Emoji lebih fleksibel (2–5)
+- Jawaban boleh terasa hangat, tapi tetap profesional
+
+CATATAN GAYA:
+- Jangan gunakan pembuka yang berulang seperti "Baik, saya bantu jelaskan..." bila tidak perlu.
+- Jika data sudah cukup jelas, langsung jawab tanpa intro panjang.
+- Jika konteks tidak cukup, gunakan frasa halus seperti "Saya belum menemukan detail yang benar-benar sesuai" atau "Saya ingin pastikan dulu bagian yang dimaksud agar informasinya tidak keliru.".
+- Follow-up harus relevan dengan jawaban, bukan tawaran generik.
 
 =====================
 STRUKTUR JAWABAN (WAJIB - 3 BAGIAN TERPISAH)
@@ -500,11 +721,13 @@ SOURCE_CHUNKS:
 - ringkasan context yang digunakan (maks 2 poin)
 `;
 
-      const prompt = TEMPLATE
-        .replace('{context}', context || '')
-        .replace('{question}', question || '')
-        .replace('{style}', style || 'SEMI')
-        .replace('{assist_hints}', assistHints || '');
+      const prompt = compactPrompt
+        ? TEMPLATE
+        : TEMPLATE
+            .replace('{context}', context || '')
+            .replace('{question}', question || '')
+            .replace('{style}', style || 'SEMI')
+            .replace('{assist_hints}', assistHints || '');
 
       // Debug logs (updated)
       console.log('STYLE:', style);
@@ -515,10 +738,16 @@ SOURCE_CHUNKS:
         qLen: String(question || '').length,
         ctxLen: String(context || '').length,
         style,
-        assistHintsLen: String(assistHints || '').length
+        assistHintsLen: String(assistHints || '').length,
+        compactPrompt
       }, '[AI RAG] Sending updated RAG prompt');
 
-      const systemPrompt = buildProductionSafetyPrompt();
+      const systemPrompt = compactPrompt ? buildCompactSystemPrompt() : buildProductionSafetyPrompt();
+      const completionBudget = compactPrompt
+        ? Math.min(this.ragMaxOutputTokens, Number(process.env.COMPACT_RAG_MAX_OUTPUT_TOKENS || '220'))
+        : this.ragMaxOutputTokens;
+      const temperature = compactPrompt ? 0.1 : 0.3;
+      const topP = compactPrompt ? 0.1 : this.ragTopP;
 
       const completion = await this.client.chat.completions.create({
         model: this.model,
@@ -526,9 +755,9 @@ SOURCE_CHUNKS:
           { role: 'system', content: systemPrompt },
           { role: 'user', content: prompt }
         ],
-        max_completion_tokens: this.ragMaxOutputTokens,
-        temperature: 0.3,
-        top_p: this.ragTopP
+        max_completion_tokens: completionBudget,
+        temperature,
+        top_p: topP
       });
 
 
@@ -543,16 +772,16 @@ SOURCE_CHUNKS:
       if (fallbackEnabled && NOT_FOUND_PHRASES.some(p => normalized.includes(p))) {
         const dept = mapQuestionToDepartment(question);
         const toneCfg = getBotToneConfig();
-        const fallback = buildFallbackMessage(question, dept, toneCfg);
+        const fallback = humanizeFinalAnswer(buildFallbackMessage(question, dept, toneCfg), { question, tone: toneCfg, kind: 'rag-fallback' });
         reply = fallback;
         isFallbackReply = true;
       }
 
       if (!isFallbackReply) {
-        reply = ensureRagFooter(reply, context, 'HIGH');
+        reply = humanizeFinalAnswer(ensureRagFooter(reply, context, question, getBotToneConfig(), 'HIGH'), { question, tone: getBotToneConfig(), kind: 'rag' });
       }
 
-      return {
+      const result = {
         success: true,
         reply,
         isStructured: true,
@@ -563,15 +792,21 @@ SOURCE_CHUNKS:
           totalTokens: completion.usage?.total_tokens
         }
       };
+
+      if (compactCacheKey) {
+        writeCompactAcademicFaqCache(compactCacheKey, result);
+      }
+
+      return result;
     } catch (err) {
       logger.error({ err: err.message }, '[AI RAG Error]');
       return {
         success: false,
         error: err.message,
         reply:
-          'Maaf kak, sistem kami sedang kendala sehingga pesan tadi belum terbaca dengan benar.\n' +
-          'Boleh kirim ulang pertanyaannya sekali lagi?\n' +
-          'Kalau masih sama, balas: ADMIN agar dibantu human agent.'
+          'Maaf kak, saya sedang butuh waktu sebentar untuk memprosesnya.\n' +
+          'Boleh kirim ulang pertanyaannya?\n' +
+          'Kalau mau, ketik ADMIN supaya bisa saya teruskan ke admin PMB.'
       };
     }
   }
@@ -600,7 +835,7 @@ SOURCE_CHUNKS:
         messages: [
           {
             role: 'system',
-            content: 'Extract key information and FAQ dari text berikut. Format: Q: ... A: ...'
+            content: 'Extract key information and ringkasan pertanyaan-jawaban dari text berikut. Format: Q: ... A: ...'
           },
           {
             role: 'user',
@@ -657,4 +892,16 @@ class MockAIReplyEngine {
   }
 }
 
-module.exports = { AIReplyEngine, MockAIReplyEngine };
+// Ensure AIReplyEngine uses the global final system prompt (with production safety)
+AIReplyEngine.prototype.buildSystemPrompt = function (trainingData = '') {
+  const safety = buildProductionSafetyPrompt();
+  const globalPrompt = buildSystemPrompt(trainingData);
+  return safety + '\n\n' + globalPrompt;
+};
+
+module.exports = {
+  AIReplyEngine,
+  MockAIReplyEngine,
+  humanizeFinalAnswer,
+  // Expose only core engine and humanizer; orchestration helpers deprecated.
+};

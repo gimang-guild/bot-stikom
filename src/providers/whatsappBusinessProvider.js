@@ -86,6 +86,26 @@ function isAllowedOutboundImageUrl(url) {
   }
 }
 
+function isWhatsvaMode() {
+  const provider = String(process.env.WHATSAPP_PROVIDER || '').toLowerCase().trim();
+  const endpoint = String(process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase();
+  return provider === 'whatsva' || endpoint.includes('whatsva.id');
+}
+
+function isFonnteMode() {
+  const provider = String(process.env.WHATSAPP_PROVIDER || '').toLowerCase().trim();
+  const endpoint = String(process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase();
+  return provider === 'fonnte' || endpoint.includes('fonnte.com');
+}
+
+function getWhatsvaInstanceKey() {
+  return String(process.env.WHATSAPP_INSTANCE_KEY || process.env.WHATSAPP_API_KEY || '').trim();
+}
+
+function getFonnteToken() {
+  return String(process.env.WHATSAPP_API_KEY || '').trim();
+}
+
 /**
  * WhatsApp Business API Provider (Meta Cloud API)
  * Implementasi lengkap untuk menghubungkan bot ke WhatsApp Business Account
@@ -119,10 +139,18 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
    */
   async sendMessage(chatId, message, options = {}) {
     try {
-      const isWati =
+      const isWhatsva = isWhatsvaMode();
+      const isFonnte = isFonnteMode();
+      const isWati = !isWhatsva && (
         String(process.env.WHATSAPP_PROVIDER || '').toLowerCase().trim() === 'wati' ||
-        (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati');
-      if (!this.apiKey || (!isWati && !this.phoneNumberId)) {
+        (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati')
+      );
+      if (isWhatsva) {
+        if (!getWhatsvaInstanceKey()) {
+          console.error('[WhatsAppBusiness] WhatsVA instance key belum dikonfigurasi');
+          throw new Error('WhatsVA belum dikonfigurasi. Isi WHATSAPP_INSTANCE_KEY di .env.local.');
+        }
+      } else if (!this.apiKey || (!isWati && !isFonnte && !this.phoneNumberId)) {
         console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
         throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
       }
@@ -164,6 +192,29 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       console.log(`[WhatsAppBusiness] Mengirim ke ${maskChatId(normalizedChatId)}: ${safeTextForLog(message, 120)}`);
 
+      if (isWhatsva) {
+        const whatsvaUrl = (process.env.WHATSAPP_WHATSVA_SEND_TEXT_URL || process.env.WHATSAPP_API_ENDPOINT || 'https://whatsva.id/api/sendMessageText').replace(/\/$/, '');
+        const instanceKey = getWhatsvaInstanceKey();
+        const url = whatsvaUrl;
+        const payload = {
+          instance_key: instanceKey,
+          jid: normalizedChatId,
+          message: String(message || '')
+        };
+
+        try {
+          const resp = await this.makeRequest('POST', url, payload, 0, {});
+
+          const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
+          console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WhatsVA. to=${maskChatId(normalizedChatId)} id=${messageId}`);
+          this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
+          return { success: true, messageId, provider: 'whatsva', response: resp };
+        } catch (err) {
+          console.error('[WhatsAppBusiness] WhatsVA send failed:', err.message || err);
+          throw err;
+        }
+      }
+
       if (isWati) {
         const watiHost = (process.env.WHATSAPP_API_ENDPOINT || 'https://app-server.wati.io').replace(/\/$/, '');
 
@@ -204,6 +255,39 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           console.error('[WhatsAppBusiness] WATI send failed:', err.message || err);
           throw err;
         }
+      }
+
+      if (isFonnte) {
+        const fonnteUrl = (process.env.WHATSAPP_FONNTE_SEND_URL || 'https://api.fonnte.com/send').replace(/\/$/, '');
+        const token = getFonnteToken();
+
+        if (!token) {
+          console.error('[WhatsAppBusiness] Fonnte token belum dikonfigurasi');
+          throw new Error('Fonnte belum dikonfigurasi. Isi WHATSAPP_API_KEY dengan token Fonnte.');
+        }
+
+        const payload = new URLSearchParams();
+        payload.set('target', normalizedChatId);
+        payload.set('message', String(message || ''));
+
+        if (options.previewUrl === false) {
+          payload.set('preview', 'false');
+        }
+
+        const response = await this.makeRequest('POST', fonnteUrl, payload, 0, {
+          Authorization: token,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        });
+
+        if (response && (response.status === false || response.success === false)) {
+          const reason = String(response.reason || response.detail || response.message || 'Unknown error').trim();
+          throw new Error(`Fonnte send rejected${reason ? `: ${reason}` : ''}`);
+        }
+
+        const messageId = Array.isArray(response?.id) ? response.id[0] : (response?.id || response?.requestid || null);
+        console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via Fonnte. to=${maskChatId(normalizedChatId)} id=${messageId}`);
+        this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
+        return { success: true, messageId, provider: 'fonnte', response };
       }
 
       // Default: Meta Graph API
@@ -249,11 +333,12 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
    */
   async sendImage(chatId, imageUrl, caption = '', options = {}) {
     try {
+      const isFonnte = isFonnteMode();
       const isWati =
         String(process.env.WHATSAPP_PROVIDER || '').toLowerCase().trim() === 'wati' ||
         (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati');
 
-      if (!this.apiKey || (!isWati && !this.phoneNumberId)) {
+      if (!this.apiKey || (!isWati && !isFonnte && !this.phoneNumberId)) {
         console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
         throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
       }
@@ -269,6 +354,76 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         else if (toDigits.startsWith('8')) toDigits = '62' + toDigits;
       }
       const normalizedChatId = toDigits || to;
+
+      if (isWhatsvaMode()) {
+        const textFallback = [safeCaption, link].filter(Boolean).join('\n');
+        const resp = await this.sendMessage(normalizedChatId, textFallback, {
+          previewUrl: options.previewUrl,
+          skipImageAutoDetect: true,
+        });
+        this.emit('sentImage', {
+          chatId: normalizedChatId,
+          imageUrl: link,
+          caption: safeCaption,
+          ts: Date.now(),
+          status: 'sent',
+          mode: 'whatsva-text-fallback'
+        });
+        return { ...resp, mode: 'whatsva-text-fallback' };
+      }
+
+      if (isFonnte) {
+        const token = getFonnteToken();
+        if (!token) {
+          console.error('[WhatsAppBusiness] Fonnte token belum dikonfigurasi');
+          throw new Error('Fonnte belum dikonfigurasi. Isi WHATSAPP_API_KEY dengan token Fonnte.');
+        }
+
+        const enableMediaSend = Boolean(options && options.forceMediaSend) || envTruthy('FONNTE_ENABLE_MEDIA_SEND', false);
+        if (!enableMediaSend) {
+          const textFallback = [safeCaption, link].filter(Boolean).join('\n');
+          const resp = await this.sendMessage(normalizedChatId, textFallback, {
+            previewUrl: options.previewUrl,
+            skipImageAutoDetect: true,
+          });
+          this.emit('sentImage', {
+            chatId: normalizedChatId,
+            imageUrl: link,
+            caption: safeCaption,
+            ts: Date.now(),
+            status: 'sent',
+            mode: 'fonnte-text-fallback'
+          });
+          return { ...resp, mode: 'fonnte-text-fallback' };
+        }
+
+        const fonnteUrl = (process.env.WHATSAPP_FONNTE_SEND_URL || 'https://api.fonnte.com/send').replace(/\/$/, '');
+        const payload = new URLSearchParams();
+        payload.set('target', normalizedChatId);
+        payload.set('message', safeCaption || link);
+        payload.set('url', link);
+        const response = await this.makeRequest('POST', fonnteUrl, payload, 0, {
+          Authorization: token,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        });
+
+        if (response && (response.status === false || response.success === false)) {
+          const reason = String(response.reason || response.detail || response.message || 'Unknown error').trim();
+          throw new Error(`Fonnte image send rejected${reason ? `: ${reason}` : ''}`);
+        }
+
+        const messageId = Array.isArray(response?.id) ? response.id[0] : (response?.id || response?.requestid || null);
+        this.emit('sentImage', {
+          chatId: normalizedChatId,
+          imageUrl: link,
+          caption: safeCaption,
+          ts: Date.now(),
+          messageId,
+          status: 'sent',
+          mode: 'fonnte'
+        });
+        return { success: true, messageId, mode: 'fonnte' };
+      }
 
       const captionMaxRaw = parseInt(process.env.WHATSAPP_IMAGE_CAPTION_MAX || '900', 10);
       const captionMax = (Number.isFinite(captionMaxRaw) && captionMaxRaw > 0) ? Math.min(1500, captionMaxRaw) : 900;
@@ -757,18 +912,33 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
     try {
       const timeoutRaw = parseInt(process.env.WHATSAPP_API_TIMEOUT_MS || process.env.WATI_API_TIMEOUT_MS || '15000', 10);
       const timeoutMs = (Number.isFinite(timeoutRaw) && timeoutRaw > 0) ? timeoutRaw : 15000;
+      const isWhatsvaRequest = isWhatsvaMode() || String(url || '').toLowerCase().includes('whatsva.id');
+      const isFormBody = typeof FormData !== 'undefined' && data instanceof FormData;
+      const isUrlEncodedBody = data instanceof URLSearchParams;
+      const isStringBody = typeof data === 'string';
+      const hasCustomContentType = Object.prototype.hasOwnProperty.call(headersOverride || {}, 'Content-Type') || Object.prototype.hasOwnProperty.call(headersOverride || {}, 'content-type');
 
       const options = {
         method,
         headers: {
-          'Authorization': `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
           ...headersOverride
         }
       };
 
-      if (data) {
-        options.body = JSON.stringify(data);
+      if (!hasCustomContentType && !isFormBody && !isUrlEncodedBody && !isStringBody) {
+        options.headers['Content-Type'] = 'application/json';
+      }
+
+      if (!isWhatsvaRequest && !options.headers.Authorization) {
+        options.headers.Authorization = `Bearer ${this.apiKey}`;
+      }
+
+      if (data !== null && data !== undefined) {
+        if (isFormBody || isUrlEncodedBody || isStringBody) {
+          options.body = data;
+        } else {
+          options.body = JSON.stringify(data);
+        }
       }
 
       // Avoid hanging forever on network/provider issues.
@@ -1203,6 +1373,22 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
    */
   async healthCheck() {
     try {
+      if (isWhatsvaMode()) {
+        return {
+          healthy: Boolean(getWhatsvaInstanceKey()),
+          provider: 'whatsva',
+          instanceKeyPresent: Boolean(getWhatsvaInstanceKey())
+        };
+      }
+
+      if (isFonnteMode()) {
+        return {
+          healthy: Boolean(getFonnteToken()),
+          provider: 'fonnte',
+          tokenPresent: Boolean(getFonnteToken())
+        };
+      }
+
       if (!this.apiKey || !this.phoneNumberId) {
         return { healthy: false, error: 'WhatsApp API not configured' };
       }

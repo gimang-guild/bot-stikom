@@ -527,7 +527,7 @@ function detectIntent(question) {
   if (/\b(telepon|telp|nomor|whatsapp|wa\b)\b/i.test(q)) return 'phone';
 
   if (/\b(visi|misi)\b/i.test(q)) return 'about';
-  if (/\b(fakultas|jurusan|prodi|program\s*studi|program\s+studi)\b/i.test(q)) return 'academics';
+  if (/\b(fakultas|jurusan|prodi|program\s*studi|program\s+studi|mata\s+kuliah|kurikulum|belajar|belajarnya|dipelajari|prospek\s+kerja|lulusan|karier|karir)\b/i.test(q)) return 'academics';
 
   return null;
 }
@@ -537,6 +537,20 @@ async function webSearchFallbackAnswer(question, options = null) {
   if (!enabled) return { ok: false, reason: 'disabled' };
 
   const intent = detectIntent(question) || 'general';
+
+  // Safety guard: for academic-style intents (faculty/program/curriculum questions)
+  // prefer RAG retrieval and clarifications over quoting web excerpts. By default
+  // we bypass web fallback for academic intents to avoid returning quoted web
+  // snippets as final answers. This can be overridden by setting
+  // `BYPASS_WEB_FALLBACK_ACADEMIC=false` in the environment.
+  try {
+    const bypassAcademic = String(process.env.BYPASS_WEB_FALLBACK_ACADEMIC || 'true').toLowerCase() === 'true';
+    if (bypassAcademic && (intent === 'academics' || intent === 'about')) {
+      return { ok: false, reason: 'bypassed_academic_intent', intent };
+    }
+  } catch (e) {
+    // ignore and continue
+  }
 
   const seedUrl = String((options && options.seedUrl) || process.env.WEB_SEARCH_SEED_URL || 'https://www.stikom-bali.ac.id/id/').trim();
 

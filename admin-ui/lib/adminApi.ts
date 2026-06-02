@@ -15,6 +15,19 @@ function getAdminApiBase(): string {
     if (typeof window === 'undefined') return '';
     const raw = window.localStorage.getItem('admin_api_base');
     const base = raw ? String(raw).trim().replace(/\/$/, '') : '';
+    if (!base) return '';
+
+    try {
+      const parsed = new URL(base);
+      const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+      if (isLocalHost && parsed.protocol === 'https:') {
+        parsed.protocol = 'http:';
+        return parsed.toString().replace(/\/$/, '');
+      }
+    } catch {
+      // ignore invalid URL and fall back to stored value
+    }
+
     return base;
   } catch {
     return '';
