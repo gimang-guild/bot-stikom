@@ -6,6 +6,8 @@ const {
 } = require('./composerContract');
 const { SOURCE_TYPES, PIPELINE_TYPES, buildFinalPipeline } = require('./telemetryConstants');
 const { safeSessionUpsert } = require('../utils/sessionUpsert');
+const { sanitizeWhatsappText } = require('../utils/textSanitizer');
+const { buildWhatsappConversationalReply, isProgramOverviewQuestion } = require('../utils/whatsappFormatter');
 const { updateUserProfile } = require('../engine/userProfileManager');
 
 function createComposerPipeline({
@@ -15,6 +17,7 @@ function createComposerPipeline({
   getSession,
   setSessionData,
   composeResponse,
+  humanizeFinalAnswer,
   logger,
   prisma,
   sendBotMessageOriginal,
@@ -131,7 +134,19 @@ function createComposerPipeline({
       }
     }
 
-    const text = String(getText && typeof getText === 'function' ? getText() : '').trim();
+    // Prefer any explicit composerInputText persisted by provider (deterministic inbound text)
+    // Fall back to caller-provided getText() when not available.
+    let text = '';
+    try {
+      const sessionDataTmp = (typeof getSessionData === 'function') ? getSessionData() : {};
+      if (sessionDataTmp && sessionDataTmp.composerInputText) {
+        text = String(sessionDataTmp.composerInputText || '').trim();
+      } else {
+        text = String(getText && typeof getText === 'function' ? getText() : '').trim();
+      }
+    } catch (e) {
+      text = String(getText && typeof getText === 'function' ? getText() : '').trim();
+    }
     const intentLabel = (typeof detectIntent === 'function') ? detectIntent(text) : 'GENERAL';
     const intentConf = (typeof intentConfidence === 'function') ? intentConfidence(text) : 0;
     const retrievals = mapRagContextsForComposer ? mapRagContextsForComposer(ragResult) : [];
@@ -233,23 +248,27 @@ function createComposerPipeline({
       assertValidComposePayload(composePayload);
     }
 
-    // If caller requests a deterministic/system response, only bypass composer/humanizer
-    // when it's explicitly the `intro` source or when an env override enables it.
-    const allowDeterministicBypass = String(process.env.ALLOW_DETERMINISTIC_BYPASS || '').toLowerCase() === 'true';
-    if (responseMode === 'deterministic' && (source === 'intro' || allowDeterministicBypass)) {
+    // If caller requests a deterministic/system response, bypass composer/humanizer
+    // and send literal text when deterministic mode is requested.
+    if (responseMode === 'deterministic') {
       const finalText = String((ruleReply && ruleReply.text) || (ragResult && ragResult.answer) || '').trim();
       const bypassPipeline = source === 'intro' ? buildFinalPipeline(PIPELINE_TYPES.COMPOSER, PIPELINE_TYPES.HUMANIZER) : null;
-      if (source !== 'intro') {
-        state.replyAlreadySent = true;
-        state.composerCompleted = true;
-      }
-        await persistComposerSessionFlags({ composeResult: null, source, sourceType: effectiveSourceType, finalPipeline: bypassPipeline, welcomeSuppressed, clarificationUsed, bypass: true, routePolicy });
+      state.replyAlreadySent = true;
+      state.composerCompleted = true;
+      await persistComposerSessionFlags({ composeResult: null, source, sourceType: effectiveSourceType, finalPipeline: bypassPipeline, welcomeSuppressed, clarificationUsed, bypass: true, routePolicy });
       try {
         if (String(process.env.OUTBOUND_DEBUG || '').toLowerCase() === 'true') {
           try {
             logger.info({ chatId, source, sourceType, responseMode: 'deterministic', preview: String(finalText || '').slice(0,120) }, '[OutboundDebug] composer bypass deterministic send');
           } catch (e) {}
         }
+        try {
+          console.log('=== COMPOSER FINAL TEXT ===', String(finalText || ''));
+          if (isProgramOverviewQuestion(text)) {
+            console.log('PROGRAM_OVERVIEW_FINAL_WA');
+            console.log(finalText);
+          }
+        } catch (e) {}
         await sendBotMessageOriginal(chatId, finalText, {
           sentViaComposer: source === 'intro',
           source,
@@ -268,12 +287,12 @@ function createComposerPipeline({
       return { bypass: true };
     }
 
-    // If deterministic was requested but not allowed, fall through to Composer-first behavior.
-    if (responseMode === 'deterministic') {
-      try {
-        logger && logger.info && logger.info({ chatId, source, sourceType }, '[ComposerPipeline] deterministic bypass requested but not allowed; proceeding Composer-first');
-      } catch (e) {}
-    }
+
+    // Emit a short debug log for CI/test visibility
+    try {
+      const pendingKeys = Object.keys(sessionData || {}).filter(k => String(k || '').startsWith('pending'));
+      console.log('COMPOSER_INPUT', { chatId, userQuery: text, pendingKeys });
+    } catch (e) {}
 
     const composeResult = await composeResponse({
       ...composePayload,
@@ -301,6 +320,15 @@ function createComposerPipeline({
       .map(l => l.trim())
       .filter(Boolean)
       .join('\n\n');
+
+    // E2E header cleanup: strip systemy header lines like "🎓 Kamu ingin tahu ..." and markdown separators
+    try {
+      finalText = finalText.replace(/^\s*[🎓📚🧭💡].{0,6}\s*Kamu\s+ingin\s+tahu[^\n]*\n?/i, '');
+      finalText = finalText.replace(/^\s*(?:- --|--+|---+)\s*$/gm, '');
+      finalText = finalText.replace(/^\s*---+\s*$/gm, '');
+      finalText = finalText.replace(/[ΓÇó•·◦⁃‣]/g, '-');
+    } catch (e) {}
+
     // If intent is academic (not tuition/scholarship), remove injected fee/scholarship paragraphs
     try {
       const feeKeywordsRe = /\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|beasiswa)\b/i;
@@ -320,6 +348,16 @@ function createComposerPipeline({
       try {
         console.info('[COMPOSER DEBUG FINAL]', { text: finalText, source, sourceType, contextReused: !!state.contextReused, programHint: sessionForComposer.programHint });
       } catch (e) {}
+    }
+    // Optionally run humanizer to produce a naturalized lead/paraphrase when available
+    if (typeof humanizeFinalAnswer === 'function') {
+      try {
+        const maybe = humanizeFinalAnswer(finalText, { question: text, tone: typeof getComposerTone === 'function' ? getComposerTone() : {}, kind: 'composer' });
+        // support sync or promise-based humanizers
+        finalText = (maybe && typeof maybe.then === 'function') ? (await maybe) : (maybe || finalText);
+      } catch (e) {
+        // ignore humanizer failures
+      }
     }
     state.replyAlreadySent = true;
     state.composerCompleted = true;
@@ -376,6 +414,57 @@ function createComposerPipeline({
       routePolicy
     });
 
+
+        // E2E TRACE: log final text and sources before WhatsApp send (pre-sanitize)
+    try {
+      if (String(process.env.PROVIDER_E2E_DEBUG || '').toLowerCase() === 'true') {
+        const files = Array.isArray(adjustedRetrievals) ? Array.from(new Set(adjustedRetrievals.map(r => r && (r.filename || r.sourceFile)).filter(Boolean))) : [];
+        logger && logger.info && logger.info({
+          chatId,
+          query: text,
+          detectedIntent: intentLabel,
+          programHint: sessionForComposer.programHint || null,
+          selectedChunks: (adjustedRetrievals || []).slice(0,6).map(r => ({ filename: r && r.filename || null, score: r && (r.score || r.similarity || null), title: r && (r.title || null) })),
+          finalContextSources: files,
+          ragSource: ragResult && ragResult.source ? ragResult.source : null,
+          finalPreSend: finalText
+        }, '[E2E TRACE] Final before WhatsApp send (pre-sanitize)');
+      }
+    } catch (e) {}
+
+    // Apply a debug trace for program overview outputs before WhatsApp formatting.
+    try {
+      logger && logger.info && logger.info({
+        chatId,
+        query: text,
+        trace: 'TRACE_PROGRAM_OVERVIEW_FINAL',
+        rawPreFormatter: finalText,
+        isProgramOverviewQuestion: isProgramOverviewQuestion(text)
+      }, '[TRACE_PROGRAM_OVERVIEW_FINAL] Raw final answer before WA formatter');
+    } catch (e) {}
+
+    // Apply a debug trace for program overview outputs before WhatsApp formatting.
+    if (isProgramOverviewQuestion(text)) {
+      try {
+        console.log('PROGRAM_OVERVIEW_PRE_FORMATTER');
+        console.log(finalText);
+      } catch (e) {}
+    }
+
+    // Apply a global WhatsApp response wrapper so every final answer has a consistent structure.
+    try {
+      finalText = buildWhatsappConversationalReply({
+        rawMainAnswer: finalText,
+        userQuery: text,
+        includeMeta: true
+      });
+    } catch (e) {}
+
+    // Sanitize for WhatsApp (strip mojibake/markdown remains)
+    try {
+      finalText = sanitizeWhatsappText(finalText);
+    } catch (e) {}
+
     try {
       // Emit detailed intent/retrieval tracing for debugging runtime issues
       try {
@@ -409,10 +498,27 @@ function createComposerPipeline({
         finalAnswerTopic: (typeof detectIntent === 'function') ? detectIntent(String(finalText || '')) : null,
         detectedIntent: intentLabel || null
       }, '[Provider] Composed reply ready');
+      try {
+        logger.info({
+          trace: 'TRACE_INTENT_FINAL',
+          chatId,
+          userQuery: text,
+          finalTextPreview: String(finalText || '').slice(0, 120),
+          finalDetectedIntent: (typeof detectIntent === 'function') ? detectIntent(String(finalText || '')) : null,
+          detectedIntent: intentLabel || null
+        }, '[TRACE_INTENT_FINAL] Composer final intent');
+      } catch (e) {}
     } catch (e) {
       // ignore logging issues
     }
 
+    try {
+      console.log('=== COMPOSER FINAL TEXT ===', String(finalText || ''));
+      if (isProgramOverviewQuestion(text)) {
+        console.log('PROGRAM_OVERVIEW_FINAL_WA');
+        console.log(finalText);
+      }
+    } catch (e) {}
     await sendBotMessageOriginal(chatId, finalText, {
       sentViaComposer: true,
       source,

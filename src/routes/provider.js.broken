@@ -2613,7 +2613,7 @@ function isRagEnabled() {
     lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
     lines.push('* Beasiswa Prestasi');
     lines.push('* Beasiswa Yayasan');
-    lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+    lines.push('* Beasiswa khusus untuk alumni sekolah tertentu');
     lines.push('* Kuliah Sambil Kerja di Luar Negeri');
 
     // Final prompt
@@ -7635,7 +7635,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
           lines.push('* Beasiswa Prestasi');
           lines.push('* Beasiswa Yayasan');
-          lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+          lines.push('* Beasiswa khusus untuk alumni sekolah tertentu');
           lines.push('* Kuliah Sambil Kerja di Luar Negeri');
           lines.push('');
           lines.push('Beasiswanya yang mana?');
@@ -7952,7 +7952,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (discounts && discounts.byWave && Object.keys(discounts.byWave).length > 0) {
           const order = ['Khusus', 'I', 'II', 'III', 'IV'];
           const lines = [
-            'Ada, kak. Untuk alumni SMK TI (Bali Global) / SMK Pandawa Bali Global, ada tambahan potongan terkait biaya pendaftaran.',
+            'Ada, kak. Untuk alumni sekolah tertentu, ada tambahan potongan terkait biaya pendaftaran.',
             '',
             'Potongan biaya pendaftaran per gelombang:'
           ];

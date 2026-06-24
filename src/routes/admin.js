@@ -1110,6 +1110,12 @@ router.post(
       // Trigger RAG ingestion in background (do not block response)
       setImmediate(async () => {
         try {
+          logger.info({
+            trainingDataId: result.trainingDataId,
+            filename: req.uploadInfo.originalname,
+            source: 'upload',
+            divisionKey
+          }, '[TRACE_BEFORE_INGEST]');
           console.log('[RAG] Starting ingestion for training:', result.trainingDataId);
           const ing = await ingestTrainingData(result.trainingDataId, result.content, 'upload', {
             divisionKey,
@@ -1443,6 +1449,12 @@ router.post(
         // Trigger RAG ingestion in background (do not block response)
         setImmediate(async () => {
           try {
+            logger.info({
+              trainingDataId: parsed.trainingDataId,
+              filename: info.originalname,
+              source: 'upload',
+              divisionKey
+            }, '[TRACE_BEFORE_INGEST]');
             await ingestTrainingData(parsed.trainingDataId, parsed.content, 'upload', {
               divisionKey,
               filename: info.originalname,

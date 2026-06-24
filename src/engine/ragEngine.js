@@ -4,6 +4,12 @@ const crypto = require('crypto');
 const { OpenAI } = require('openai');
 const { AIReplyEngine } = require('./aiEngine');
 const logger = require('../logger');
+const prisma = require('../db');
+const { normalizeMojibakePunctuationForWhatsapp, sanitizeWhatsappText } = require('../utils/textSanitizer');
+const { classifyIntent, getAllowedDocCategories, getForbiddenDocCategories, shouldIncludeChunkForIntent } = require('./intentClassifier');
+const { validateChunkForAnswer, validateChunkEvidence, validateChunkRelevanceToQuestion } = require('./evidenceValidator');
+const { enrichChunkWithCategory } = require('./docCategoryClassifier');
+const { auditLogger } = require('./ragAuditLogger');
 
 const DEFAULT_DATA_DIR = path.join(__dirname, '..', 'data');
 // Allow overriding index location for production persistence.
@@ -24,6 +30,40 @@ const INDEX_BAK_PATH = `${INDEX_PATH}.bak`;
 const MAX_INDEX_BYTES = parseInt(process.env.RAG_MAX_INDEX_BYTES || String(50 * 1024 * 1024), 10); // 50MB default
 const MAX_INGEST_CHARS = parseInt(process.env.RAG_MAX_CHARS || '50000', 10); // max chars per training text
 const MAX_INGEST_CHUNKS = parseInt(process.env.RAG_MAX_CHUNKS || '200', 10); // max chunks per training
+
+// Audit flags - set to true to disable behaviors during parser-only audits
+const AUDIT_DISABLE_COST_BACKFILL = true; // don't backfill registrationFee from other chunks
+const AUDIT_DISABLE_COST_EXPAND_TOPCHUNKS = true; // don't expand topChunks to include all chunks from same trainingId
+const AUDIT_DISABLE_COST_TABLE_INJECTION = true; // don't inject table-like chunks into candidates
+const AUDIT_DISABLE_COST_FALLBACK = true; // don't run fallback parsing from other chunks
+
+const FORBIDDEN_CORPUS_PATTERNS = [
+  /\bSMK\s*TI\s*Bali\s*Global\b/i,
+  /\bSMK\s*Pandawa\s*Bali\s*Global\b/i,
+  /\bSMK\s*TI\s*Bali\s*Global\s*Sebali\b/i,
+  /\bSMK\s*Pandawa\s*Bali\s*Global\s*Abiansemal\b/i
+];
+
+function chunkContainsForbiddenCorpusPhrase(chunk) {
+  const text = String(chunk || '');
+  return FORBIDDEN_CORPUS_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function normalizeCorpusChunkText(chunk) {
+  if (!chunk || typeof chunk !== 'string') return chunk;
+  const normalized = normalizeMojibakePunctuationForWhatsapp(chunk);
+  return normalized.replace(/\s{2,}/g, ' ').trim();
+}
+
+function normalizeCorpusIndex(index) {
+  if (!Array.isArray(index)) return [];
+  return index
+    .filter(item => item && !chunkContainsForbiddenCorpusPhrase(item.chunk))
+    .map(item => ({
+      ...item,
+      chunk: normalizeCorpusChunkText(item.chunk)
+    }));
+}
 
 function ensureDataDir() {
   const dir = path.dirname(INDEX_PATH);
@@ -53,7 +93,37 @@ function loadIndex() {
     }
 
     const raw = fs.readFileSync(INDEX_PATH, 'utf-8');
-    return JSON.parse(raw || '[]');
+    let index = JSON.parse(raw || '[]');
+    index = normalizeCorpusIndex(index);
+    
+    // Enrich existing chunks that don't have docCategory field
+    // This is needed to upgrade old indexes that were created before docCategory implementation
+    if (Array.isArray(index)) {
+      const chunksNeedingEnrichment = index.filter(c => c && !c.docCategory);
+      if (chunksNeedingEnrichment.length > 0) {
+        logger.info({
+          total: index.length,
+          needingEnrichment: chunksNeedingEnrichment.length,
+          enrichmentRate: (chunksNeedingEnrichment.length / index.length * 100).toFixed(2) + '%'
+        }, '[RAG] Enriching existing chunks with docCategory');
+        
+        // Enrich chunks
+        index = index.map(chunk => {
+          if (!chunk || chunk.docCategory) return chunk; // Already has docCategory
+          return enrichChunkWithCategory(chunk);
+        });
+        
+        // Save enriched index back
+        try {
+          saveIndex(index);
+          logger.info('[RAG] Index enriched and saved with docCategory fields');
+        } catch (saveErr) {
+          logger.warn({ err: saveErr.message }, '[RAG] Failed to save enriched index');
+        }
+      }
+    }
+    
+    return index;
   } catch (err) {
     // If parsing fails, try to recover from the backup.
     try {
@@ -94,8 +164,10 @@ function writeIndexJson(json) {
 
 function saveIndex(index) {
   try {
+    // Normalize corpus before saving to prevent forbidden phrases from reentering the persisted index.
+    const normalizedIndex = normalizeCorpusIndex(index);
     // Prefer compact JSON to reduce on-disk size; still human-readable via tools if needed.
-    const json = JSON.stringify(index);
+    const json = JSON.stringify(normalizedIndex);
     if (Buffer.byteLength(json, 'utf-8') > MAX_INDEX_BYTES) {
       logger.warn('[RAG] Index too large after ingest, truncating to last items to fit limit.');
       // Keep the most recent items within the size limit
@@ -164,17 +236,70 @@ function tokenizeForRelevanceGuard(text) {
     'yang', 'dan', 'atau', 'di', 'ke', 'dari', 'untuk', 'dengan', 'apa', 'itu', 'ini', 'itu',
     'kak', 'min', 'dong', 'ya', 'yaa', 'yah', 'nih', 'nya', 'gimana', 'bagaimana',
     'berapa', 'kapan', 'dimana', 'mana', 'tolong', 'mohon', 'saya', 'kami', 'aku',
-    'mau', 'ingin', 'pengen', 'pengin', 'bisa', 'boleh', 'tanya'
+    'mau', 'ingin', 'pengen', 'pengin', 'bisa', 'boleh', 'tanya', 'cocok', 'jurusan', 'program'
   ]);
 
   const parts = t.split(' ').filter(Boolean);
+  const specialTokens = new Set([
+    'si','ti','bd','sk','mi','dkv','trpl','tk','mm','an','dg','rpl',
+    'dnui','utb','help','s2','d3'
+  ]);
   const out = [];
   for (const p of parts) {
-    if (p.length < 3) continue;
+    if (p.length < 3 && !specialTokens.has(p)) continue;
     if (stop.has(p)) continue;
     out.push(p);
   }
   return Array.from(new Set(out)).slice(0, 12);
+}
+
+function isAdminInternalChunk(chunk, filename) {
+  const text = String(chunk || '').toLowerCase();
+  const file = String(filename || '').toLowerCase();
+  const adminPattern = /\b(?:mou|moa|kerja\s+sama|kerjasama|perjanjian|kontrak|memorandum|mitra|partner|sponsor|admin|internal|manajemen|keuangan|kepegawaian|rapat|agenda|notulen|berita|news|pengumuman\s+internal)\b/i;
+  return adminPattern.test(text) || adminPattern.test(file);
+}
+
+function chunkHasRequestedProgram(item, requestedProgram) {
+  if (!item || !requestedProgram) return false;
+  const req = String(requestedProgram || '').toUpperCase().trim();
+  if (!req) return false;
+  const entities = getChunkEntities(item);
+  if (entities.program && String(entities.program).toUpperCase() === req) return true;
+
+  // Check chunk text first
+  const text = String(item.chunk || '').toLowerCase();
+  const patterns = {
+    SI: /\b(sistem informasi|si)\b/i,
+    TI: /\b(teknologi informasi|ti)\b/i,
+    BD: /\b(bisnis digital|bd)\b/i,
+    SK: /\b(sistem komputer|sk)\b/i,
+    MI: /\b(manajemen informatika|mi)\b/i,
+    DKV: /\b(desain komunikasi visual|dkv)\b/i,
+    TRPL: /\b(teknologi rekayasa perangkat lunak|trpl)\b/i,
+    TK: /\b(teknologi komputer|tk)\b/i,
+    MM: /\b(multimedia|mm)\b/i,
+    AN: /\b(animasi|an)\b/i,
+    DG: /\b(desain grafis|dg)\b/i,
+    RPL: /\b(rekognisi pembelajaran lampau|rpl)\b/i
+  };
+  const pattern = patterns[req] || new RegExp(`\\b${escapeRegex(req)}\\b`, 'i');
+  if (pattern.test(text)) return true;
+
+  // Check program aliases inferred from filename/source/metadata
+  try {
+    const aliases = inferChunkProgramAliases(item) || new Set();
+    for (const a of aliases) {
+      if (!a) continue;
+      if (String(a).toUpperCase() === req) return true;
+    }
+  } catch (e) {}
+
+  // Fallback: check filename/source fields directly
+  const fname = String(item.filename || item.sourceFile || item.programName || '').toLowerCase();
+  if (fname && pattern.test(fname)) return true;
+
+  return false;
 }
 
 function keywordCoverage(tokens, text) {
@@ -233,6 +358,9 @@ function normalizeIndonesianQuestionText(raw) {
     [/\bplis\b/g, 'tolong'],
     [/\bpliss\b/g, 'tolong'],
     [/\bmin\b/g, 'admin'],
+    // Map colloquial 'ngoding' -> 'coding' to match hobby-doc terminology
+    [/\bngoding\b/g, 'coding'],
+    [/\bngod\b/g, 'coding'],
   ];
   for (const [re, to] of repl) t = t.replace(re, to);
 
@@ -262,6 +390,7 @@ function normalizeQueryForRetrieval(rawQuery) {
     'ti': 'teknologi informasi',
     'si': 'sistem informasi',
     'bd': 'bisnis digital',
+    'mi': 'manajemen informatika',
     'sk': 'sistem komputer',
     'dpp': 'dana pendidikan pokok',
     'ukt': 'uang kuliah tunggal',
@@ -273,6 +402,39 @@ function normalizeQueryForRetrieval(rawQuery) {
   for (const [short, long] of Object.entries(abbrevMap)) {
     q = q.replace(new RegExp(`\\b${short}\\b`, 'g'), long);
   }
+  // Intent-aware expansion: for short program tokens or full program names,
+  // append related phrases so the embedding captures program/profile context.
+  const expansions = {
+    'ti': ['teknologi informasi', 'program studi teknologi informasi', 'profil teknologi informasi'],
+    'teknologi informasi': ['program studi teknologi informasi', 'profil teknologi informasi'],
+    'si': ['sistem informasi', 'program studi sistem informasi', 'profil sistem informasi'],
+    'sistem informasi': ['program studi sistem informasi', 'profil sistem informasi'],
+    'bd': ['bisnis digital', 'program studi bisnis digital', 'profil bisnis digital'],
+    'bisnis digital': ['program studi bisnis digital', 'profil bisnis digital'],
+    'mi': ['manajemen informatika', 'program studi manajemen informatika', 'profil manajemen informatika'],
+    'sk': ['sistem komputer', 'program studi sistem komputer', 'profil sistem komputer']
+  };
+
+  // Detect presence of key tokens in the original raw query (lowercased)
+  const rawLower = String(rawQuery || '').toLowerCase();
+  const added = [];
+  for (const [key, list] of Object.entries(expansions)) {
+    const re = new RegExp(`\\b${key.replace(/[-\\/\\^$*+?.()|[\\]{}]/g, '\\$&')}\\b`, 'i');
+    if (re.test(rawLower) && !re.test(q)) {
+      // If the raw query had the short token but q replacement removed it, still expand
+      added.push(...list);
+    } else if (re.test(q)) {
+      // If normalized q contains the program token, also expand
+      added.push(...list);
+    }
+  }
+
+  if (added.length > 0) {
+    // Append unique expansions to the query to bias embedding
+    const uniq = Array.from(new Set(added.map(s => String(s).trim()))).join(' ');
+    q = `${q} ${uniq}`.replace(/\s{2,}/g, ' ').trim();
+  }
+
   return q.replace(/\s{2,}/g, ' ').trim();
 }
 
@@ -329,14 +491,15 @@ function normalizeProgramLabel(raw) {
   const compact = lower.replace(/\s+/g, '').trim();
   const aliasMap = [
     { pattern: /(?:program\s+studi|prodi|jurusan)\s+informasi\b/, alias: 'SI' },
-    { pattern: /(?:sistem\s+komputer|\bsk\b)/, alias: 'SK' },
+    { pattern: /\b(?:sistem\s+komputer|sk|s\.?\s*k(?:om(?:puter)?)?\.?)\b/, alias: 'SK' },
     { pattern: /(?:program\s+studi|prodi|jurusan)\s+komputer\b/, alias: 'SK' },
     { pattern: /(?:sistem\s+informasi|\bsi\b)/, alias: 'SI' },
+    { pattern: /(?:teknologi\s+informasi|\bti\b)/, alias: 'TI' },
     { pattern: /(?:program\s+studi|prodi|jurusan)\s+digital\b/, alias: 'BD' },
     { pattern: /(?:bisnis\s+digital|\bbd\b)/, alias: 'BD' },
     { pattern: /(?:teknologi\s+rekayasa\s+perangkat\s+lunak|\btrpl\b)/, alias: 'TRPL' },
     { pattern: /(?:teknologi\s+komputer|\btk\b)/, alias: 'TK' },
-    { pattern: /(?:manajemen\s+informatika|\bmi\b)/, alias: 'MI' },
+    { pattern: /(?:manajemen\s+informatika|manajemen\s+informasi|\bmi\b)/, alias: 'MI' },
     { pattern: /(?:desain\s+grafis|\bdg\b)/, alias: 'DG' },
     { pattern: /(?:design\s+communication\s+visual|desain\s+komunikasi\s+visual|\bdkv\b)/, alias: 'DKV' },
     { pattern: /(?:multimedia|\bmm\b)/, alias: 'MM' },
@@ -376,6 +539,24 @@ function normalizeProgramLabel(raw) {
   }
 
   return null;
+}
+
+function getCanonicalProgramName(programAlias) {
+  if (!programAlias) return null;
+  const mapping = {
+    SI: 'SISTEM_INFORMASI',
+    TI: 'TEKNOLOGI_INFORMASI',
+    MI: 'MANAJEMEN_INFORMATIKA',
+    SK: 'SISTEM_KOMPUTER',
+    BD: 'BISNIS_DIGITAL',
+    DKV: 'DESAIN_KOMUNIKASI_VISUAL',
+    DG: 'DESAIN_GRAFIS',
+    MM: 'MULTIMEDIA',
+    AN: 'ANIMASI',
+    TRPL: 'TEKNOLOGI_REKAYASA_PERANGKAT_LUNAK',
+    TK: 'TEKNOLOGI_KOMPUTER'
+  };
+  return mapping[String(programAlias).toUpperCase()] || null;
 }
 
 function normalizeWaveLabel(raw) {
@@ -455,26 +636,77 @@ function validateNumericGrounding(extractedValue, sourceChunks, context = '') {
   
   const foundIn = [];
   const normalizedValue = val.replace(/[^\d]/g, '');
+  console.log('[NUMERIC_AUDIT] validateNumericGrounding:start', { normalizedValue, sourceChunksLength: sourceChunks.length, context });
   for (const chunk of sourceChunks) {
     const text = String(chunk && chunk.chunk ? chunk.chunk : '');
     const repairedText = repairOcrNumericNoise(text);
     const digitsOnly = text.replace(/[^\d]/g, '');
     const digitsOnlyRepaired = repairedText.replace(/[^\d]/g, '');
-    const fname = chunk && chunk.filename ? String(chunk.filename) : '';
-    const isOfficialDoc = /(?:PMB|BIAYA|RINCIAN|OFFICIAL|REGULASI|RESMI)/i.test(fname);
+    const fname = chunk && (chunk.filename || chunk.sourceFile) ? String(chunk.filename || chunk.sourceFile) : '';
+    const textLower = String(text || '').toLowerCase();
+    const isOfficialDoc = /(?:PMB|BIAYA|RINCIAN|OFFICIAL|REGULASI|RESMI)/i.test(fname)
+      || /(?:program studi|gelombang|pendaftaran|registrasi|dpp|dana pendidikan pokok|tahun akademik|ta|biaya|sumber resmi|dokumen resmi|peraturan)/i.test(textLower);
 
-    if (
-      text.includes(val) ||
-      repairedText.includes(val) ||
-      (normalizedValue && digitsOnly.includes(normalizedValue)) ||
-      (normalizedValue && digitsOnlyRepaired.includes(normalizedValue))
-    ) {
-      foundIn.push({
-        filename: fname,
-        isOfficial: isOfficialDoc,
-        ocrQuality: chunk && chunk.ocrQualityScore ? Number(chunk.ocrQualityScore) : 1.0
-      });
+    console.log('[NUMERIC_AUDIT] chunk', {
+      textPreview: String(text).slice(0,80),
+      repairedPreview: String(repairedText).slice(0,80),
+      digitsOnly,
+      digitsOnlyRepaired,
+      fname,
+      sourceFile: chunk && chunk.sourceFile,
+      isOfficialDoc,
+      ocrQuality: chunk && chunk.ocrQualityScore
+    });
+    // Try parse with production parser on original and repaired text
+    try {
+      if (typeof parseCompactRupiahNumber === 'function') {
+        // Prefer money-like tokens (Rp ... ) inside the chunk to avoid parsing the whole document text
+        const tokens = [];
+        const rpMatch = repairedText.match(/Rp[\s\.\:\-—]*[0-9lIoO\.,\s]{1,40}/ig);
+        if (rpMatch) tokens.push(...rpMatch);
+
+        const explicitDigitMatches = repairedText.match(/([0-9][0-9\.,\s]{0,20})/g);
+        if (explicitDigitMatches && explicitDigitMatches.length) {
+          tokens.push(...explicitDigitMatches);
+        } else {
+          // fallback: first reasonably short token starting with a real digit,
+          // allowing OCR-corrected digits later in the token only.
+          const digitMatch = repairedText.match(/([0-9][0-9lIoO\.,\s]{0,20})/);
+          if (digitMatch) tokens.push(digitMatch[0]);
+        }
+
+        // Also try original text tokens if none found
+        if (!tokens.length) {
+          const rpMatch2 = text.match(/Rp[\s\.\:\-—]*[0-9lIoO\.,\s]{1,40}/i);
+          if (rpMatch2) tokens.push(rpMatch2[0]);
+          const digitMatch2 = text.match(/([0-9][0-9lIoO\.,\s]{0,20})/);
+          if (digitMatch2) tokens.push(digitMatch2[0]);
+        }
+
+        const parsedAttempts = tokens.map(t => {
+          try { return parseCompactRupiahNumber(t); } catch (e) { return null; }
+        });
+        console.log('[NUMERIC_AUDIT] parseAttempts', { tokens, parsedAttempts });
+        const numericNormalized = parseInt(normalizedValue, 10);
+        const digitsMatch = digitsOnly === String(numericNormalized) || digitsOnlyRepaired === String(numericNormalized);
+        if (digitsMatch) {
+          foundIn.push({ chunk: text, filename: fname, sourceFile: chunk && chunk.sourceFile, isOfficial: isOfficialDoc, ocrQuality: chunk && chunk.ocrQualityScore, matchedBy: 'digits_match', lowConfidence: chunk && chunk.lowConfidence });
+          console.log('[NUMERIC_AUDIT] matchedFoundIn-digits', { fname, numericNormalized });
+        } else {
+          for (let i = 0; i < parsedAttempts.length; i++) {
+            const p = parsedAttempts[i];
+            if (p && p === numericNormalized) {
+              foundIn.push({ chunk: text, filename: fname, sourceFile: chunk && chunk.sourceFile, isOfficial: isOfficialDoc, ocrQuality: chunk && chunk.ocrQualityScore, matchedBy: `token_parse_${i}`, lowConfidence: chunk && chunk.lowConfidence });
+              console.log('[NUMERIC_AUDIT] matchedFoundIn-parse', { fname, token: tokens[i], numericNormalized });
+              break;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.log('[NUMERIC_AUDIT] parseError', e && e.message);
     }
+    
   }
   
   if (foundIn.length === 0) {
@@ -484,19 +716,60 @@ function validateNumericGrounding(extractedValue, sourceChunks, context = '') {
   
   // TRUST HIERARCHY: official docs > good OCR > multiple sources
   const officialSources = foundIn.filter(f => f.isOfficial);
+  try {
+    console.log('[NUMERIC_AUDIT] finalDecision', {
+      foundInCount: foundIn.length,
+      officialSourcesCount: officialSources.length,
+      firstFoundInOcrQuality: foundIn[0] ? foundIn[0].ocrQuality : null,
+      firstFoundInIsOfficial: foundIn[0] ? foundIn[0].isOfficial : null
+    });
+  } catch (e) {}
+  // === AUDIT: Top-20 retrieved chunks with full score breakdown ===
+  try {
+    const top20 = candidates.slice(0, Math.min(20, candidates.length));
+    const auditTop20 = top20.map((c, idx) => {
+      const sem = (c && typeof c.semanticScore === 'number') ? c.semanticScore : (qEmb && Array.isArray(c.item && c.item.embedding) ? cosineSimilarity(qEmb, c.item.embedding) * 10 : 0);
+      const breakdown = getChunkScoreBreakdown(c.item, question, (queryEntities && queryEntities.intent) || 'COST', sem, queryEntities) || {};
+      return {
+        rank: idx + 1,
+        id: c.item && c.item.id ? c.item.id : null,
+        filename: c.item && c.item.filename ? c.item.filename : null,
+        totalScore: c.totalScore,
+        compositeScore: breakdown.compositeScore,
+        semantic: breakdown.semantic,
+        metadataBoost: breakdown.metadataBoost,
+        feeComponentBoost: breakdown.feeComponentBoost,
+        tableRowBoost: breakdown.tableRowBoost,
+        notePenalty: breakdown.notePenalty,
+        itemEntities: breakdown.itemEntities || null,
+        chunkPreview: String(c.item && c.item.chunk || '').substring(0, 300)
+      };
+    });
+    console.log('[AUDIT_TOP20_RETRIEVED_CHUNKS]', { count: auditTop20.length, auditTop20 });
+  } catch (e) {}
+  
   if (officialSources.length > 0) {
+    try { console.log('[NUMERIC_AUDIT] returnReason', 'found_in_official'); } catch (e) {}
     return { valid: true, reason: 'found_in_official', sources: foundIn };
   }
   
   if (foundIn.length >= 2) {
+    try { console.log('[NUMERIC_AUDIT] returnReason', 'found_in_multiple'); } catch (e) {}
     return { valid: true, reason: 'found_in_multiple', sources: foundIn };
   }
   
-  // Single source: must have good OCR confidence
+  // Single source: must have good OCR confidence, or explicitly matched numeric evidence with unknown OCR quality.
   if (foundIn[0] && foundIn[0].ocrQuality >= 0.85) {
+    try { console.log('[NUMERIC_AUDIT] returnReason', 'found_with_good_ocr'); } catch (e) {}
     return { valid: true, reason: 'found_with_good_ocr', sources: foundIn };
   }
+
+  if (foundIn[0] && (foundIn[0].ocrQuality === null || foundIn[0].ocrQuality === undefined) && !foundIn[0].lowConfidence && foundIn[0].matchedBy) {
+    try { console.log('[NUMERIC_AUDIT] returnReason', 'single_unknown_quality_but_valid_match'); } catch (e) {}
+    return { valid: true, reason: 'single_unknown_quality_but_valid_match', sources: foundIn };
+  }
   
+  try { console.log('[NUMERIC_AUDIT] returnReason', 'single_low_quality_source'); } catch (e) {}
   return { valid: false, reason: 'single_low_quality_source', sources: foundIn };
 }
 
@@ -526,13 +799,36 @@ function validateEntityConsistency(chunks, question) {
   
   for (const chunk of chunks) {
     const text = String(chunk && chunk.chunk ? chunk.chunk : '').toLowerCase();
-    
-    const progMatch = /(bisnis\s+digital|bd|sistem\s+informasi|si|teknologi\s+informasi|ti|sistem\s+komputer|sk)/i.exec(text);
+
+    // Prefer explicit program metadata when available
+    try {
+      if (chunk && typeof chunk === 'object') {
+        if (chunk.program) {
+          const canonical = normalizeProgramLabel(String(chunk.program));
+          if (canonical) extractedPrograms.add(canonical);
+        }
+        if (Array.isArray(chunk.programAliases) && chunk.programAliases.length) {
+          for (const pa of chunk.programAliases) {
+            const canonical = normalizeProgramLabel(String(pa));
+            if (canonical) extractedPrograms.add(canonical);
+          }
+        }
+        if (chunk.filename) {
+          const fnameCanon = normalizeProgramLabel(String(chunk.filename));
+          if (fnameCanon) extractedPrograms.add(fnameCanon);
+        }
+      }
+    } catch (e) {
+      // ignore metadata parsing errors and fallback to text regex below
+    }
+
+    // Fallback: scan chunk text for program keywords
+    const progMatch = /(bisnis\s+digital|bd|sistem\s+informasi|si|teknologi\s+informasi|ti|sistem\s+komputer|sk|manajemen\s+informatika|manajemen\s+informasi|mi)/i.exec(text);
     if (progMatch) {
       const canonical = normalizeProgramLabel(progMatch[1]);
       if (canonical) extractedPrograms.add(canonical);
     }
-    
+
     const waveM = /(khusus|gelombang\s+([ivx]+|[0-9]+)|sisipan)/i.exec(text);
     if (waveM) {
       const canonical = normalizeWaveLabel(waveM[1]);
@@ -550,7 +846,16 @@ function validateEntityConsistency(chunks, question) {
   }
   
   // Validate consistency
+  // RELAX program validation: presence of multiple programs in context set (e.g., TI+SI in catalog)
+  // does NOT automatically mean mismatch. Only reject if the requested program is NOT present.
   if (programMatch && extractedPrograms.size > 1) {
+    const requestedProgram = normalizeProgramLabel(qLower);
+    if (requestedProgram && extractedPrograms.has(requestedProgram)) {
+      // The requested program IS in the contexts, so allow it even if other programs are also present.
+      // This handles catalog documents that mention multiple programs.
+      return { consistent: true, reason: 'program_found_among_multiple' };
+    }
+    // If requested program is NOT found in any context, THEN reject.
     return { consistent: false, reason: 'program_mismatch', programs: Array.from(extractedPrograms) };
   }
   if (waveMatch && extractedWaves.size > 1) {
@@ -697,7 +1002,31 @@ function validateFinalAnswer(answer, ragResult, question) {
     const consistency = validateEntityConsistency(ragResult.contexts, question);
     if (!consistency.consistent) {
       logger.warn('[RAG] Answer failed entity consistency check', consistency);
-      return { valid: false, reason: 'entity_mismatch', detail: consistency };
+      // Relaxation: if the only issue is a program_mismatch but the contexts
+      // appear to be catalog/profile documents (likely to mention multiple
+      // programs), allow the answer rather than outright rejecting.
+      if (consistency.reason === 'program_mismatch') {
+        const contexts = Array.isArray(ragResult.contexts) ? ragResult.contexts : [];
+        const anyCatalogLike = contexts.some(c => {
+          try {
+            const fname = String(c && c.filename ? c.filename : '').toLowerCase();
+            if (/penjelasan|program studi|prodi|profil|katalog|kurikulum/.test(fname)) return true;
+            if (String(c && c.chunkType || '').toUpperCase() === 'GENERAL') return true;
+            // fallback: chunk text containing 'program studi' is also a good signal
+            const txt = String(c && c.chunk ? c.chunk : '').toLowerCase();
+            if (txt.includes('program studi') || txt.includes('penjelasan prodi')) return true;
+            return false;
+          } catch (e) {
+            return false;
+          }
+        });
+        if (!anyCatalogLike) {
+          return { valid: false, reason: 'entity_mismatch', detail: consistency };
+        }
+        logger.info('[RAG] program_mismatch relaxed due to catalog-like contexts');
+      } else {
+        return { valid: false, reason: 'entity_mismatch', detail: consistency };
+      }
     }
   }
   
@@ -728,7 +1057,7 @@ function scoreSourceTrust(chunk) {
   
   let score = 0;
   
-  const fname = String(chunk.filename || '').toLowerCase();
+  const fname = String(chunk.filename || chunk.sourceFile || '').toLowerCase();
   if (/(?:pmb|official|resmi|regulasi|biaya|rincian|jadwal)/i.test(fname)) score += 50;
   if (/(?:draft|temporary|temp|note)/i.test(fname)) score -= 20;
   if (/(?:chat|whatsapp|dump|log|transkrip|transcript)/i.test(fname)) score -= 30;
@@ -762,11 +1091,27 @@ function scoreSourceTrust(chunk) {
 
 function validateSourceTrust(chunk) {
   const score = scoreSourceTrust(chunk);
+  const minScore = Number.isFinite(Number(process.env.RAG_SOURCE_TRUST_MIN_SCORE))
+    ? Number(process.env.RAG_SOURCE_TRUST_MIN_SCORE)
+    : 30;
+  try {
+    console.log('[TRACE_VALIDATE_SOURCE_TRUST]', {
+      filename: chunk && chunk.filename ? chunk.filename : null,
+      id: chunk && chunk.id ? chunk.id : null,
+      score,
+      minScore,
+      chunkType: chunk && chunk.chunkType ? chunk.chunkType : null,
+      ocrQualityScore: chunk && chunk.ocrQualityScore !== undefined ? Number(chunk.ocrQualityScore) : null,
+      updatedAt: chunk && chunk.updatedAt ? String(chunk.updatedAt) : null,
+      lowConfidence: chunk && chunk.lowConfidence === true
+    });
+  } catch (e) {}
   return {
     score,
-    trusted: score >= 35,
+    trusted: score >= minScore,
     metadata: {
       filename: chunk && chunk.filename ? String(chunk.filename) : null,
+      sourceFile: chunk && chunk.sourceFile ? String(chunk.sourceFile) : null,
       chunkType: chunk && chunk.chunkType ? String(chunk.chunkType) : null,
       ocrQualityScore: chunk && chunk.ocrQualityScore !== undefined ? Number(chunk.ocrQualityScore) : null,
       updatedAt: chunk && chunk.updatedAt ? String(chunk.updatedAt) : null
@@ -893,19 +1238,19 @@ function extractDualDegreeProgramsFromIndex() {
   if (found.utb) {
     programs.push({
       key: 'utb',
-      line: 'Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) ΓÇö Prodi: Bisnis Digital'
+      line: 'Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) - Prodi: Bisnis Digital'
     });
   }
   if (found.dnui) {
     programs.push({
       key: 'dnui',
-      line: 'Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China ΓÇö Prodi: Bisnis Digital'
+      line: 'Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China - Prodi: Bisnis Digital'
     });
   }
   if (found.help) {
     programs.push({
       key: 'help',
-      line: 'Dual Degree (International Class) dengan HELP University, Malaysia ΓÇö Prodi: Sistem Informasi'
+      line: 'Dual Degree (International Class) dengan HELP University, Malaysia - Prodi: Sistem Informasi'
     });
   }
 
@@ -1202,7 +1547,9 @@ function extractHobbyMappingTextFromIndex(indexForQuery) {
   const best = groups[0].items;
   // Keep the original insertion order as much as possible; do not sort aggressively.
   const combined = best.map(it => String(it.chunk || '')).join('\n');
-  return combined.trim() ? combined : null;
+  const text = combined.trim();
+  if (!text) return null;
+  return { text, items: best };
 }
 
 function scoreProgramsFromHobbyLines(hobbyText, questionText) {
@@ -1234,7 +1581,15 @@ function scoreProgramsFromHobbyLines(hobbyText, questionText) {
     const abbrevHits = [' bd ', ' si ', ' ti ', ' sk '].filter(a => (` ${line} `).includes(a)).length;
     if (abbrevHits >= 3 && line.length < 40) continue;
 
-    const matchedPrograms = programs.filter(p => p.names.some(nm => (` ${line} `).includes(` ${nm} `) || line.includes(nm)));
+    const normalizedLine = ` ${line} `;
+    const matchedPrograms = programs.filter((p) => p.names.some((nm) => {
+      if (!nm || typeof nm !== 'string') return false;
+      const normalizedName = nm.toLowerCase();
+      if (normalizedName.length <= 2) {
+        return new RegExp(`\\b${escapeRegex(normalizedName)}\\b`, 'u').test(line);
+      }
+      return normalizedLine.includes(` ${normalizedName} `) || line.includes(normalizedName);
+    }));
     if (matchedPrograms.length === 0) continue;
 
     // Compute token overlap between question and this line.
@@ -1242,7 +1597,7 @@ function scoreProgramsFromHobbyLines(hobbyText, questionText) {
     for (const t of qTokens) if (t && line.includes(t)) hit += 1;
     if (hit <= 0) continue;
 
-    const cov = hit / Math.max(3, qTokens.length);
+    const cov = hit / Math.max(3, Math.min(qTokens.length, 5));
     const minCov = parseFloat(process.env.RAG_HOBY_LINE_MIN_COVERAGE || '0.18');
     if (!(cov >= minCov)) continue;
 
@@ -1260,10 +1615,12 @@ function scoreProgramsFromHobbyLines(hobbyText, questionText) {
 
   const best = ranked[0];
   const second = ranked[1];
-  const margin = parseFloat(process.env.RAG_HOBY_LINE_MIN_MARGIN || '0.08');
-  const minScore = parseFloat(process.env.RAG_HOBY_LINE_MIN_SCORE || '0.22');
+  const margin = parseFloat(process.env.RAG_HOBY_LINE_MIN_MARGIN || '0.00');
+  const minScore = parseFloat(process.env.RAG_HOBY_LINE_MIN_SCORE || '0.18');
   if (!best || best.score < minScore) return null;
-  if (second && (best.score - second.score) < margin) return null;
+  if (second && (best.score - second.score) < margin) {
+    if (best.score !== second.score) return null;
+  }
 
   const ev = best.ev
     .map(s => String(s || '').replace(/\s+/g, ' ').trim())
@@ -1396,10 +1753,89 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
 
   // Additional: hardware / merakit -> Sistem Komputer
   const aboutHardware = /(merakit|rakit|komputer\b|pc\b|hardware|perangkat\s+keras|embedded|iot|mikrokontroler|robot|robotik|robotics)/i.test(qLower);
+  const aboutCoding = /(coding|ngoding|pemrograman|programmer|koding|software|programming|development|algoritma)/i.test(qLower);
 
-  // For hobbyΓåÆprodi questions, we want to handle random hobbies too (not only content/market/hardware).
+  // For hobby‑prodi questions, we want to handle random hobbies too (not only content/market/hardware).
   // Keep the specific heuristics below, but don't block the more general hobby-doc matching.
   if (!asksWhichMajor) return null;
+
+  // Attempt to consult hobby mapping documents in the index first (HOBY.pdf, hobi-sesuai-program-studi.docx).
+  // Only if retrieval / mapping fails, fall back to simple heuristics below.
+  let debugCollector = { retrieved: false, method: null, items: [], rejected: [], validatedScored: [] };
+  try {
+    const hobbyData = extractHobbyMappingTextFromIndex(indexForQuery);
+    if (hobbyData && hobbyData.text) {
+      debugCollector.retrieved = true;
+      debugCollector.method = 'hobby-doc';
+      debugCollector.items = (Array.isArray(hobbyData.items) ? hobbyData.items.map(it => ({ id: it.id, filename: it.filename, trainingId: it.trainingId })) : []);
+
+      const blocks = splitHobbyTextIntoProgramBlocks(hobbyData.text);
+      if (blocks && blocks.length > 0) {
+        if (blocks.length === 1 && !blocks[0].label) {
+          const scored = scoreProgramsFromHobbyLines(hobbyData.text, qLower || q);
+          if (scored && scored.label) {
+            return {
+              answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${scored.label}.\n\nAlasan: aktivitas yang kakak sebutkan paling selaras dengan profil minat pada ${scored.label}.${scored.evidence && scored.evidence.length ? `\\n\\nContoh yang sejalan: ${scored.evidence.join('; ')}.` : ''}`,
+              source: 'rag-major-recommendation-hoby-doc-lines',
+              contexts: debugCollector.items,
+              confidenceTier: 'HIGH',
+              debug: debugCollector
+            };
+          }
+        }
+
+        const labeled = blocks.filter(b => b && b.label && b.text);
+        const tokens = tokenizeForRelevanceGuard(qLower || q);
+        if (labeled.length > 0 && tokens.length > 0) {
+          const lexScored = labeled.map(b => ({ b, cov: keywordCoverage(tokens, b.text) }));
+          lexScored.sort((a, b) => b.cov - a.cov);
+          const bestLex = lexScored[0];
+          const secondLex = lexScored[1];
+          const minCov = parseFloat(process.env.RAG_HOBY_DOC_MIN_COVERAGE || '0.22');
+          const margin = 0.08;
+          if (bestLex && bestLex.cov >= minCov && (!secondLex || (bestLex.cov - secondLex.cov) >= margin)) {
+            const ev = pickEvidenceLines(bestLex.b.text, qLower || q);
+            const evText = ev.length ? `\\n\\nContoh yang sejalan: ${ev.slice(0, 3).join('; ')}.` : '';
+            return {
+              answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${bestLex.b.label}.\\n\\nAlasan: hobi yang kakak sebutkan paling selaras dengan profil minat pada ${bestLex.b.label}.${evText}`,
+              source: 'rag-major-recommendation-hoby-doc-lex',
+              contexts: debugCollector.items,
+              confidenceTier: 'HIGH',
+              debug: debugCollector
+            };
+          }
+        }
+
+        // Semantic embedding fallback against labeled blocks
+        const qEmb = await computeEmbedding(qLower || q);
+        const semScored = [];
+        for (const b of (labeled.length ? labeled : blocks)) {
+          if (!b || !b.text) continue;
+          const emb = await computeEmbedding(b.text);
+          semScored.push({ b, score: cosineSimilarity(qEmb, emb) });
+        }
+        semScored.sort((a, b) => b.score - a.score);
+
+        const best = semScored[0];
+        const minHobbyDoc = parseFloat(process.env.RAG_HOBY_DOC_MIN || '0.42');
+        if (best && best.score >= minHobbyDoc && best.b && best.b.label) {
+          const ev = pickEvidenceLines(best.b.text, qLower || q);
+          const evText = ev.length ? `\\n\\nContoh yang sejalan: ${ev.slice(0, 3).join('; ')}.` : '';
+          return {
+            answer: `Prodi yang paling cocok untuk hobi tersebut adalah ${best.b.label}.\\n\\nAlasan: hobi yang kakak sebutkan paling selaras dengan profil minat pada ${best.b.label}.${evText}`,
+            source: 'rag-major-recommendation-hoby-doc',
+            contexts: debugCollector.items,
+            confidenceTier: 'HIGH',
+            debug: debugCollector
+          };
+        }
+      }
+    }
+  } catch (e) {
+    logger.warn({ err: e && e.message }, '[RAG] Hobby-file matching failed');
+  }
+
+  // If hobby-document retrieval didn't produce confident result, continue to heuristics below.
 
   // Strong heuristic: if user mentions marketing/pemasaran or content creation,
   // prefer Bisnis Digital (BD). If user explicitly mentions data analysis / data science,
@@ -1411,8 +1847,11 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
     return {
       answer:
         'Prodi yang paling cocok untuk hobi tersebut adalah Bisnis Digital (BD).\n\n' +
-        'Alasan: hobi berkaitan dengan pemasaran digital, pembuatan konten, dan pemahaman perilaku pasar ΓÇö kompetensi yang lebih ditekankan di Bisnis Digital.',
-      source: 'rag-major-recommendation'
+        'Alasan: hobi berkaitan dengan pemasaran digital, pembuatan konten, dan pemahaman perilaku pasar - kompetensi yang lebih ditekankan di Bisnis Digital.',
+      source: 'rag-major-recommendation',
+      contexts: [],
+      confidenceTier: 'MEDIUM',
+      debug: debugCollector
     };
   }
 
@@ -1422,7 +1861,10 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
       answer:
         'Prodi yang paling cocok untuk hobi tersebut adalah Bisnis Digital (BD).\n\n' +
         'Alasan: aktivitas reseller/berjualan/negosiasi erat dengan strategi pemasaran, pemahaman pasar, dan pengelolaan bisnis digital.',
-      source: 'rag-major-recommendation'
+      source: 'rag-major-recommendation',
+      contexts: [],
+      confidenceTier: 'MEDIUM',
+      debug: debugCollector
     };
   }
 
@@ -1432,7 +1874,10 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
         answer:
           'Prodi yang paling cocok untuk hobi analisis data adalah Sistem Informasi (SI).\n\n' +
           'Alasan: SI fokus pada pengolahan data, pembuatan dashboard, dan pengambilan keputusan berbasis data.',
-        source: 'rag-major-recommendation'
+        source: 'rag-major-recommendation',
+        contexts: [],
+        confidenceTier: 'MEDIUM',
+        debug: debugCollector
       };
     }
     // Default market-analysis -> Bisnis Digital
@@ -1441,7 +1886,10 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
         answer:
           'Prodi yang paling cocok untuk hobi analisis pasar/riset pasar adalah Bisnis Digital (BD).\n\n' +
           'Alasan: BD mengajarkan riset pasar online, strategi pemasaran digital, dan insight pasar yang relevan untuk hobi tersebut.',
-        source: 'rag-major-recommendation'
+        source: 'rag-major-recommendation',
+        contexts: [],
+        confidenceTier: 'MEDIUM',
+        debug: debugCollector
       };
     }
   }
@@ -1450,8 +1898,11 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
     return {
       answer:
         'Prodi yang paling cocok untuk hobi merakit komputer/PC atau perangkat keras adalah Sistem Komputer (SK).\n\n' +
-        'Alasan: SK menekankan arsitektur komputer, sistem tertanam, dan perangkat keras ΓÇö cocok untuk yang suka merakit dan bekerja dengan hardware.',
-      source: 'rag-major-recommendation'
+        'Alasan: SK menekankan arsitektur komputer, sistem tertanam, dan perangkat keras - cocok untuk yang suka merakit dan bekerja dengan hardware.',
+      source: 'rag-major-recommendation',
+      contexts: [],
+      confidenceTier: 'MEDIUM',
+      debug: debugCollector
     };
   }
 
@@ -1529,7 +1980,10 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
     answer:
       'Biar aku bisa cocokin jurusan yang paling pas, hobinya lebih sering ngapain ya? ' +
       'Cukup balas 2ΓÇô3 contoh aktivitas spesifik (mis. "jualan online", "edit video", "ngoding", "analisis data", "merakit elektronik").',
-    source: 'rag-major-recommendation'
+    source: 'rag-major-recommendation',
+    contexts: [],
+    confidenceTier: 'LOW',
+    debug: debugCollector
   };
 }
 
@@ -1564,21 +2018,64 @@ function tryStructuredProgramOverviewAnswer(rawQuestion) {
   // running retrieval for that program instead of returning the generic
   // program-overview response which lists all prodi. This prevents generic
   // overview answers from overshadowing program-specific chunks.
-  const hasSpecificProgramMention = /\b(si|ti|bd|sk|sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer)\b/i.test(qLower);
+  const hasSpecificProgramMention = /\b(si|ti|bd|sk|mi|sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|s\.?k(?:om(?:puter)?)?|manajemen\s+informatika|manajemen\s+informasi)\b/i.test(qLower);
   if (hasSpecificProgramMention) return null;
 
-  const overviewTrigger = /(?:\bapa\s+itu\b|\bdi\b.+\sbelajar\s+apa\b|\bmata\s+kuliah\b|\blulusan\b.+\b(?:bekerja|kerja)\b|\bprospek\s+kerja\b|\bkarir\b|\bprogram\s+studi\b|\bprofil\s+prodi\b)/i;
-  if (!overviewTrigger.test(qLower) && !/(berikan|beri|tampilkan)\s+detail|detail\s+(tentang|prodi|masing|-masing)|detail\s+tentang\s+masing|-masing\s+prodi|detail\s+prodi/i.test(qLower)) return null;
+  // Expanded triggers to catch all program overview queries including variations like:
+  // "ada program studi apa saja", "program studi di", "jurusan di", "kampus ini punya program apa saja", 
+  // "daftar prodi", "pilihan jurusan", "prodi yang tersedia", "program pendidikan di"
+  const allProgramOverviewTriggers = [
+    /(?:\bada\b.*\b(?:program\s+studi|prodi|jurusan)|\bprogram\s+studi.*\bapa\s+saja\b|\bprodi.*\bapa\s+saja\b|\bjurusan.*\bapa\s+saja\b)/i,  // "ada program studi apa saja", "ada prodi apa saja"
+    /(?:\b(?:program\s+studi|prodi|jurusan)\s+di\b)/i,  // "program studi di", "prodi di", "jurusan di"
+    /(?:\b(?:kampus|sekolah).*\bpunya|punya.*\b(?:program|prodi|jurusan))/i,  // "kampus punya program apa"
+    /(?:\b(?:daftar|list|pilihan)\s+(?:prodi|jurusan|program)|\b(?:prodi|jurusan)\s+(?:yang|apa)\s+(?:tersedia|ada|ditawarkan))/i,  // "daftar prodi", "pilihan jurusan", "prodi yang tersedia"
+    /(?:\b(?:program\s+)?pendidikan\s+di\b)/i,  // "program pendidikan di"
+    /(?:\bapa\s+itu\b|\bdi\b.+\sbelajar\s+apa\b|\bmata\s+kuliah\b|\blulusan\b.+\b(?:bekerja|kerja)\b|\bprospek\s+kerja\b|\bkarir\b|\bprogram\s+studi\b|\bprofil\s+prodi\b)/i,  // Original triggers
+    /(?:berikan|beri|tampilkan)\s+(?:detail|informasi|ringkasan)|(?:detail|informasi|ringkasan)\s+(?:tentang|prodi|masing|-masing)|detail\s+tentang\s+masing|-masing\s+prodi|detail\s+prodi/i  // Detail request triggers
+  ];
+  
+  const matchesTrigger = allProgramOverviewTriggers.some(trigger => trigger.test(qLower));
+  if (!matchesTrigger) return null;
 
   const lines = [];
-  lines.push('Berikut ringkasan singkat masing-masing prodi:');
+  lines.push('ITB STIKOM Bali menyediakan berbagai jenjang dan jenis program studi. Berikut ringkasannya:');
+  lines.push('');
+  
+  // PROGRAM S2 / MAGISTER (FIRST - as per requirement: S2 → S1 → D3 → DD → IC)
+  lines.push('** PROGRAM S2 / MAGISTER (PASCASARJANA) **');
+  lines.push('Program magister/pascasarjana tersedia untuk mahasiswa yang sudah menyelesaikan S1 dan ingin melanjutkan ke jenjang pendidikan lebih tinggi dengan fokus pada penelitian dan keahlian lanjutan.');
+  lines.push('');
+  
+  // PROGRAM S1 (SARJANA) - SECOND
+  lines.push('** PROGRAM S1 (SARJANA) **');
   lines.push('');
   lines.push('- Bisnis Digital (BD): fokus pada strategi bisnis digital, e-commerce, pemasaran digital, analisis pasar dan monetisasi konten. Contoh mata kuliah: Digital Marketing, E-commerce, Analisis Data Digital. Lulusan: Digital Marketer, E-commerce Manager, Content Strategist.');
   lines.push('- Sistem Informasi (SI): jembatan antara bisnis dan teknologi; desain & implementasi sistem informasi, analisis kebutuhan bisnis, manajemen data, integrasi sistem. Contoh mata kuliah: Analisis Sistem, Basis Data, Rekayasa Perangkat Lunak. Lulusan: Business Analyst, System Analyst, IT Consultant.');
   lines.push('- Teknologi Informasi (TI): lebih menekankan pengembangan perangkat lunak, infrastruktur, jaringan dan keamanan. Contoh mata kuliah: Pemrograman, Jaringan Komputer, Keamanan Siber. Lulusan: Software Developer, Network Engineer, DevOps.');
   lines.push('- Sistem Komputer (SK): fokus pada arsitektur komputer, sistem tertanam/embedded, elektronika digital, IoT dan perangkat keras. Contoh mata kuliah: Arsitektur Komputer, Mikrokontroler, Sistem Tertanam. Lulusan: Embedded Engineer, Hardware Engineer.');
   lines.push('');
-  lines.push('Kalau mau detail per prodi (kurikulum, akreditasi, atau prospek kerja), sebutkan prodi yang ingin dikembangkan: BD / SI / TI / SK.');
+  
+  // PROGRAM D3 - THIRD
+  lines.push('** PROGRAM D3 (DIPLOMA 3) **');
+  lines.push('Program D3 tersedia untuk calon mahasiswa yang ingin pendidikan yang lebih singkat (3 tahun) dan fokus pada praktik. Tersedia dalam beberapa spesialisasi sesuai bidang teknologi dan bisnis.');
+  lines.push('');
+  
+  // PROGRAM DUAL DEGREE - FOURTH
+  lines.push('** PROGRAM DUAL DEGREE (KERJASAMA INTERNASIONAL) **');
+  lines.push('Tersedia program dengan mitra universitas di luar negeri (UTB, DNUI, HELP, dan mitra lainnya) di mana mahasiswa bisa mendapatkan gelar dari dua institusi. Mahasiswa berkesempatan memperoleh pengalaman pendidikan internasional dan wawasan global.');
+  lines.push('');
+  
+  // PROGRAM INTERNATIONAL CLASS - FIFTH
+  lines.push('** PROGRAM INTERNATIONAL CLASS **');
+  lines.push('Program S1 reguler dengan kelas khusus yang menitikberatkan pada pembelajaran berbahasa Inggris dan standar internasional. Kelas ini dirancang untuk mahasiswa yang ingin pengalaman belajar dengan standar internasional.');
+  lines.push('');
+  
+  lines.push('Mau info lebih detail?');
+  lines.push('- Per prodi S1 (kurikulum/akreditasi/prospek): Sebutkan BD / SI / TI / SK');
+  lines.push('- Program D3: Balas "D3"');
+  lines.push('- Program Dual Degree: Balas "Dual Degree" atau mitra yang dituju (UTB/DNUI/HELP)');
+  lines.push('- International Class: Balas "International Class"');
+  lines.push('- Biaya & pendaftaran: Balas "Biaya"');
 
   return { answer: lines.join('\n'), source: 'rag-prodi-overview' };
 }
@@ -1693,38 +2190,12 @@ function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
     logger.warn({ err: e && e.message }, '[RAG] Campus-accreditation doc parse failed');
   }
 
-  const programs = [
-    { key: 'bd', label: 'Bisnis Digital', aliases: ['bisnis digital', 'bd'] },
-    { key: 'si', label: 'Sistem Informasi', aliases: ['sistem informasi', 'si'] },
-    { key: 'ti', label: 'Teknologi Informasi', aliases: ['teknologi informasi', 'ti'] },
-    { key: 'sk', label: 'Sistem Komputer', aliases: ['sistem komputer', 'sk'] }
-  ];
-
-  const lines = ['Berikut ringkasan akreditasi program pada ITB STIKOM Bali:',''];
-  let foundAny = false;
-  for (const p of programs) {
-    const found = extractAccreditationFromIndex(indexForQuery, p);
-    if (found && found.grade) {
-      foundAny = true;
-      const row = `${p.label} (${p.key.toUpperCase()}): ${found.grade}` + (found.sk ? `. SK: ${found.sk}` : '') + (found.validity ? `. Masa berlaku: ${found.validity}` : '');
-      lines.push(`- ${row}`);
-    } else {
-      lines.push(`- ${p.label} (${p.key.toUpperCase()}): tidak ditemukan dalam index training.`);
-    }
-  }
-
-  if (!foundAny) {
-    // If user explicitly asks about accreditation but index lacks data, offer safe fallback.
-    if (/\b(apakah|sudah)\b.*\b(terakreditasi|akreditasi|ban\s*-?pt)\b/i.test(qLower)) {
-      return {
-        answer: 'Maaf, saya belum menemukan data akreditasi resmi di index training saat ini. Mau saya sambungkan ke admin untuk konfirmasi resmi? Balas: ADMIN.',
-        source: 'rag-accreditation-clarify'
-      };
-    }
-    return null;
-  }
+  // Generic fallback for campus accreditation questions: provide general info
+  // (don't duplicate program overview, just indicate where to find accreditation info)
+  const lines = [];
+  lines.push('Untuk informasi akreditasi kampus ITB STIKOM Bali, silakan hubungi bagian akademik atau lihat dokumen akreditasi resmi di laman kampus.');
   lines.push('');
-  lines.push('Untuk kepastian resmi, hubungi admin atau lihat dokumen akreditasi di laman resmi.');
+  lines.push('Jika Anda ingin tahu tentang program studi yang kami tawarkan, bisa saya jelaskan lengkap.');
 
   return { answer: lines.join('\n'), source: 'rag-accreditation-campus' };
 }
@@ -1752,6 +2223,7 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
   // If the user explicitly asked about 'internasional', only show
   // programs that are international-class (exclude national-only entries).
   const onlyInternational = /\binternasional\b|\binternational\b|\bkelas\s+internasional\b|\binternational\s+class\b/i.test(qLower);
+  const onlyNational = /\bnasional\b|\bkelas\s+nasional\b/i.test(qLower);
 
   let programs = extractDualDegreeProgramsFromIndex();
   if (onlyInternational) {
@@ -1760,6 +2232,16 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
       return {
         answer: 'Maaf, saya belum menemukan program Dual Degree kelas internasional di data PMB saat ini. Mau saya tampilkan semua program Dual Degree yang tersedia?',
         source: 'rag-dual-degree-none-internasional'
+      };
+    }
+  }
+
+  if (onlyNational) {
+    programs = (programs || []).filter(p => p.key !== 'dnui' && p.key !== 'help');
+    if (!programs || programs.length === 0) {
+      return {
+        answer: 'Maaf, saya belum menemukan program Dual Degree kelas nasional di data PMB saat ini. Mau saya tampilkan semua program Dual Degree yang tersedia?',
+        source: 'rag-dual-degree-none-nasional'
       };
     }
   }
@@ -1783,6 +2265,8 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
   lines.push('');
   if (onlyInternational) {
     lines.push('Kakak mau info Dual Degree yang mana? Balas: DNUI / HELP.');
+  } else if (onlyNational) {
+    lines.push('Kakak mau info Dual Degree yang mana? Balas: UTB.');
   } else {
     lines.push('Kakak mau info Dual Degree yang mana? Balas: UTB / DNUI / HELP.');
   }
@@ -1831,7 +2315,7 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
   lines.push('* Beasiswa Prestasi');
   lines.push('* Beasiswa Yayasan');
-  lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+  lines.push('* Beasiswa khusus untuk alumni — silakan hubungi PMB untuk detail');
   lines.push('* Kuliah Sambil Kerja di Luar Negeri');
   lines.push('');
   lines.push('Apakah Kakak ingin dijelaskan tentang?');
@@ -2299,7 +2783,7 @@ function tryStructuredProgramRegistrationMenuAnswer(rawQuestion, opts) {
   lines.push('Balas misalnya: "biaya" atau "rincian biaya".');
   lines.push('');
   // Recommend the most useful next action for most users
-  lines.push('Rekomendasi: Biaya ΓÇö untuk melihat nilai pendaftaran cepat dan ringkasan komponen.');
+  lines.push('Rekomendasi: Biaya - untuk melihat nilai pendaftaran cepat dan ringkasan komponen.');
 
   return { answer: lines.join('\n'), source: 'rag-program-registration-menu' };
 }
@@ -2495,7 +2979,7 @@ function ensureThreePartFlow(answer, question, style = null) {
   };
 
   const pickedStyle = style || getRagStyle();
-  const buildHeader = () => {
+    const buildHeader = () => {
     const q = String(question || '').trim();
     const qLower = q.toLowerCase();
 
@@ -2505,17 +2989,10 @@ function ensureThreePartFlow(answer, question, style = null) {
       /(gelombang|jadwal|pendaftaran|registrasi|testing|pengumuman)/i.test(qLower) ? 'jadwal' :
       '';
 
-    if (pickedStyle === 'FORMAL') {
-      if (topic === 'biaya') return 'Baik, berikut informasi terkait biaya.';
-      if (topic === 'akademik') return 'Baik, berikut informasi terkait akademik.';
-      if (topic === 'jadwal') return 'Baik, berikut informasi terkait jadwal.';
-      return 'Baik, berikut informasi yang dapat saya sampaikan.';
-    }
-
-    if (topic === 'biaya') return 'Siap, aku bantu jelaskan soal biaya.';
-    if (topic === 'akademik') return 'Siap, aku bantu jelaskan info akademik.';
-    if (topic === 'jadwal') return 'Siap, aku bantu jelaskan soal jadwal.';
-    return 'Siap, aku bantu jawab ya.';
+    // Do not synthesize fixed header templates. Prefer returning empty header
+    // so that any header present in the model output is preserved but we
+    // don't inject phrases like "Mari kita bahas" or emoji prefixes.
+    return '';
   };
 
   const hasFollowUp = isFollowUpBlock(last);
@@ -2576,21 +3053,93 @@ function extractHintsFromChunks(retrievedDocs) {
   return Array.from(hints).join(',');
 }
 
+function isGreetingMessage(answer) {
+  if (!answer || typeof answer !== 'string') return false;
+  const trimmed = answer.trim();
+  
+  // Greeting patterns: halo, hai, hi, pagi, siang, sore, malam, assalamualaikum, permisi, menu, start
+  // These should not get formatted with conclusion/recommendation sections
+  const greetingPattern = /^(?:halo|hai|hi|pagi|siang|sore|malam|ass?alam(?:u)?alaikum|permisi|menu|start)\b/i;
+  const isGreeting = greetingPattern.test(trimmed);
+  
+  // Also check if answer is very short (< 60 chars) AND ends with question mark (common for greeting responses)
+  if (!isGreeting && trimmed.length < 60 && trimmed.endsWith('?')) {
+    const simpleQuestion = /^(ada\s+yang\s+bisa|apa\s+yang|bisa\s+membantu|mau\s+info|ada\s+yang\s+aku)/i.test(trimmed);
+    if (simpleQuestion) return true;
+  }
+  
+  return isGreeting;
+}
+
+function isProgramOverviewQuestion(rawText) {
+  const t = String(rawText || '').trim().toLowerCase();
+  if (!t) return false;
+  // Common variants that ask for a list of programs
+  if (/(?:ada\s+)?(?:program\s+studi|prodi|jurusan)\b/.test(t) && /(apa\s+saja|apa\s+aja|yang\s+ada|tersedia|daftar|list|ada\s+apa)/.test(t)) return true;
+  if (/(program\s+studi|prodi|jurusan)\s+(di|di\s+itb|di\s+stikom|stikom|itb|stikom\s+bali|kampus)/.test(t)) return true;
+  if (/\b(program\s+apa|prodi\s+apa|jurusan\s+apa)\b/.test(t)) return true;
+  return false;
+}
+
 function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   if (!answer || typeof answer !== 'string') return answer;
 
   const trimmed = answer.trim();
+  
+  // Skip formatter for greetings - don't add conclusion/recommendation sections
+  if (isGreetingMessage(trimmed)) {
+    const cleaned = cleanAnswerLanguage(trimmed);
+    try {
+      return sanitizeWhatsappText(cleaned);
+    } catch (e) {
+      return cleaned;
+    }
+  }
+  // Skip formatter for program overview queries (we want a stable, raw structured list)
+  if (isProgramOverviewQuestion(question)) {
+    const cleaned2 = cleanAnswerLanguage(trimmed);
+    try {
+      return sanitizeWhatsappText(cleaned2);
+    } catch (e) {
+      return cleaned2;
+    }
+  }
+  
   const structured = ensureThreePartFlow(trimmed, question, getRagStyle());
-  return cleanAnswerLanguage(structured);
+  const cleaned = cleanAnswerLanguage(structured);
+  try {
+    return sanitizeWhatsappText(cleaned);
+  } catch (e) {
+    return cleaned;
+  }
 }
 
 function wrapRagResult(answer, source, confidence = 'HIGH', question = null) {
-  return {
-    success: true,
-    answer: formatRagAnswer(answer, source, confidence, question),
-    source,
-    contexts: []
-  };
+  try {
+    const formatted = formatRagAnswer(answer, source, confidence, question);
+    try {
+      console.log('[TRACE_AFTER_RAG]', { question: String(question || '').slice(0,120), source: source, preview: String(formatted || '').slice(0,240) });
+      try {
+        const outDir = path.join(__dirname, '..', '..', 'tmp');
+        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+        const logPath = path.join(outDir, 'provider_traces.log');
+        fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_AFTER_RAG', question: String(question || '').slice(0,120), source: source || null, preview: String(formatted || '').slice(0,240) }) + '\n');
+      } catch (e) {}
+    } catch (e) {}
+    return {
+      success: true,
+      answer: formatted,
+      source,
+      contexts: []
+    };
+  } catch (e) {
+    return {
+      success: true,
+      answer: formatRagAnswer(answer, source, confidence, question),
+      source,
+      contexts: []
+    };
+  }
 }
 
 // Jawab jadwal pendaftaran/test/pengumuman/registrasi ulang per gelombang
@@ -2872,11 +3421,34 @@ function extractSectionTitle(chunk) {
 function extractChunkCategory(chunk) {
   if (!chunk || typeof chunk !== 'string') return null;
   const text = chunk.toLowerCase();
-  if (/\b(jadwal|gelombang|tanggal|registrasi|pengumuman|test|daftar ulang)\b/.test(text)) return 'SCHEDULE';
-  if (/\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|spp|uang kuliah)\b/.test(text)) return 'COST';
-  if (/\b(program studi|program|prodi|jalur|double degree|international|dnui|help university)\b/.test(text)) return 'PROGRAM';
+  if (/\b(surat\s+keputusan|mou|moa|kerja\s+sama|perjanjian|notulen|berita\s+acara|administrasi|arsip|dokumen\s+internal|tembusan|cap|stempel|tanda\s+tangan|rektor|direktur|yayasan|ketua|lampiran|perihal|menimbang|mengingat|memutuskan|ditetapkan\s+di|pada\s+tanggal)\b/.test(text)) return 'SK';
+  if (/\b(akreditasi|ban-pt|peringkat|sk\s*akreditasi|masa\s+berlaku\s+akreditasi)\b/.test(text)) return 'AKREDITASI';
+  if (/\b(beasiswa|scholarship|potongan|diskon|keringanan|bebas\s+biaya)\b/.test(text)) return 'BEASISWA';
+  if (/\b(pmb|pendaftaran|jalur\s+masuk|jalur\s+undangan|seleksi|tes\s+masuk|daftar\s+ulang|formulir|registrasi|pendaftaran)\b/.test(text)) return 'PMB';
+  if (/\b(kampus|lokasi|alamat|gedung|wilayah|renon|parkir|transportasi|ruang\s+kelas|asrama|perpustakaan|laboratorium|lab|wifi)\b/.test(text)) return 'LOKASI';
+  if (/\b(fasilitas|laboratorium|lab|perpustakaan|ruang\s+kelas|studio|workshop|komputer\s+lab|lapangan|wifi|kantin|fasilitas\s+olahraga)\b/.test(text)) return 'FASILITAS';
+  if (/\b(mata\s+kuliah|kurikulum|silabus|kompetensi|modul|pembelajaran|praktikum|mempelajari|fokus\s+pembelajaran)\b/.test(text)) return 'KURIKULUM';
+  if (/\b(prospek\s+kerja|peluang\s+kerja|karir|job|pekerjaan|profesi|lulus|lowongan|peluang\s+karier)\b/.test(text)) return 'KARIR';
+  if (/\b(biaya|dpp|ukt|pendaftaran|potongan|diskon|spp|uang\s+kuliah|uang\s+pendaftaran|biaya\s+semester|biaya\s+per\s*semester)\b/.test(text)) return 'BIAYA';
+  if (/\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/.test(text)) return 'PROGRAM_STUDI';
+  if (/\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/.test(text)) return 'SCHEDULE';
   if (/\b(kampus|partner|mitra|lokasi|alamat|telepon)\b/.test(text)) return 'INFO';
   return null;
+}
+
+const NON_SEARCHABLE_CATEGORIES = new Set(['SK', 'MOU', 'ADMINISTRASI', 'NOTULEN', 'SURAT', 'ARSIP', 'KERJA_SAMA', 'INTERNAL']);
+
+function isAcademicProgramBlacklistChunk(chunk, filename, docCategory) {
+  // Exception: Allow KURIKULUM and PROGRAM_STUDI chunks despite blacklist keywords
+  // This prevents false positives like "arsip digital" and "administrasi sistem informasi"
+  if (docCategory === 'KURIKULUM' || docCategory === 'PROGRAM_STUDI') {
+    return false;
+  }
+  const text = String(chunk || '').toLowerCase();
+  const file = String(filename || '').toLowerCase();
+  const blacklisted = /\b(?:surat\s+keputusan|sk\s*(?:no|nomor|akreditasi|keputusan|penetapan|rektorat|pembina|pendaftaran|tanggal)|mou|moa|kerja\s+sama|perjanjian|notulen|berita\s+acara|administrasi|arsip|dokumen\s+internal|tembusan|cap|stempel|tanda\s+tangan|rektor|direktur|yayasan|ketua|lampiran|perihal|menimbang|mengingat|memutuskan|ditetapkan\s+di|pada\s+tanggal)\b/i;
+  const metadata = /\b(?:ketua|direktur|rektor|yayasan|tembusan|cap|stempel|tanda\s+tangan)\b/i;
+  return blacklisted.test(text) || blacklisted.test(file) || metadata.test(text) || metadata.test(file);
 }
 
 function extractPageNumberFromText(chunk) {
@@ -2963,31 +3535,103 @@ function getChunkKeywordScore(chunk, question) {
 function getChunkTypeMatchScore(chunkType, intent) {
   if (!intent || intent === 'GENERAL') return 0;
   if (chunkType === intent) return 0.15;
+  if (intent === 'ACADEMIC_PROGRAM' && chunkType === 'PROGRAM') return 0.15;
   if (chunkType === 'GENERAL') return 0.05;
   return -0.08;
 }
 
-function computeChunkCompositeScore(item, question, intent, semanticScore, queryEntities) {
+function getIntentCategoryScore(itemCategory, intent) {
+  if (!intent || intent === 'GENERAL' || !itemCategory) return 0;
+  const intentUpper = String(intent || '').toUpperCase();
+  const category = String(itemCategory || '').toUpperCase();
+  const allowedCategories = getAllowedDocCategories(intentUpper);
+  const forbiddenCategories = getForbiddenDocCategories(intentUpper);
+
+  if (forbiddenCategories.has(category)) {
+    return -0.35;
+  }
+  if (allowedCategories.has(category)) {
+    return 0.20;
+  }
+  if (category === 'UNKNOWN' || category === '') {
+    return 0;
+  }
+  return -0.12;
+}
+
+function getChunkScoreBreakdown(item, question, intent, semanticScore, queryEntities) {
   const chunk = String((item && item.chunk) || '');
   const semantic = Number.isFinite(semanticScore) ? semanticScore : 0;
   const keywordScore = getChunkKeywordScore(chunk, question);
+  const semanticBoost = semantic * 0.25;
+  const evidenceScore = keywordScore * 0.18;
   const typeScore = getChunkTypeMatchScore(item.chunkType, intent);
   const sourceTrust = scoreSourceTrust(item) / 100;
   const trustBoost = Math.max(-0.2, Math.min(0.2, sourceTrust * 0.16));
   const itemEntities = getChunkEntities(item);
-  const itemCategory = String(item.category || '').toUpperCase() || null;
-  const queryCategory = queryEntities && queryEntities.category ? String(queryEntities.category).toUpperCase() : null;
+  const itemCategory = String(item.docCategory || item.category || '').toUpperCase() || null;
+  const queryCategoryRaw = queryEntities && queryEntities.category ? String(queryEntities.category).toUpperCase() : null;
+  const IGNORED_QUERY_DOC_CATEGORIES = new Set(['SK', 'SURAT', 'MOU', 'ADMINISTRASI', 'TEMPLATE']);
+  const queryCategory = queryCategoryRaw && !IGNORED_QUERY_DOC_CATEGORIES.has(queryCategoryRaw) ? queryCategoryRaw : null;
 
-  if (queryEntities && isExactEntityMismatch(queryEntities, itemEntities, item.chunk)) {
-    return -999;
+  if (item && (item.excludeFromSearch === true || Number(item.retrievalWeight) === 0)) {
+    return {
+      compositeScore: -999,
+      finalScore: -999,
+      semantic,
+      semanticBoost,
+      evidenceScore,
+      keywordScore,
+      typeScore,
+      trustBoost,
+      metadataBoost: 0,
+      exactBoost: 0,
+      attributeScore: 0,
+      categorySignal: 0,
+      otherBoosts: 0,
+      legalPenalty: 0,
+      headerPenalty: 0,
+      lowOcrPenalty: 0,
+      feeKeywordPenalty: 0,
+      programOverviewPenalty: 0,
+      multiProgramPenalty: 0,
+      itemEntities,
+      itemCategory,
+      queryCategory,
+      exactMatch: { score: 0, rejected: false }
+    };
+  }
+  if (queryEntities && isExactEntityMismatch(queryEntities, itemEntities, item.chunk, item)) {
+    return {
+      compositeScore: -999,
+      finalScore: -999,
+      semantic,
+      semanticBoost,
+      evidenceScore,
+      keywordScore,
+      typeScore,
+      trustBoost,
+      metadataBoost: 0,
+      exactBoost: 0,
+      attributeScore: 0,
+      categorySignal: 0,
+      otherBoosts: 0,
+      legalPenalty: 0,
+      headerPenalty: 0,
+      lowOcrPenalty: 0,
+      feeKeywordPenalty: 0,
+      programOverviewPenalty: 0,
+      multiProgramPenalty: 0,
+      itemEntities,
+      itemCategory,
+      queryCategory,
+      exactMatch: { score: 0, rejected: true, reason: 'exact-entity-mismatch' }
+    };
   }
 
   let metadataBoost = 0;
-  // Base metadata boost for program exact match. Can be increased with
-  // environment variable RAG_EXACT_PROGRAM_MATCH_BOOST (useful for hard boosts).
   if (queryEntities && queryEntities.program && itemEntities.program === queryEntities.program) {
     const envBoost = parseFloat(process.env.RAG_EXACT_PROGRAM_MATCH_BOOST || '0');
-    // keep existing gentle boost + any environment override
     metadataBoost += 2.0 + (Number.isFinite(envBoost) ? envBoost : 0);
   }
   if (queryEntities && queryEntities.academicYear && itemEntities.academicYear === queryEntities.academicYear) metadataBoost += 0.6;
@@ -2999,46 +3643,207 @@ function computeChunkCompositeScore(item, question, intent, semanticScore, query
   }
   if (queryEntities && queryEntities.partner && itemEntities.partner === queryEntities.partner) metadataBoost += 0.4;
   if (queryEntities && queryEntities.campus && itemEntities.campus === queryEntities.campus) metadataBoost += 0.3;
+  if (queryEntities && queryEntities.programMode && itemEntities.programMode === queryEntities.programMode) metadataBoost += 0.5;
   if (queryEntities && queryEntities.feeType && itemEntities.feeType === queryEntities.feeType) metadataBoost += 0.2;
   if (queryCategory && itemCategory && queryCategory === itemCategory) metadataBoost += 0.8;
-  if (queryCategory && itemCategory && queryCategory !== itemCategory) return -999;
+  if (queryCategory && itemCategory && queryCategory !== itemCategory) metadataBoost -= 0.18;
+
+  try {
+    // Prefer the more specific academic intent when present (extractAcademicIntent),
+    // e.g. 'MATA_KULIAH' or 'KURIKULUM_PEMBELAJARAN'. Fall back to the high-level
+    // `intent` parameter if academic intent isn't available.
+    const academicIntent = queryEntities && queryEntities.academicIntent ? String(queryEntities.academicIntent) : intent;
+    const intentUpper = String(academicIntent || intent || '').toUpperCase();
+    const prefCats = new Set(['PRODI_PROFILE', 'KURIKULUM', 'PROSPEK_KERJA', 'PROGRAM_KHUSUS']);
+    const docCat = String(item.docCategory || item.category || '').toUpperCase();
+    // Expand the set of intents that trigger curriculum/program boosts to include
+    // common academic sub-intents produced by extractAcademicIntent (e.g. MATA_KULIAH).
+    const boostIntents = new Set(['DEFINISI_PRODI', 'KURIKULUM_PEMBELAJARAN', 'PROSPEK_KERJA', 'MATA_KULIAH', 'FOKUS_PRODI']);
+    if (boostIntents.has(intentUpper)) {
+      if (prefCats.has(docCat)) {
+        metadataBoost += 0.9;
+      }
+      const fname = String((item && (item.filename || item.trainingId)) || '').toLowerCase();
+      if (/(program studi|prodi|kurikulum|mata kuliah|mata_kuliah|mata-kuliah|karier|career)/i.test(fname)) {
+        metadataBoost += 0.45;
+      }
+    }
+  } catch (e) { /* ignore boosting errors */ }
 
   if (queryEntities && queryEntities.program && item.sectionTitle && item.sectionTitle.toLowerCase().includes(queryEntities.program.toLowerCase())) {
     metadataBoost += 0.1;
   }
 
+  // Targeted program boost: if query explicitly asks about a program (e.g. 'TI')
+  // and the item clearly originates from a program_studi domain (metadata.source/category)
+  // and the item's metadata tags/source contain the program affinity, apply a boost.
+  try {
+    if (queryEntities && queryEntities.program && item && item.metadata) {
+      const alias = normalizeProgramLabel(queryEntities.program);
+      const aliasToTag = { TI: 'teknologi_informasi', SI: 'sistem_informasi', SK: 'sistem_komputer', BD: 'bisnis_digital', MI: 'manajemen_informatika', DG: 'desaingrafis', DKV: 'desain_komunikasi_visual', MM: 'multimedia', AN: 'animasi', TRPL: 'teknologi_rekayasa_perangkat_lunak' };
+      const programTag = aliasToTag[alias] || null;
+      const md = item.metadata || {};
+      const isProgramSource = (String(md.category || md.type || '').toLowerCase() === 'program_studi') || (String(md.source || '').toLowerCase().includes('program_studi'));
+      const tags = Array.isArray(md.tags) ? md.tags.map(t => String(t).toLowerCase()) : [];
+      const source = String(md.source || '').toLowerCase();
+      const fname = String((item && (item.filename || item.trainingId)) || '').toLowerCase();
+      if (isProgramSource && programTag) {
+        if (tags.includes(programTag) || source.includes(programTag) || fname.includes(programTag) || fname.includes(programTag.replace('_',' '))) {
+          metadataBoost += 1.5;
+        }
+      }
+    }
+  } catch (e) { /* ignore */ }
+
+  const academicCategoryBoost = (intent === 'ACADEMIC_PROGRAM' && ['ACADEMIC', 'PROGRAM_STUDI', 'KURIKULUM', 'KARIR', 'AKREDITASI', 'BIAYA', 'LOKASI', 'FASILITAS'].includes(itemCategory)) ? 0.12 : 0;
+  if (academicCategoryBoost) metadataBoost += academicCategoryBoost;
+
   const exactMatch = queryEntities ? computeExactEntityMatchScore(queryEntities, itemEntities) : { score: 0, rejected: false };
   const exactBoost = exactMatch && !exactMatch.rejected ? Math.max(0, Math.min(2, exactMatch.score / 100)) : 0;
+  const attributeScore = exactBoost;
 
+  const categorySignal = getIntentCategoryScore(itemCategory, intent);
   const legalPenalty = isLegalDominantChunk(chunk) ? -0.2 : 0;
   const headerPenalty = isHeaderFooterChunk(chunk) ? -0.25 : 0;
   const lowOcrPenalty = item.lowConfidence ? -0.15 : 0;
-  // Penalize fee-related chunks when the user intent is NOT a cost question.
   const lowerChunk = chunk.toLowerCase();
   const feeKeywordPenalty = (intent && intent !== 'COST' && /\b(biaya|uang\s+kuliah|ukt|spp|semester|dpp|pendaftaran|registrasi|pembayaran|cicil|cicilan|gelombang)\b/i.test(lowerChunk)) ? -0.25 : 0;
-  // When the query explicitly requests a specific program, deprioritize generic
-  // overview documents that list "semua prodi" or similar, since they tend to
-  // outrank dedicated program-detail chunks despite being less specific.
+
+  // Strong fee-component boost: prefer chunks that explicitly list core fee components
+  // (pendaftaran, DPP, biaya masuk/pendidikan per semester, uang pangkal, etc.)
+  // and prefer chunks that explicitly mention a gelombang.
+  let feeComponentBoost = 0;
+  // Prefer strong table-like evidence. Smaller boost for isolated DPP/keyword mentions.
+  try {
+    // Strong structured table row (explicit numbered registration + numeric value)
+    // e.g. "1. Pendaftaran 500.000"
+    if (/(?:\n|^)\s*1\.\s*Pendaftaran\b[\s\S]{0,120}[0-9]{3,}/i.test(chunk) || /^\s*1\.\s*Pendaftaran\b.*[0-9]{3,}/im.test(chunk)) {
+      feeComponentBoost += 2.5;
+    } else if (/\bPendaftaran\b[\s\S]{0,40}[0-9]{3,}/i.test(chunk)) {
+      // Pendaftaran with an inline number
+      feeComponentBoost += 1.8;
+    } else if (/\b(?:dana\s+pendidikan\s*pokok|dpp|biaya\s*pendidikan\s*per\s*semester|biaya\s*pendidikan|biaya\s*masuk|uang\s*pangkal|biaya\s*pendaftaran)\b/i.test(chunk)) {
+      // Generic DPP/fee mention — smaller boost so prose/footnote DPP doesn't outrank tables
+      feeComponentBoost += 0.6;
+    }
+    if (/\bgelombang\b/i.test(chunk)) {
+      feeComponentBoost += 0.6;
+    }
+  } catch (e) { /* ignore */ }
+
+  let tableRowBoost = 0;
+  try {
+    if (/(?:\n|^)\s*\d+\.\s*(?:Pendaftaran|Dana\s+Pendidikan|Biaya\s+Pendidikan|Biaya\s+Masuk)\b/i.test(chunk)) {
+      tableRowBoost += 1.8;
+    }
+  } catch (e) { /* ignore */ }
+
+  // Additional boost that prioritizes explicit fee-table chunks. These chunks
+  // often contain keywords like "Pendaftaran", "DPP", "Perlengkapan",
+  // "Biaya Pendidikan" and explicit rupiah / large numbers. Strong boost
+  // when both keyword and numeric evidence are present.
+  let feeTableBoost = 0;
+  // Count lines that look like table rows (label + numeric value)
+  let tableLikeRows = 0;
+  try {
+    const tableKw = /\b(pendaftaran|dpp|perlengkapan|biaya\s+pendidikan|total\s+biaya\s+masuk|biaya\s+masuk|uang\s*pangkal|biaya\s*pendaftaran)\b/i;
+    const hasTableKw = tableKw.test(chunk);
+    const hasRp = /\brp\.?\b/i.test(chunk);
+    const hasBigNumber = /[0-9]{1,3}(?:\.[0-9]{3})+/.test(chunk) || /\b[0-9]{4,}\b/.test(chunk);
+    const lines = String(chunk || '').split(/\r?\n/).map(l => String(l || '').trim()).filter(Boolean);
+    for (const l of lines) {
+      if (/(\brp\.?\s*[0-9]|[0-9]{1,3}(?:\.[0-9]{3})+)/i.test(l) && /[A-Za-z]{3,}/.test(l)) {
+        tableLikeRows += 1;
+      }
+    }
+
+    // Strong boost for chunks that contain multiple label+number rows.
+    if (tableLikeRows >= 2) {
+      feeTableBoost += 3.0;
+    } else if (hasTableKw && (hasRp || hasBigNumber)) {
+      feeTableBoost += 2.2;
+    } else if (hasTableKw) {
+      feeTableBoost += 0.9;
+    }
+
+    if (/\n\s*\d+\.\s*(?:Pendaftaran|Dana|Biaya)\b/i.test(chunk) || /\|\s*Pendaftaran\s*\|/i.test(chunk) || /\btotal\s+biaya\b/i.test(chunk)) {
+      feeTableBoost += 0.8;
+    }
+  } catch (e) { /* ignore */ }
+
+  // Penalize chunks that look like footnotes/notes or contain percent tokens or
+  // other explanatory phrases that commonly appear in notes rather than primary
+  // fee rows. Soften penalty if the chunk also clearly contains table-style
+  // rupiah values so we don't demote valid table rows that include notes.
+  let footnotePenalty = 0;
+  try {
+    const footnotePattern = /(%|\bpersen\b|\bapabila\b|\bkhusus\s+alumni\b|\bgelombang\s+sisipan\b|\bsisipan\b|\berlaku\s+selama\b|\bdikenakan\s+biaya\b|\bcatatan\b|\bketentuan\b)/i;
+    if (footnotePattern.test(lowerChunk)) {
+      // Strong penalty when the chunk looks like explanatory notes (percent tokens etc.)
+      footnotePenalty = -2.6;
+      // If the chunk also contains clear table-like rows, soften the penalty.
+      if (tableLikeRows >= 2) {
+        footnotePenalty = -0.45;
+      }
+    }
+  } catch (e) { /* ignore */ }
+
+  // Penalize chunks that look like notes/footnotes or general terms that are not primary
+  // fee rows (e.g. potongan, alumni discounts, catatan/ketentuan, cuti, sertifikasi, yudisium)
+  const notePenalty = (/\b(catatan|ketentuan|potongan|alumni|cuti\b|sertifikasi|yudisium|butir)\b/i.test(lowerChunk)) ? -1.2 : 0;
+
   let programOverviewPenalty = (queryEntities && queryEntities.program && /\b(?:penjelasan\s+semua\s+program\s+studi|program\s+studi\s+yang\s+tersedia|ringkasan\s+singkat\s+masing-?masing\s+prodi|berikut\s+ringkasan)\b/i.test(chunk)) ? -0.35 : 0;
-  // Also penalize chunks that look like aggregated overviews by mentioning multiple
-  // program names/aliases. These are less useful for a question about one program.
   let multiProgramPenalty = 0;
   if (queryEntities && queryEntities.program) {
     try {
       const progMatches = (chunk.match(/\b(?:sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|\bsi\b|\bti\b|\bbd\b|\bsk\b)\b/ig) || []);
       const uniqueProgCount = new Set(progMatches.map(m => m.toLowerCase())).size;
       if (uniqueProgCount >= 2) multiProgramPenalty = -0.35;
-      // Also check filename/trainingId for explicit overview markers and apply a stronger penalty
       const fname = String((item && (item.filename || item.trainingId)) || '').toLowerCase();
       if (fname && /\b(?:penjelasan\s+semua|semua\s+program|semua\s+prodi|penjelasan\s+prodi|overview\s+prodi)\b/i.test(fname)) {
         programOverviewPenalty = Math.min(programOverviewPenalty, -0.6);
       }
-    } catch (e) {
-      /* ignore */
-    }
+    } catch (e) { /* ignore per-item */ }
   }
-  const total = semantic * 0.10 + keywordScore * 0.18 + exactBoost + metadataBoost + typeScore + trustBoost + legalPenalty + headerPenalty + lowOcrPenalty;
-  return Math.max(-1, Math.min(1, total + feeKeywordPenalty + programOverviewPenalty + multiProgramPenalty));
+
+  const otherBoosts = typeScore + categorySignal + trustBoost + legalPenalty + headerPenalty + lowOcrPenalty + feeKeywordPenalty + programOverviewPenalty + multiProgramPenalty + feeComponentBoost + tableRowBoost + feeTableBoost + notePenalty + footnotePenalty;
+  const rawScore = semanticBoost + evidenceScore + attributeScore + metadataBoost + otherBoosts;
+  const finalScore = Math.max(-1, Math.min(1, rawScore));
+  const compositeScore = rawScore;
+
+  return {
+    compositeScore,
+    rawScore,
+    finalScore,
+    semantic,
+    semanticBoost,
+    evidenceScore,
+    keywordScore,
+    typeScore,
+    trustBoost,
+    metadataBoost,
+    exactBoost,
+    attributeScore,
+    categorySignal,
+    otherBoosts,
+    legalPenalty,
+    headerPenalty,
+    lowOcrPenalty,
+    feeKeywordPenalty,
+    programOverviewPenalty,
+    multiProgramPenalty,
+    feeComponentBoost,
+    tableRowBoost,
+    notePenalty,
+    itemEntities,
+    itemCategory,
+    queryCategory,
+    exactMatch
+  };
+}
+
+function computeChunkCompositeScore(item, question, intent, semanticScore, queryEntities) {
+  return getChunkScoreBreakdown(item, question, intent, semanticScore, queryEntities).compositeScore;
 }
 
 function buildMultiDocSummary(topChunks, question) {
@@ -3323,10 +4128,107 @@ function chunkText(text, chunkSize = 1000, overlap = 200) {
 
 function detectIntent(text) {
   const q = String(text || '').toLowerCase();
+  const programSignal = /\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad|si|ti|bd|sk|mi|rpl|teknologi\s+informasi|sistem\s+informasi|bisnis\s+digital|sistem\s+komputer|s\.?k(?:om(?:puter)?)?)\b/.test(q);
+  const academicSignal = /\b(apa\s+itu|apa\s+yang\s+dipelajari|dipelajari|materi|perkuliahan|belajar\s+apa|mata\s+kuliah|kurikulum|fokus|prospek\s+kerja|karir|coding|ngoding|akreditasi|biaya|beasiswa|lokasi|kampus)\b/.test(q);
+  if (programSignal && academicSignal) return 'ACADEMIC_PROGRAM';
   if (/\b(berapa\s+biaya|berapa\s+harga|harga|biaya|dpp|ukt|spp|uang\s+kuliah|uang\s+semester|uang\s+pendaftaran|biaya\s+semester|biaya\s+per\s*semester|bayar|potongan|diskon)\b/.test(q)) return 'COST';
-  if (/\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad)\b/.test(q)) return 'PROGRAM';
+  if (programSignal) return 'PROGRAM';
   if (/\b(jadwal|gelombang|tanggal|deadline|registrasi|test|pengumuman|daftar\s+ulang|penutupan)\b/.test(q)) return 'SCHEDULE';
   return 'GENERAL';
+}
+
+function extractAcademicIntent(text) {
+  const q = String(text || '').toLowerCase();
+  const programSignal = /\b(program\s+studi|program|prodi|internasional|double\s+degree|dual\s+degree|dnui|help\s+university|utb|china|bali|study\s+abroad|si|ti|bd|sk|mi|rpl|teknologi\s+informasi|sistem\s+informasi|bisnis\s+digital|sistem\s+komputer|s\.?k(?:om(?:puter)?)?|manajemen informatika|rekayasa perangkat lunak)\b/.test(q);
+  if (!programSignal) return null;
+  if (/\b(biaya|pendaftaran|gelombang|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|pembayaran|potongan|diskon)\b/.test(q)) return 'BIAYA';
+  if (/\b(apa\s+itu|apa\s+yang\s+dimaksud|pengertian|definisi|mengenai|penjelasan|istilah|profil\s+lulusan|tujuan|visi|misi|capaian\s+pembelajaran|deskripsi)\b/.test(q)) return 'DEFINISI_PRODI';
+  if (/\b(fokus|bidang\s+keahlian|konsentrasi|peminatan|spesialisasi|area\s+keahlian|penekanan|fokus\s+pembelajaran)\b/.test(q)) return 'FOKUS_PRODI';
+  if (/\b(mata\s+kuliah|kurikulum|silabus|kompetensi|modul|pembelajaran|dipelajari|pelajaran|belajar\s+apa|materi|perkuliahan)\b/.test(q)) return 'MATA_KULIAH';
+  if (/\b(prospek\s+kerja|peluang\s+kerja|karir|profesi|pekerjaan|lulus|lowongan|job|pasar\s+kerja|gaji)\b/.test(q)) return 'PROSPEK_KERJA';
+  if (/\b(coding|ngoding|pemrograman|programmer|koding|software|programming|development|algoritma)\b/.test(q)) return 'CODING';
+  if (/\b(akreditasi|ban-pt|peringkat|sk\s*akreditasi|audit\s+mutu)\b/.test(q)) return 'AKREDITASI';
+  if (/\b(beasiswa|scholarship|potongan|diskon|keringanan|bebas\s+biaya)\b/.test(q)) return 'BEASISWA';
+  if (/\b(kampus|lokasi|alamat|gedung|wilayah|transportasi|asrama|perpustakaan|laboratorium|lab|wifi)\b/.test(q)) return 'LOKASI';
+  return 'ACADEMIC_PROGRAM';
+}
+
+function getAllowedAcademicCategories(intent) {
+  switch (String(intent || '').toUpperCase()) {
+    case 'DEFINISI_PRODI':
+      return new Set([
+        'PROGRAM_STUDI',
+        'INFO',
+        'KURIKULUM'
+      ]);
+    case 'FOKUS_PRODI': return new Set(['KURIKULUM', 'PROGRAM_STUDI']);
+    case 'MATA_KULIAH': return new Set(['KURIKULUM', 'PROGRAM_STUDI']);
+    case 'PROSPEK_KERJA': return new Set(['KARIR', 'PROGRAM_STUDI']);
+    case 'CODING': return new Set(['KURIKULUM', 'PROGRAM_STUDI']);
+    case 'BIAYA': return new Set(['BIAYA', 'PMB', 'PROGRAM_STUDI']);
+    case 'AKREDITASI': return new Set(['AKREDITASI', 'PROGRAM_STUDI']);
+    case 'LOKASI': return new Set(['LOKASI', 'INFO', 'FASILITAS', 'PROGRAM_STUDI']);
+    case 'BEASISWA': return new Set(['BEASISWA', 'BIAYA', 'PROGRAM_STUDI']);
+    case 'ACADEMIC_PROGRAM': return new Set(['PROGRAM_STUDI', 'KURIKULUM', 'KARIR', 'BIAYA', 'AKREDITASI', 'LOKASI', 'FASILITAS', 'BEASISWA', 'INFO']);
+    default: return new Set(['PROGRAM_STUDI', 'KURIKULUM', 'KARIR', 'BIAYA', 'AKREDITASI', 'LOKASI', 'FASILITAS', 'BEASISWA', 'INFO']);
+  }
+}
+
+function getAcademicIntentEvidenceRegex(intent) {
+  switch (String(intent || '').toUpperCase()) {
+    case 'DEFINISI_PRODI': return /\b(apa\s+itu|apa\s+yang\s+dimaksud|pengertian|definisi|mengenai|penjelasan|istilah|profil\s+lulusan|tujuan|visi|misi|capaian\s+pembelajaran|deskripsi)\b/i;
+    case 'FOKUS_PRODI': return /\b(fokus|konsentrasi|peminatan|spesialisasi|area\s+keahlian|penekanan|fokus\s+pembelajaran)\b/i;
+    case 'MATA_KULIAH': return /\b(mata\s+kuliah|kurikulum|silabus|kompetensi|modul|pembelajaran|dipelajari|pelajaran|belajar\s+apa|materi|perkuliahan)\b/i;
+    case 'PROSPEK_KERJA': return /\b(prospek\s+kerja|peluang\s+kerja|karir|profesi|pekerjaan|lulus|lowongan|job|gaji|pasar\s+kerja)\b/i;
+    case 'CODING': return /\b(coding|ngoding|pemrograman|programmer|koding|software|programming|development|algoritma)\b/i;
+    case 'BIAYA': return /\b(biaya|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|pembayaran|potongan|diskon)\b/i;
+    case 'AKREDITASI': return /\b(akreditasi|ban-pt|peringkat|sk\s*akreditasi|masa\s+berlaku\s+akreditasi|audit\s+mutu)\b/i;
+    case 'LOKASI': return /\b(kampus|lokasi|alamat|gedung|wilayah|transportasi|asrama|perpustakaan|laboratorium|lab|wifi)\b/i;
+    case 'BEASISWA': return /\b(beasiswa|scholarship|potongan|diskon|keringanan|bebas\s+biaya)\b/i;
+    case 'ACADEMIC_PROGRAM': return /\b(program\s+studi|prodi|kurikulum|mata\s+kuliah|prospek\s+kerja|karir|akreditasi|biaya|beasiswa|lokasi|fasilitas|tujuan|profil\s+lulusan)\b/i;
+    default: return /\b(program\s+studi|prodi|kurikulum|mata\s+kuliah|prospek\s+kerja|karir|akreditasi|biaya|beasiswa|lokasi|fasilitas|tujuan|profil\s+lulusan)\b/i;
+  }
+}
+
+function chunkMatchesAcademicIntent(chunk, item, academicIntent, queryEntities) {
+  if (!academicIntent) return true;
+  const text = String(chunk || '').toLowerCase();
+  const category = item && (item.category || item.docCategory) ? String(item.category || item.docCategory).toUpperCase() : null;
+  const allowedCategories = getAllowedAcademicCategories(academicIntent);
+  const evidenceRegex = getAcademicIntentEvidenceRegex(academicIntent);
+  const hasEvidence = evidenceRegex.test(text);
+  const requestedProgram = queryEntities && queryEntities.program ? String(queryEntities.program).toUpperCase() : null;
+  const mentionsRequestedProgram = requestedProgram ? chunkHasRequestedProgram(item, requestedProgram) : false;
+
+  // Condition 1: If category is in allowed categories (e.g., KARIR for PROSPEK_KERJA intent)
+  if (allowedCategories.has(category)) {
+    // For categories that are inherently program-related (PROGRAM_STUDI, INFO, KURIKULUM, KARIR, BIAYA, etc.),
+    // accept if category is allowed, regardless of explicit program mention in text.
+    // Multi-program documents (catalogs, hoby lists) naturally contain multiple program mentions.
+    return true;
+  }
+
+  // Condition 2: If evidence regex matches (e.g., "prospek kerja" text appears in chunk)
+  if (hasEvidence) {
+    // Accept chunk with evidence, even without explicit program mention.
+    // The evidence itself (e.g., "prospek kerja", "karir", "mata kuliah") proves relevance to the intent.
+    return true;
+  }
+
+  // Condition 3: FALLBACK - For academic intents where specific category/evidence not found,
+  // but chunk mentions the requested program AND contains some academic-related content,
+  // accept it. This handles cases where data is incomplete or mis-categorized.
+  if (mentionsRequestedProgram && academicIntent && academicIntent !== 'ACADEMIC_PROGRAM') {
+    // Additional safety check: chunk should have some minimum academic relevance
+    // (not just random mentions of the program name)
+    const academicPatterns = /\b(prodi|program|studi|kuliah|akademik|kursus|mata kuliah|kurikulum|pembelajaran|pendidikan|semester|sks|fokus|tujuan|lulusan|profil|prospek|karir|kerja|pekerjaan|lowongan|gaji|industri|bidang|minat|konsentrasi|keahlian)\b/i;
+    if (academicPatterns.test(text)) {
+      return true;
+    }
+  }
+
+  // Fallback: no category match and no evidence
+  return false;
 }
 
 function normalizeCampusEntity(raw) {
@@ -3349,18 +4251,35 @@ function normalizeJalurEntity(raw) {
 function normalizeFeeType(raw) {
   const text = String(raw || '').toLowerCase();
   if (/\b(dpp|dana\s+pendidikan\s+pokok)\b/.test(text)) return 'DPP';
-  if (/\b(ukt|uang\s+kuliah\s+tunggal)\b/.test(text)) return 'UKT';
+  if (/\b(ukt|uang\s+kuliah\s+tunggal|biaya\s+kuliah|biaya\s+per\s+semester|spp|semester)\b/.test(text)) return 'UKT';
   if (/\b(pendaftaran|registrasi|biaya\s+pendaftaran)\b/.test(text)) return 'REGISTRATION';
   if (/\b(potongan|diskon)\b/.test(text)) return 'DISCOUNT';
+  return null;
+}
+
+function normalizeProgramMode(raw) {
+  const text = String(raw || '').toLowerCase();
+  const isDoubleDegree = /\b(double\s+degree|dual\s+degree|dd)\b/.test(text);
+  const isInternational = /\b(internasional|international|dnui|help\s+university|study\s+abroad|international\s+class)\b/.test(text);
+  const isNational = /\b(nasional|national|reguler|kelas\s+nasional|kelas\s+reguler|national\s+class)\b/.test(text);
+
+  if (isDoubleDegree && isInternational) return 'DOUBLE_DEGREE_INTERNATIONAL';
+  if (isDoubleDegree && isNational) return 'DOUBLE_DEGREE_NATIONAL';
+  if (isDoubleDegree) return 'DOUBLE_DEGREE';
+  if (isInternational) return 'INTERNATIONAL';
+  if (isNational) return 'NATIONAL';
   return null;
 }
 
 function extractStructuredEntities(question) {
   const q = String(question || '').toLowerCase();
   const wave = normalizeWaveLabel(q);
-  return {
+  const programAlias = normalizeProgramLabel(q);
+  const entities = {
     intent: detectIntent(q),
-    program: normalizeProgramLabel(q),
+    program: programAlias,
+    programLabel: getCanonicalProgramName(programAlias),
+    programMode: normalizeProgramMode(q),
     wave,
     waveGroup: normalizeWaveGroup(wave),
     academicYear: normalizeAcademicYear(q),
@@ -3369,8 +4288,35 @@ function extractStructuredEntities(question) {
     jalur: normalizeJalurEntity(q),
     feeType: normalizeFeeType(q),
     category: extractChunkCategory(q),
-    pageNumber: extractPageNumberFromText(q)
+    pageNumber: extractPageNumberFromText(q),
+    academicIntent: extractAcademicIntent(q)
   };
+
+  if (/\bapa\s+itu\b|\bapa\s+yang\s+dimaksud\b|\bdefinisi\b/i.test(q)) {
+    try {
+      console.log('[TRACE_DEF_QUERY]', { question, normalizedQuery: q });
+    } catch (e) {}
+    try {
+      console.log('[TRACE_DEF_NORMALIZED_PROGRAM]', {
+        raw: question,
+        normalized: q,
+        programAlias,
+        programLabel: entities.programLabel
+      });
+    } catch (e) {}
+    try {
+      console.log('[TRACE_DEF_ENTITY]', {
+        question,
+        intent: entities.intent,
+        programAlias,
+        programLabel: entities.programLabel,
+        wave,
+        academicIntent: entities.academicIntent
+      });
+    } catch (e) {}
+  }
+
+  return entities;
 }
 
 function extractChunkEntities(chunkText) {
@@ -3378,6 +4324,7 @@ function extractChunkEntities(chunkText) {
   const extractedWave = normalizeWaveLabel(text);
   return {
     program: normalizeProgramLabel(text),
+    programMode: normalizeProgramMode(text),
     wave: extractedWave,
     waveGroup: normalizeWaveGroup(extractedWave),
     academicYear: normalizeAcademicYear(text),
@@ -3413,18 +4360,131 @@ function getChunkEntities(item) {
   if (!item || typeof item !== 'object') return {};
   const fromText = extractChunkEntities(item.chunk);
   const wave = item.wave || fromText.wave || null;
+
+  let inferredProgram = item.program || fromText.program || null;
+  let inferredPartner = item.partner || fromText.partner || null;
+
+  const filename = typeof item.filename === 'string' ? item.filename : null;
+  const sourceFile = typeof item.sourceFile === 'string' ? item.sourceFile : null;
+  const metaText = item.metadata && typeof item.metadata === 'object'
+    ? `${item.metadata.source || ''} ${item.metadata.category || ''} ${item.metadata.type || ''} ${Array.isArray(item.metadata.tags) ? item.metadata.tags.join(' ') : ''}`
+    : '';
+
+  if (!inferredProgram) {
+    try {
+      // If the filename/source contains multiple program aliases (e.g. "SI,TI dan BD"),
+      // avoid forcing a single program value here. Leave it null so alias-based
+      // matching (inferChunkProgramAliases) can consider all detected aliases.
+      const fileAliases = typeof filename === 'string' ? extractProgramAliasesFromText(filename) : new Set();
+      if (fileAliases && fileAliases.size === 1) {
+        inferredProgram = Array.from(fileAliases)[0];
+      } else if (!fileAliases || fileAliases.size === 0) {
+        // No explicit aliases detected in filename/source/meta — fall back to
+        // best-effort normalization of filename/source/meta.
+        inferredProgram = normalizeProgramLabel(filename) || normalizeProgramLabel(sourceFile) || normalizeProgramLabel(metaText) || inferredProgram;
+      } else {
+        // Multiple aliases found in filename/source; avoid forcing a single
+        // program inference here so that alias-based matching can be used
+        // downstream.
+      }
+    } catch (e) {
+      inferredProgram = normalizeProgramLabel(filename) || normalizeProgramLabel(sourceFile) || normalizeProgramLabel(metaText) || inferredProgram;
+    }
+  }
+  if (!inferredPartner) {
+    inferredPartner = normalizePartnerLabel(filename) || normalizePartnerLabel(sourceFile) || normalizePartnerLabel(metaText) || inferredPartner;
+  }
+
   return {
-    program: item.program || fromText.program || null,
+    program: inferredProgram || null,
+    programMode: item.programMode || fromText.programMode || null,
     wave,
     waveGroup: normalizeWaveGroup(item.wave || fromText.wave),
     academicYear: item.academicYear || fromText.academicYear || null,
-    partner: item.partner || fromText.partner || null,
+    partner: inferredPartner || null,
     campus: item.campus || fromText.campus || null,
     jalur: item.jalur || fromText.jalur || null,
     feeType: item.feeType || fromText.feeType || null,
-    category: item.category || extractChunkCategory(item.chunk) || null,
+    category: item.docCategory || item.category || extractChunkCategory(item.chunk) || null,
     pageNumber: item.pageNumber || extractPageNumberFromText(item.chunk) || null
   };
+}
+
+function extractProgramAliasesFromText(raw) {
+  if (!raw || typeof raw !== 'string') return new Set();
+  const text = raw.toLowerCase();
+  const aliasPatterns = [
+    { alias: 'SI', re: /\b(?:sistem\s+informasi|\bsi\b)\b/ },
+    { alias: 'TI', re: /\b(?:teknologi\s+informasi|\bti\b)\b/ },
+    { alias: 'BD', re: /\b(?:bisnis\s+digital|\bbd\b)\b/ },
+    { alias: 'SK', re: /\b(?:sistem\s+komputer|\bsk\b)\b/ },
+    { alias: 'MI', re: /\b(?:manajemen\s+informatika|manajemen\s+informasi|\bmi\b)\b/ },
+    { alias: 'DG', re: /\b(?:desain\s+grafis|\bdg\b)\b/ },
+    { alias: 'DKV', re: /\b(?:desain\s+komunikasi\s+visual|\bdkv\b)\b/ },
+    { alias: 'MM', re: /\bmultimedia\b/ },
+    { alias: 'AN', re: /\banimasi\b/ },
+    { alias: 'TRPL', re: /\b(?:teknologi\s+rekayasa\s+perangkat\s+lunak|\btrpl\b)\b/ },
+    { alias: 'TK', re: /\b(?:teknologi\s+komputer|\btk\b)\b/ },
+    { alias: 'HELP', re: /\bhelp\b/ },
+    { alias: 'UTB', re: /\butb\b/ },
+    { alias: 'DNUI', re: /\bdnui\b/ }
+  ];
+  const aliases = new Set();
+  for (const item of aliasPatterns) {
+    if (item.re.test(text)) aliases.add(item.alias);
+  }
+  return aliases;
+}
+
+function inferChunkProgramAliases(item) {
+  const aliases = new Set();
+  if (!item || typeof item !== 'object') return aliases;
+  const ent = getChunkEntities(item);
+  if (ent.program) aliases.add(ent.program);
+  if (typeof item.programName === 'string') {
+    extractProgramAliasesFromText(item.programName).forEach((alias) => aliases.add(alias));
+  }
+  if (typeof item.filename === 'string') {
+    extractProgramAliasesFromText(item.filename).forEach((alias) => aliases.add(alias));
+  }
+  if (typeof item.sourceFile === 'string') {
+    extractProgramAliasesFromText(item.sourceFile).forEach((alias) => aliases.add(alias));
+  }
+  if (typeof item.chunk === 'string') {
+    extractProgramAliasesFromText(item.chunk).forEach((alias) => aliases.add(alias));
+  }
+  if (item.metadata && typeof item.metadata === 'object') {
+    const metaText = `${item.metadata.source || ''} ${item.metadata.category || ''} ${item.metadata.type || ''} ${Array.isArray(item.metadata.tags) ? item.metadata.tags.join(' ') : ''}`;
+    extractProgramAliasesFromText(metaText).forEach((alias) => aliases.add(alias));
+  }
+  return aliases;
+}
+
+function normalizeProgramIdentifier(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function programMatchesChunk(program, item) {
+  if (!program || !item) return false;
+  const normalizedProgram = normalizeProgramIdentifier(program);
+  if (!normalizedProgram) return false;
+
+  const chunkProgram = normalizeProgramIdentifier(getChunkEntities(item).program);
+  if (chunkProgram === normalizedProgram) return true;
+
+  const aliases = inferChunkProgramAliases(item);
+  for (const alias of aliases) {
+    if (normalizeProgramIdentifier(alias) === normalizedProgram) return true;
+  }
+
+  return false;
+}
+
+function hasConflictingProgramAlias(queryEntities, item) {
+  if (!queryEntities || !queryEntities.program) return false;
+  const aliases = inferChunkProgramAliases(item);
+  if (aliases.size === 0) return false;
+  return !aliases.has(String(queryEntities.program || '').toUpperCase());
 }
 
 function isGlobalWaveDiscountChunk(chunk) {
@@ -3444,16 +4504,23 @@ function canMergeFeeChunks(baseChunk, candidateChunk) {
   return true;
 }
 
-function isExactEntityMismatch(queryEntities, itemEntities, chunkText) {
+function isExactEntityMismatch(queryEntities, itemEntities, chunkText, item) {
   if (!queryEntities || typeof queryEntities !== 'object') return false;
   const isGlobalDiscount = isGlobalWaveDiscountChunk(chunkText);
+  const chunkHasFeeHeader = typeof chunkText === 'string' && /\b(no\.?\s*jenis\s*biaya|jenis\s+biaya|dana\s+pendidikan\s+pokok|pendaftaran|no\.|dpp|dana\s+pendidikan)\b/i.test(chunkText);
 
-  if (queryEntities.program && itemEntities.program && queryEntities.program !== itemEntities.program && !isGlobalDiscount) return true;
+  // Consider program aliases when deciding exact-entity mismatch so that
+  // combined files mentioning multiple programs (SI, TI, BD) are not
+  // rejected merely because the primary extracted program differs.
+  if (queryEntities.program && itemEntities.program && !programMatchesChunk(queryEntities.program, item) && !isGlobalDiscount && !chunkHasFeeHeader) return true;
+  if (queryEntities.program && !itemEntities.program && hasConflictingProgramAlias(queryEntities, item) && !isGlobalDiscount && !chunkHasFeeHeader) return true;
 
   if (queryEntities.wave && itemEntities.wave && queryEntities.wave !== itemEntities.wave && !isGlobalDiscount) {
     const qGroup = normalizeWaveGroup(queryEntities.wave);
     const cGroup = normalizeWaveGroup(itemEntities.wave);
-    if (!qGroup || !cGroup || qGroup !== cGroup) return true;
+    if (!qGroup || !cGroup || qGroup !== cGroup) {
+      if (!chunkHasFeeHeader) return true;
+    }
   }
 
   if (queryEntities.waveGroup && itemEntities.waveGroup && queryEntities.waveGroup !== itemEntities.waveGroup && !isGlobalDiscount) return true;
@@ -3490,6 +4557,7 @@ function computeExactEntityMatchScore(queryEntities, itemEntities) {
   if (queryEntities.academicYear && queryEntities.academicYear === itemEntities.academicYear) score += 40;
   if (queryEntities.partner && queryEntities.partner === itemEntities.partner) score += 30;
   if (queryEntities.campus && queryEntities.campus === itemEntities.campus) score += 20;
+  if (queryEntities.programMode && itemEntities.programMode && queryEntities.programMode === itemEntities.programMode) score += 25;
   if (queryEntities.feeType && queryEntities.feeType === itemEntities.feeType) score += 15;
   if (queryEntities.jalur && queryEntities.jalur === itemEntities.jalur) score += 10;
 
@@ -3513,13 +4581,56 @@ function parseMoneyText(raw) {
   return `Rp ${digits.replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`;
 }
 
-function validateParsedFeeStruct(feeStruct, chunk) {
-  if (!feeStruct || !chunk) return false;
+function validateParsedFeeStruct(feeStruct, chunkObj) {
+  if (!feeStruct || !chunkObj) return false;
   const numericFields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
+  try {
+    console.log('[VALIDATE_PARSED_FEE_STRUCT_INPUT]', {
+      chunkObjKeys: typeof chunkObj === 'object' ? Object.keys(chunkObj) : null,
+      chunkObjOcrQualityScore: chunkObj && chunkObj.ocrQualityScore,
+      chunkObjFilename: chunkObj && chunkObj.filename,
+      chunkObjSource: chunkObj && chunkObj.source
+    });
+  } catch (e) {}
+  
   for (const field of numericFields) {
     if (feeStruct[field]) {
-      const validation = validateNumericGrounding(feeStruct[field], [{ chunk, filename: 'parsed' }]);
-      if (!validation.valid) return false;
+      const chunkText = chunkObj && typeof chunkObj === 'object' && chunkObj.chunk ? String(chunkObj.chunk) : (typeof chunkObj === 'string' ? chunkObj : '');
+      const filename = chunkObj && typeof chunkObj === 'object' && chunkObj.filename ? String(chunkObj.filename) : (chunkObj && typeof chunkObj === 'object' && chunkObj.sourceFile ? String(chunkObj.sourceFile) : 'parsed');
+      const ocrQualityScore = chunkObj && typeof chunkObj === 'object' && (chunkObj.ocrQualityScore !== undefined) ? chunkObj.ocrQualityScore : null;
+      const source = chunkObj && typeof chunkObj === 'object' && chunkObj.source ? chunkObj.source : null;
+      const sourceFile = chunkObj && typeof chunkObj === 'object' && chunkObj.sourceFile ? String(chunkObj.sourceFile) : null;
+      const lowConfidence = chunkObj && typeof chunkObj === 'object' && (chunkObj.lowConfidence !== undefined) ? !!chunkObj.lowConfidence : null;
+      // preserve original metadata when passing to numeric grounding validator
+      const sourceChunkForValidation = { chunk: chunkText, filename, sourceFile, ocrQualityScore, source, lowConfidence };
+      try {
+        console.log('[VALIDATE_PARSED_FEE_STRUCT_PASS_THROUGH]', { field, sourceChunkForValidation });
+      } catch (e) {}
+      const validation = validateNumericGrounding(feeStruct[field], [sourceChunkForValidation]);
+      if (!validation.valid) {
+        // Relaxation: if numeric grounding failed but the chunk text contains
+        // the same digit sequence as the extracted value (after OCR repairs),
+        // accept the field. This helps when OCR quality is low but numbers
+        // are still present in the chunk in a slightly different formatting.
+        try {
+          const chunkText = chunkObj && typeof chunkObj === 'object' && chunkObj.chunk ? String(chunkObj.chunk) : (typeof chunkObj === 'string' ? chunkObj : '');
+          const repaired = repairOcrNumericNoise(String(chunkText || ''));
+          const fieldDigits = String(feeStruct[field] || '').replace(/\D/g, '');
+          const chunkDigits = String(chunkText || '').replace(/\D/g, '');
+          const repairedDigits = String(repaired || '').replace(/\D/g, '');
+          const fallbackMatch = fieldDigits && (chunkDigits.indexOf(fieldDigits) !== -1 || repairedDigits.indexOf(fieldDigits) !== -1);
+          if (fallbackMatch) {
+            try { console.log('[TRACE_PARSE_CHUNK_VALIDATION_FALLBACK_ACCEPT]', { filename: chunkObj && chunkObj.filename, field, value: feeStruct[field] }); } catch (e) {}
+            // accept this numeric field despite strict validator failing
+          } else {
+            try { console.log('[TRACE_PARSE_CHUNK_EXIT_VALIDATION]', { filename: chunkObj && chunkObj.filename, reason: 'numeric_grounding_validation_failed', field, value: feeStruct[field], validation }); } catch (e) {}
+            return false;
+          }
+        } catch (e) {
+          try { console.log('[TRACE_PARSE_CHUNK_EXIT_VALIDATION_ERROR]', { filename: chunkObj && chunkObj.filename, field, error: e && e.message }); } catch (e) {}
+          return false;
+        }
+      }
     }
   }
   return true;
@@ -3532,21 +4643,263 @@ function parseFeeStructureFromChunk(item, queryEntities) {
   const ent = getChunkEntities(item);
   const isGlobalDiscount = isGlobalWaveDiscountChunk(chunk);
 
-  if (queryEntities.program && ent.program !== queryEntities.program && !isGlobalDiscount) return null;
-  if (queryEntities.wave && ent.wave && ent.wave !== queryEntities.wave && !isGlobalDiscount) return null;
-  if (queryEntities.academicYear && ent.academicYear && ent.academicYear !== queryEntities.academicYear) return null;
-  if (queryEntities.partner && ent.partner && ent.partner !== queryEntities.partner) return null;
-  if (queryEntities.campus && ent.campus && ent.campus !== queryEntities.campus) return null;
-  if (queryEntities.pageNumber && ent.pageNumber && Number(queryEntities.pageNumber) !== Number(ent.pageNumber)) return null;
-  if (queryEntities.waveGroup && ent.waveGroup && queryEntities.waveGroup !== ent.waveGroup && !isGlobalDiscount) return null;
+  const reject = (reason, detail = {}) => {
+    try {
+      console.log('[TRACE_PARSE_FEE_REJECT_REASON]', Object.assign({
+        filename: item.filename,
+        chunkId: item.id,
+        reason,
+        queryProgram: queryEntities ? queryEntities.program : null,
+        entProgram: ent.program,
+        queryWave: queryEntities ? queryEntities.wave : null,
+        entWave: ent.wave,
+        queryWaveGroup: queryEntities ? queryEntities.waveGroup : null,
+        entWaveGroup: ent.waveGroup,
+        queryAcademicYear: queryEntities ? queryEntities.academicYear : null,
+        entAcademicYear: ent.academicYear,
+        isGlobalDiscount,
+        chunkPreview: chunk.substring(0, 100)
+      }, detail));
+    } catch (e) {}
+    return null;
+  };
 
-  const findMoney = (pattern) => {
+  // === TRACE: Input Validation ===
+  try {
+    console.log('[TRACE_PARSE_CHUNK_1_INPUT]', {
+      filename: item.filename,
+      chunkId: item.id,
+      isGlobalDiscount,
+      queryProgram: queryEntities ? queryEntities.program : null,
+      entProgram: ent.program,
+      queryWave: queryEntities ? queryEntities.wave : null,
+      entWave: ent.wave,
+      queryWaveGroup: queryEntities ? queryEntities.waveGroup : null,
+      entWaveGroup: ent.waveGroup,
+      queryAcademicYear: queryEntities ? queryEntities.academicYear : null,
+      entAcademicYear: ent.academicYear,
+      chunkPreview: chunk.substring(0, 100)
+    });
+  } catch (e) {}
+
+  // Allow fee-table-like chunks to bypass strict program mismatch when they
+  // contain explicit fee signals (e.g. "No. Jenis Biaya", "Pendaftaran", "Dana Pendidikan Pokok").
+  const chunkHasFeeHeader = /\b(no\.?\s*jenis\s*biaya|jenis\s+biaya|dana\s+pendidikan\s+pokok|pendaftaran|no\.|jenis\s+biaya|dpp|dana\s+pendidikan)\b/i.test(chunk);
+  // Use programMatchesChunk to account for aliases in filename/chunk
+  if (queryEntities.program && !programMatchesChunk(queryEntities.program, item) && !isGlobalDiscount && !chunkHasFeeHeader) {
+    try { console.log('[TRACE_PARSE_CHUNK_EXIT_1]', { filename: item.filename, reason: 'program_mismatch', queryProgram: queryEntities.program, entProgram: ent.program }); } catch (e) {}
+    return null;
+  }
+
+  const fileProgramAliases = inferChunkProgramAliases(item);
+  if (queryEntities.program && fileProgramAliases.size > 0 && !fileProgramAliases.has(queryEntities.program) && !isGlobalDiscount) {
+    try {
+      console.log('[TRACE_PARSE_CHUNK_EXIT_PROGRAM_ALIAS_MISMATCH]', {
+        filename: item.filename,
+        queryProgram: queryEntities.program,
+        inferredAliases: Array.from(fileProgramAliases)
+      });
+    } catch (e) {}
+    return null;
+  }
+
+  if (queryEntities.program && ent.program !== queryEntities.program && !isGlobalDiscount && chunkHasFeeHeader) {
+    try { console.log('[TRACE_PARSE_CHUNK_BYPASS_1]', { filename: item.filename, reason: 'program_mismatch_bypassed_due_to_fee_header', queryProgram: queryEntities.program, entProgram: ent.program }); } catch (e) {}
+    // continue parsing despite program mismatch because chunk looks like a fee table
+  }
+  if (queryEntities.wave && ent.wave && !isGlobalDiscount) {
+    const qWaveNorm = normalizeWaveLabel(queryEntities.wave);
+    const entWaveNorm = normalizeWaveLabel(ent.wave);
+    const qWaveGroup = normalizeWaveGroup(queryEntities.wave);
+    const entWaveGroup = normalizeWaveGroup(ent.wave);
+    if (qWaveNorm && entWaveNorm && qWaveNorm !== entWaveNorm && qWaveGroup !== entWaveGroup) {
+      try { console.log('[TRACE_PARSE_CHUNK_EXIT_2a]', { filename: item.filename, reason: 'wave_norm_mismatch', qWaveNorm, entWaveNorm, qWaveGroup, entWaveGroup }); } catch (e) {}
+      return null;
+    }
+    if (!qWaveNorm && entWaveNorm && qWaveGroup && entWaveGroup && qWaveGroup !== entWaveGroup) {
+      try { console.log('[TRACE_PARSE_CHUNK_EXIT_2b]', { filename: item.filename, reason: 'wave_group_mismatch_no_q_norm', qWaveNorm, entWaveNorm, qWaveGroup, entWaveGroup }); } catch (e) {}
+      return null;
+    }
+    if (!entWaveNorm && qWaveNorm && qWaveGroup && entWaveGroup && qWaveGroup !== entWaveGroup) {
+      try { console.log('[TRACE_PARSE_CHUNK_EXIT_2c]', { filename: item.filename, reason: 'wave_group_mismatch_no_ent_norm', qWaveNorm, entWaveNorm, qWaveGroup, entWaveGroup }); } catch (e) {}
+      return null;
+    }
+  }
+  if (queryEntities.academicYear && ent.academicYear && ent.academicYear !== queryEntities.academicYear) {
+    try {
+      console.log('[TRACE_PARSE_CHUNK_YEAR_MISMATCH]', {
+        filename: item.filename,
+        chunkId: item.id,
+        queryYear: queryEntities.academicYear,
+        entYear: ent.academicYear,
+        chunkPreview: chunk.substring(0, 120)
+      });
+    } catch (e) {}
+    // Do not reject due to academic year mismatch here. We allow newer official
+    // fee documents to be considered as a fallback when an exact-year match is
+    // unavailable.
+  }
+  if (queryEntities.partner && ent.partner && ent.partner !== queryEntities.partner) {
+    try { console.log('[TRACE_PARSE_CHUNK_EXIT_4]', { filename: item.filename, reason: 'partner_mismatch', queryPartner: queryEntities.partner, entPartner: ent.partner }); } catch (e) {}
+    return reject('partner_mismatch', { queryPartner: queryEntities.partner, entPartner: ent.partner });
+  }
+  if (queryEntities.campus && ent.campus && ent.campus !== queryEntities.campus) {
+    try { console.log('[TRACE_PARSE_CHUNK_EXIT_5]', { filename: item.filename, reason: 'campus_mismatch', queryCampus: queryEntities.campus, entCampus: ent.campus }); } catch (e) {}
+    return reject('campus_mismatch', { queryCampus: queryEntities.campus, entCampus: ent.campus });
+  }
+  if (queryEntities.pageNumber && ent.pageNumber && Number(queryEntities.pageNumber) !== Number(ent.pageNumber)) {
+    try { console.log('[TRACE_PARSE_CHUNK_EXIT_6]', { filename: item.filename, reason: 'page_number_mismatch', queryPage: queryEntities.pageNumber, entPage: ent.pageNumber }); } catch (e) {}
+    return reject('page_number_mismatch', { queryPage: queryEntities.pageNumber, entPage: ent.pageNumber });
+  }
+  if (queryEntities.waveGroup && ent.waveGroup && queryEntities.waveGroup !== ent.waveGroup && !isGlobalDiscount) {
+    try { console.log('[TRACE_PARSE_CHUNK_EXIT_7]', { filename: item.filename, reason: 'wave_group_mismatch', queryWaveGroup: queryEntities.waveGroup, entWaveGroup: ent.waveGroup }); } catch (e) {}
+    return reject('wave_group_mismatch', { queryWaveGroup: queryEntities.waveGroup, entWaveGroup: ent.waveGroup });
+  }
+
+  const findMoney = (pattern, haystack) => {
+    const hay = (typeof haystack === 'string') ? String(haystack) : normalized;
     const re = new RegExp(pattern, 'ig');
+    const isRegistrationPattern = /pendaftaran|registrasi|biaya\s+pendaftaran/i.test(pattern);
     let m;
-    while ((m = re.exec(normalized)) !== null) {
-      const raw = String(m[1] || '').trim();
-      const parsed = parseMoneyText(raw);
-      if (parsed) return parsed;
+    while ((m = re.exec(hay)) !== null) {
+      try {
+        const raw = String(m[1] || '').trim();
+
+        // Compute capture start reliably within the full match
+        const matchFull = String(m[0] || '');
+        let captureStart = -1;
+        try {
+          const offsetInMatch = matchFull.indexOf(m[1] || '');
+          if (typeof m.index === 'number' && offsetInMatch !== -1) captureStart = m.index + offsetInMatch;
+        } catch (e) {}
+
+        const groupStart = captureStart !== -1 ? captureStart : hay.indexOf(raw, typeof m.index === 'number' ? m.index : 0);
+        const afterIdx = (groupStart !== -1) ? groupStart + raw.length : -1;
+        const afterChar = (afterIdx >= 0 && afterIdx < hay.length) ? hay[afterIdx] : '';
+        const afterSlice = (afterIdx >= 0) ? hay.substring(afterIdx, Math.min(hay.length, afterIdx + 12)).toLowerCase() : '';
+        if (afterChar === '%' || /persen/.test(afterSlice)) {
+          try { console.log((haystack ? 'TRACE_WAVE_MONEY_CANDIDATES' : 'TRACE_FIND_MONEY'), { keyword: pattern, candidates: [], discardedPercents: [raw], selected: null, reason: 'capture_percent' }); } catch (e) {}
+          continue;
+        }
+
+        const parsed = parseMoneyText(raw);
+        const parsedDigits = parsed ? parseInt(String(parsed).replace(/\D/g, ''), 10) || 0 : 0;
+
+        // Collect numeric tokens on same line and track percent-like tokens
+        const idx = typeof m.index === 'number' ? m.index : 0;
+        const lineStart = Math.max(0, hay.lastIndexOf('\n', idx) + 1);
+        const nextNewline = hay.indexOf('\n', idx);
+        const lineEnd = nextNewline === -1 ? hay.length : nextNewline;
+        const line = hay.substring(lineStart, lineEnd);
+
+        const numRe = /([0-9][0-9\.,\s]{0,40})/g;
+        const candidates = [];
+        const discardedPercents = [];
+        let tm;
+        while ((tm = numRe.exec(line)) !== null) {
+          const token = String(tm[1] || '').trim();
+          if (!token) continue;
+
+          try {
+            const tokenIndex = typeof tm.index === 'number' ? tm.index : 0;
+            const afterTokenIdx = tokenIndex + (tm[0] ? tm[0].length : token.length);
+            const afterTokenChar = (afterTokenIdx >= 0 && afterTokenIdx < line.length) ? line[afterTokenIdx] : '';
+            const afterTokenSlice = (afterTokenIdx >= 0) ? line.substring(afterTokenIdx, Math.min(line.length, afterTokenIdx + 12)).toLowerCase() : '';
+            if (afterTokenChar === '%' || /persen/.test(afterTokenSlice)) {
+              discardedPercents.push(token);
+              continue;
+            }
+          } catch (e) {}
+
+          // Skip years and nearby academic keywords
+          try {
+            const yearRangeRe = /(?:19|20)\d{2}[^0-9]{0,3}(?:19|20)\d{2}/;
+            const singleYearRe = /^(?:19|20)\d{2}$/;
+            if (yearRangeRe.test(token) || singleYearRe.test(token.replace(/[^0-9]/g, ''))) continue;
+            const tokenCtxStart = Math.max(0, (tm.index || 0) - 40);
+            const tokenCtxEnd = Math.min(line.length, (tm.index || 0) + (token.length || 0) + 40);
+            const context = line.substring(tokenCtxStart, tokenCtxEnd);
+            if (/(tahun|t\.a\.|ta\b|akademik|semester)/i.test(context)) continue;
+          } catch (e) {}
+
+          const candParsed = parseMoneyText(token);
+          const candDigits = candParsed ? parseInt(String(candParsed).replace(/\D/g, ''), 10) || 0 : 0;
+          candidates.push({ token, candParsed, candDigits, hasSeparator: /[.,\s]/.test(token), index: (typeof tm.index === 'number' ? tm.index : 0) });
+        }
+
+        // Prefer >=1000 on the same line
+        let best = null;
+        const ge1000 = candidates.filter(c => c.candDigits >= 1000);
+        if (ge1000.length) {
+          ge1000.sort((a, b) => b.candDigits - a.candDigits);
+          best = ge1000[0];
+        }
+        // Prefer tokens with separators
+        if (!best) {
+          const sep = candidates.filter(c => c.hasSeparator && c.candDigits > 0);
+          if (sep.length) {
+            sep.sort((a, b) => b.candDigits - a.candDigits);
+            best = sep[0];
+          }
+        }
+        // Fallback to largest parsed on the same line
+        if (!best) {
+          const any = candidates.filter(c => c.candDigits > 0);
+          if (any.length) {
+            any.sort((a, b) => b.candDigits - a.candDigits);
+            best = any[0];
+          }
+        }
+
+        if (best && best.candParsed) {
+          try { console.log((haystack ? 'TRACE_WAVE_MONEY_SELECTED' : 'TRACE_FIND_MONEY'), { keyword: pattern, candidates, discardedPercents, selected: best.candParsed, reason: 'line_level_best' }); } catch (e) {}
+          return best.candParsed;
+        }
+
+        if (isRegistrationPattern) {
+          try { console.log((haystack ? 'TRACE_WAVE_MONEY_CANDIDATES' : 'TRACE_FIND_MONEY'), { keyword: pattern, candidates, discardedPercents, selected: null, reason: 'registration_requires_same_line' }); } catch (e) {}
+          continue;
+        }
+
+        // For non-registration patterns only: scan the provided haystack for explicit Rp tokens
+        const rpCandidates = [];
+        try {
+          for (const match of String(hay || '').matchAll(/Rp\.?\s*([0-9][0-9\.,\s]{0,40})/gi)) {
+            const tok = String(match[1] || '').trim();
+            if (!tok) continue;
+            try {
+              const mIndex = hay.indexOf(match[0]);
+              const after = (mIndex !== -1) ? hay.substring(mIndex + match[0].length, mIndex + match[0].length + 6) : '';
+              if (after && after.trim().startsWith('%')) continue;
+            } catch (e) {}
+            const p = parseMoneyText(tok);
+            const d = p ? parseInt(String(p).replace(/\D/g, ''), 10) || 0 : 0;
+            rpCandidates.push({ token: tok, parsed: p, digits: d });
+          }
+        } catch (e) {}
+        if (rpCandidates.length) {
+          rpCandidates.sort((a, b) => (b.digits || 0) - (a.digits || 0));
+          const selected = rpCandidates[0].parsed;
+          try { console.log((haystack ? 'TRACE_WAVE_MONEY_SELECTED' : 'TRACE_FIND_MONEY'), { keyword: pattern, candidates: [], discardedPercents: [], rpCandidates, selected, reason: 'prefer_rp_token' }); } catch (e) {}
+          return selected;
+        }
+
+        // Direct accepts for non-registration patterns only
+        if (!isRegistrationPattern) {
+          // Direct accept if clearly >= 1000 from the initial capture
+          if (parsed && parsedDigits >= 1000) {
+            try { console.log((haystack ? 'TRACE_WAVE_MONEY_SELECTED' : 'TRACE_FIND_MONEY'), { keyword: pattern, candidates: [], discardedPercents: [], selected: parsed, reason: 'direct_ge_1000', matchedRaw: raw }); } catch (e) {}
+            return parsed;
+          }
+
+          if (parsed) {
+            try { console.log((haystack ? 'TRACE_WAVE_MONEY_SELECTED' : 'TRACE_FIND_MONEY'), { keyword: pattern, candidates, discardedPercents, selected: parsed, reason: 'fallback_parsed' }); } catch (e) {}
+            return parsed;
+          }
+        }
+      } catch (e) {
+        // ignore and continue
+      }
     }
     return null;
   };
@@ -3564,8 +4917,124 @@ function parseFeeStructureFromChunk(item, queryEntities) {
   }
   const wavePattern = waveMatchers.length ? `(?:${Array.from(new Set(waveMatchers)).join('|')})` : null;
 
-  const registrationFee = isGlobalDiscount ? null : findMoney('(?<!\\b(?:potongan|diskon)\\s+)(?:biaya\\s+pendaftaran|pendaftaran|registrasi)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
-  const dpp = isGlobalDiscount ? null : findMoney('(?<!\\b(?:potongan|diskon)\\s+)(?:dana\\s+pendidikan\\s+pokok|dpp)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
+  const findMoneyPatterns = (...patterns) => patterns.reduce((found, pattern) => found || findMoney(pattern), null);
+
+  let registrationFee = findMoneyPatterns(
+    '(?<!\\b(?:potongan|diskon)\\s+)(?:biaya\\s+pendaftaran|pendaftaran|registrasi)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})',
+    '(?:biaya\\s+pendaftaran|pendaftaran|registrasi)[\\s:\-]*Rp\\.?\\s*([0-9][0-9\\s\\.,]{1,40})',
+    'Rp\\.?\\s*([0-9][0-9\\s\\.,]{1,40})[^\\n]{0,120}?(?:biaya\\s+pendaftaran|pendaftaran|registrasi)'
+  );
+
+  // Strict validation: only accept registrationFee if it's explicitly
+  // near a registration keyword (same line or within small proximity).
+  try {
+    if (registrationFee) {
+      const feeDigits = String(registrationFee).replace(/\D/g, '');
+      const lines = String(normalized || '').split(/\r?\n/);
+      const kwRe = /\b(biaya pendaftaran|pendaftaran|registrasi)\b/i;
+      let proxOk = false;
+
+      // 1) Same-line check: require numeric token to be near the keyword within the line
+      const proximityChars = 12;
+      for (const rawLine of lines) {
+        try {
+          const line = String(rawLine || '').trim();
+          if (!line) continue;
+          if (!kwRe.test(line)) continue;
+
+          // collect keyword positions in this line
+          const kwPositions = [];
+          let kx;
+          while ((kx = /\b(biaya pendaftaran|pendaftaran|registrasi)\b/ig.exec(line)) !== null) {
+            if (typeof kx.index === 'number') kwPositions.push(kx.index);
+          }
+          if (kwPositions.length === 0) continue;
+
+          // check explicit Rp tokens and numeric tokens and require proximity
+          for (const mRpMatch of line.matchAll(/Rp\.?\s*([0-9][0-9\.,\s]{1,40})/gi)) {
+            try {
+              const p = parseMoneyText(mRpMatch[1]);
+              if (!p) continue;
+              if (String(p).replace(/\D/g, '') !== feeDigits) continue;
+              const numIdx = typeof mRpMatch.index === 'number' ? mRpMatch.index : line.indexOf(mRpMatch[0]);
+              for (const kp of kwPositions) {
+                if (Math.abs(numIdx - kp) <= proximityChars) { proxOk = true; break; }
+              }
+              if (proxOk) break;
+            } catch (e) {}
+          }
+          if (proxOk) break;
+
+          for (const m of line.matchAll(/([0-9][0-9\.,\s]{0,40})/g)) {
+            try {
+              const p = parseMoneyText(m[1]);
+              if (!p) continue;
+              if (String(p).replace(/\D/g, '') !== feeDigits) continue;
+              const numIdx = typeof m.index === 'number' ? m.index : line.indexOf(m[0]);
+              for (const kp of kwPositions) {
+                if (Math.abs(numIdx - kp) <= proximityChars) { proxOk = true; break; }
+              }
+              if (proxOk) break;
+            } catch (e) {}
+          }
+          if (proxOk) break;
+        } catch (e) {}
+      }
+
+      // 2) Chunk-wide proximity checks are disabled for registration fees.
+      // Registration amounts must be on the same line as a registration keyword
+      // (or explicitly adjacent within the same line). This prevents chunk-level
+      // heuristics from promoting unrelated large Rp values (e.g., DPP) to
+      // registrationFee.
+
+      if (!proxOk) {
+        try { console.log('[TRACE_VALIDATE_REGISTRATION_PROXIMITY_FAIL]', { filename: item.filename, registrationFee }); } catch (e) {}
+        registrationFee = null;
+      } else {
+        try { console.log('[TRACE_VALIDATE_REGISTRATION_PROXIMITY_OK]', { filename: item.filename, registrationFee }); } catch (e) {}
+      }
+    }
+  } catch (e) {}
+  // If a wavePattern exists, attempt to restrict DPP/registration extraction
+  // to the specific wave section first. We will log wave section discovery.
+  let dpp = null;
+  let waveSectionFound = false;
+  if (wavePattern) {
+    try {
+      // find wave-labeled section lines
+      const lines = String(normalized || '').split(/\r?\n/);
+      const sectionLines = [];
+      const sectionRegex = new RegExp(wavePattern, 'i');
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        if (sectionRegex.test(ln)) {
+          // capture this line and a few lines surrounding it as the wave section
+          const start = Math.max(0, i - 1);
+          const end = Math.min(lines.length - 1, i + 6);
+          for (let j = start; j <= end; j++) sectionLines.push(lines[j]);
+        }
+      }
+      if (sectionLines.length) {
+        waveSectionFound = true;
+        const sectionText = sectionLines.join('\n');
+        try { console.log('TRACE_WAVE_SECTION_FOUND', { filename: item.filename, wavePattern, sectionLinesCount: sectionLines.length }); } catch (e) {}
+        try { console.log('TRACE_WAVE_SECTION_LINES', { filename: item.filename, lines: sectionLines.slice(0, 20) }); } catch (e) {}
+        // Use findMoney over the limited section first (wave-scoped)
+        dpp = findMoney('(?<!\\b(?:potongan|diskon)\\s+)(?:dana\\s+pendidikan\\s+pokok|dpp)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})', sectionText) ||
+              findMoney('(?:dana\\s+pendidikan\\s+pokok|dpp)[\\s:\-]*Rp\\.?\\s*([0-9][0-9\\s\\.,]{1,40})', sectionText) ||
+              findMoney('Rp\\.?\\s*([0-9][0-9\\s\\.,]{1,40})[^\\n]{0,120}?(?:dana\\s+pendidikan\\s+pokok|dpp)', sectionText);
+        try { console.log('TRACE_WAVE_MONEY_CANDIDATES', { filename: item.filename, candidateDpp: dpp }); } catch (e) {}
+      }
+    } catch (e) {}
+  }
+  if (!dpp && !waveSectionFound) {
+    dpp = findMoneyPatterns(
+      '(?<!\\b(?:potongan|diskon)\\s+)(?:dana\\s+pendidikan\\s+pokok|dpp)[^\\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})',
+      '(?:dana\\s+pendidikan\\s+pokok|dpp)[\\s:\-]*Rp\\.?\\s*([0-9][0-9\\s\\.,]{1,40})',
+      'Rp\\.?\\s*([0-9][0-9\\s\\.,]{1,40})[^\\n]{0,120}?(?:dana\\s+pendidikan\\s+pokok|dpp)'
+    );
+  }
+  
 
   const chooseWavePair = (pairs) => {
     if (!Array.isArray(pairs) || pairs.length === 0) return null;
@@ -3590,17 +5059,29 @@ function parseFeeStructureFromChunk(item, queryEntities) {
     return pickBest(pairs)?.amount || pairs[0].amount;
   };
 
+  const extractWaveAmounts = (text, matcher) => {
+    const amounts = [];
+    const lines = String(text || '').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = String(rawLine || '').trim();
+      if (!line || !matcher(line)) continue;
+      for (const match of line.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
+        const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
+        const parsedAmount = parseMoneyText(match[3]);
+        if (waveLabel && parsedAmount) amounts.push({ waveLabel, amount: parsedAmount });
+      }
+      for (const match of line.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+        const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
+        const parsedAmount = parseMoneyText(match[1]);
+        if (waveLabel && parsedAmount) amounts.push({ waveLabel, amount: parsedAmount });
+      }
+    }
+    return amounts;
+  };
+
   let dppDiscount = null;
   if (wavePattern) {
-    const dppPairs = [];
-    for (const match of normalized.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
-      const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
-      if (waveLabel) dppPairs.push({ waveLabel, amount: `Rp ${match[3]}` });
-    }
-    for (const match of normalized.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
-      const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
-      if (waveLabel) dppPairs.push({ waveLabel, amount: `Rp ${match[1]}` });
-    }
+    const dppPairs = extractWaveAmounts(normalized, (line) => /\b(dpp|dana\s+pendidikan\s+pokok|dana\s+pendidikan)\b/i.test(line));
     dppDiscount = chooseWavePair(dppPairs);
   }
   if (!dppDiscount) {
@@ -3609,27 +5090,130 @@ function parseFeeStructureFromChunk(item, queryEntities) {
 
   let registrationDiscount = null;
   if (wavePattern) {
-    const regPairs = [];
-    for (const match of normalized.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
-      const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
-      if (waveLabel) regPairs.push({ waveLabel, amount: `Rp ${match[3]}` });
-    }
-    for (const match of normalized.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
-      const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
-      if (waveLabel) regPairs.push({ waveLabel, amount: `Rp ${match[1]}` });
-    }
+    const regPairs = extractWaveAmounts(normalized, (line) => /\b(pendaftaran|registrasi|biaya\s+pendaftaran)\b/i.test(line));
     registrationDiscount = chooseWavePair(regPairs);
   }
   if (!registrationDiscount) {
     registrationDiscount = findMoney('(?:potongan\s+(?:biaya\s+)?pendaftaran|diskon\s+pendaftaran|diskon\s+biaya\s+pendaftaran)[^\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
   }
 
+  // Prefer a line-level explicit Rp token next to 'pendaftaran' if present
+  const findLineLevelAmount = (text, keywordRegex) => {
+    try {
+      const lines = String(text || '').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = String(rawLine || '').trim();
+        if (!line) continue;
+        if (!keywordRegex.test(line)) continue;
+        const m = line.match(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})/i);
+        if (m && m[1]) {
+          const parsed = parseMoneyText(m[1]);
+          if (parsed) return parsed;
+        }
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const regLineExplicit = findLineLevelAmount(normalized, /\b(pendaftaran|pendaftaran|potongan\s+biaya\s+pendaftaran|potongan\s+pendaftaran|diskon\s+pendaftaran)\b/i);
+  if (regLineExplicit) registrationDiscount = regLineExplicit;
+
+  // Validate registrationDiscount provenance and log source
+  try {
+    if (registrationDiscount) {
+      const regDigits = String(registrationDiscount).replace(/\D/g, '');
+      const allowedCtxRe = /\b(pendaftaran|pendaftaran|registrasi|gelombang|potongan|diskon|early|early\s*bird)\b/i;
+      const disallowedCtxRe = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+      const lines = String(normalized || '').split(/\r?\n/);
+      let prov = null;
+      for (let i = 0; i < lines.length; i++) {
+        const line = String(lines[i] || '').trim();
+        if (!line) continue;
+        const lineDigits = line.replace(/\D/g, '');
+        if (lineDigits && lineDigits.indexOf(regDigits) !== -1) {
+          const start = Math.max(0, i - 2);
+          const end = Math.min(lines.length, i + 3);
+          const windowText = lines.slice(start, end).join(' ');
+          const allowed = allowedCtxRe.test(windowText);
+          const disallowed = disallowedCtxRe.test(windowText);
+          if (allowed && !disallowed) {
+            prov = { sourceChunkId: item.id, sourceText: line, window: windowText };
+            break;
+          } else {
+            prov = prov || { rejected: true, reason: 'disallowed_context', sourceChunkId: item.id, sourceText: line, window: windowText };
+          }
+        }
+        for (const m of line.matchAll(/Rp\.?\s*([0-9][0-9\.,\s]{1,40})/gi)) {
+          try {
+            const p = parseMoneyText(m[1]);
+            if (!p) continue;
+            const pdigits = String(p).replace(/\D/g, '');
+            if (pdigits === regDigits) {
+              const start = Math.max(0, i - 2);
+              const end = Math.min(lines.length, i + 3);
+              const windowText = lines.slice(start, end).join(' ');
+              const allowed = allowedCtxRe.test(windowText);
+              const disallowed = disallowedCtxRe.test(windowText);
+              if (allowed && !disallowed) {
+                prov = { sourceChunkId: item.id, sourceText: m[0], window: windowText };
+                break;
+              } else {
+                prov = prov || { rejected: true, reason: 'disallowed_context', sourceChunkId: item.id, sourceText: m[0], window: windowText };
+              }
+            }
+          } catch (e) {}
+        }
+        if (prov && prov.sourceText && !prov.rejected) break;
+      }
+      if (prov && prov.sourceText && !prov.rejected) {
+        try { console.log('[TRACE_PROVENANCE]', { field: 'registrationDiscount', value: registrationDiscount, sourceChunkId: prov.sourceChunkId, sourceText: prov.sourceText, window: prov.window }); } catch (e) {}
+      } else {
+        try { console.log('[TRACE_PROVENANCE_REJECT]', { field: 'registrationDiscount', value: registrationDiscount, chunkId: item.id, reason: prov ? prov.reason : 'no_matching_token_in_chunk' }); } catch (e) {}
+        registrationDiscount = null;
+      }
+    }
+  } catch (e) {}
+
   const ukt = findMoney('(?:ukt|spp|uang\s+kuliah\s+tunggal)[^\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
   const scholarship = findMoney('(?:beasiswa|potongan\s+beasiswa|diskon\s+prestasi|potongan\s+prestasi)[^\n]{0,120}?([0-9][0-9\\s\\.,]{1,40})');
 
+  const hasExplicitBaseCost = !!registrationFee || !!dpp || !!ukt || !!scholarship;
+  const isDiscountOnlyChunk = isGlobalDiscount && !hasExplicitBaseCost;
+
+  // === TRACE: Money Extraction ===
+  try {
+    console.log('[TRACE_PARSE_CHUNK_2_MONEY]', {
+      filename: item.filename,
+      registrationFee,
+      dpp,
+      dppDiscount,
+      registrationDiscount,
+      ukt,
+      scholarship
+    });
+  } catch (e) {}
+
   const hasAnyCost = registrationFee || dpp || dppDiscount || registrationDiscount || ukt || scholarship;
-  if (!hasAnyCost) return null;
-  if (!isGlobalDiscount && !registrationFee && !dpp && !ukt && !scholarship) return null;
+  try {
+    console.log('[TRACE_PARSE_CHUNK_4_COST_PRESENCE]', {
+      filename: item.filename,
+      registrationFee: !!registrationFee,
+      dpp: !!dpp,
+      dppDiscount: !!dppDiscount,
+      registrationDiscount: !!registrationDiscount,
+      ukt: !!ukt,
+      scholarship: !!scholarship,
+      hasAnyCost
+    });
+  } catch (e) {}
+  if (!hasAnyCost) {
+    try { console.log('[TRACE_PARSE_CHUNK_4_EXIT]', { filename: item.filename, reason: 'no_money_fields_found' }); } catch (e) {}
+    return reject('no_money_fields_found');
+  }
+  if (!isGlobalDiscount && !registrationFee && !dpp && !registrationDiscount && !ukt && !scholarship) {
+    try { console.log('[TRACE_PARSE_CHUNK_4_EXIT]', { filename: item.filename, reason: 'only_discount_present_but_no_fee_or_dpp_or_ukt_or_registrationDiscount' }); } catch (e) {}
+    return reject('only_discount_present_but_no_fee_or_dpp_or_ukt_or_registrationDiscount');
+  }
 
   const feeStruct = {
     program: ent.program || null,
@@ -3647,30 +5231,341 @@ function parseFeeStructureFromChunk(item, queryEntities) {
     registrationDiscount,
     ukt,
     scholarship,
-    isGlobalDiscount,
+    isGlobalDiscount: isDiscountOnlyChunk,
     rawChunk: chunk,
     sourceChunk: item
   };
 
-  if (!validateParsedFeeStruct(feeStruct, chunk)) return null;
+  // AUDIT: expose raw chunk, matched raw numbers and parsed fields for debugging
+  try {
+    const findNumberNearKeyword = (keywords) => {
+      if (!Array.isArray(keywords)) keywords = [keywords];
+      for (const kw of keywords) {
+        try {
+          const q = String(kw || '').toLowerCase();
+          const idx = normalized.toLowerCase().indexOf(q);
+          if (idx === -1) continue;
+          const start = Math.max(0, idx - 120);
+          const end = Math.min(normalized.length, idx + 160);
+          const window = normalized.substring(start, end);
+
+          // Prefer explicit Rp tokens first
+          const m = window.match(/Rp\.?\s*([0-9][0-9\.,\s]{1,40})/i);
+          if (m && m[1]) return m[1].trim();
+
+          // Collect all numeric-like tokens on the window and pick the most plausible
+          const candidates = [];
+          for (const mm of window.matchAll(/([0-9][0-9\.,\s]{0,40})/g)) {
+            let token = String(mm[1] || '').trim();
+            // Check immediate trailing char in the window for % (skip percentages)
+            try {
+              const afterIdx = (typeof mm.index === 'number') ? (mm.index + (mm[0] || '').length) : -1;
+              const afterChar = (afterIdx >= 0 && afterIdx < window.length) ? window[afterIdx] : '';
+              if (afterChar === '%') continue;
+            } catch (e) {}
+
+            // Strip surrounding punctuation
+            token = token.replace(/^[\s\.,:\-\)\(]+|[\s\.,:\-\)\(]+$/g, '');
+            if (!token) continue;
+            // Skip obvious list indices like "1." or "2)"
+            if (/^\d{1,2}\s*[\.)]?$/.test(token)) continue;
+            const digits = token.replace(/[^0-9]/g, '');
+            if (!digits) continue;
+            const n = parseInt(digits, 10) || 0;
+            if (!Number.isFinite(n) || n <= 0) continue;
+
+            // Skip years (likely 1900-2100)
+            if (digits.length === 4 && n >= 1900 && n <= 2100) continue;
+
+            // Detect nearby Rp prefix (within a few chars before match)
+            let hasRpNearby = false;
+            try {
+              const beforeStart = (typeof mm.index === 'number') ? Math.max(0, mm.index - 4) : 0;
+              const prefix = window.substring(beforeStart, mm.index).toLowerCase();
+              if (/rp\.?\s*$/.test(prefix)) hasRpNearby = true;
+            } catch (e) {}
+
+            const hasDotComma = /[.,]/.test(token);
+            const hasSpaceSep = /\s/.test(token);
+
+            // Heuristic: require either separators (dot/comma), an Rp prefix, or magnitude >= 1000
+            if (n < 1000 && !hasDotComma && !hasRpNearby) continue;
+
+            candidates.push({ token, n, hasDotComma, hasSpaceSep, hasRpNearby });
+          }
+
+          if (candidates.length) {
+            // Prefer tokens with dot/comma separators or explicit Rp nearby, else pick the largest number
+            const prioritized = candidates.filter(c => c.hasDotComma || c.hasRpNearby);
+            const pickFrom = prioritized.length ? prioritized : candidates;
+            pickFrom.sort((a, b) => b.n - a.n);
+            return pickFrom[0].token;
+          }
+        } catch (e) {}
+      }
+      return null;
+    };
+
+    const registrationFeeRaw = findNumberNearKeyword(['biaya pendaftaran', 'pendaftaran', 'registrasi']);
+    const dppRaw = findNumberNearKeyword(['dpp', 'dana pendidikan pokok']);
+    const regDiscountRaw = findNumberNearKeyword(['potongan pendaftaran', 'potongan biaya pendaftaran', 'diskon pendaftaran']);
+    const dppDiscountRaw = findNumberNearKeyword(['potongan dpp', 'diskon dpp', 'beasiswa dana pendidikan pokok']);
+    const uktRaw = findNumberNearKeyword(['ukt', 'spp', 'uang kuliah tunggal']);
+    const scholarshipRaw = findNumberNearKeyword(['beasiswa', 'potongan beasiswa']);
+
+    try { console.log('RAW_CHUNK_TEXT', { filename: item.filename, chunk: chunk }); } catch (e) {}
+    try {
+      console.log('PARSED_FIELDS', {
+        registrationFeeRaw,
+        registrationFee: registrationFee,
+        registrationFeeDigits: registrationFee ? String(registrationFee).replace(/\D/g, '') : null,
+        dppRaw,
+        dpp: dpp,
+        dppDigits: dpp ? String(dpp).replace(/\D/g, '') : null,
+        registrationDiscountRaw: regDiscountRaw,
+        registrationDiscount: registrationDiscount,
+        registrationDiscountDigits: registrationDiscount ? String(registrationDiscount).replace(/\D/g, '') : null,
+        dppDiscountRaw,
+        dppDiscount: dppDiscount,
+        dppDiscountDigits: dppDiscount ? String(dppDiscount).replace(/\D/g, '') : null,
+        uktRaw,
+        ukt: ukt,
+        scholarshipRaw,
+        scholarship: scholarship
+      });
+    } catch (e) {}
+    // Collect money candidates across the chunk for provenance/tracing
+    try {
+      const collectMoneyCandidates = () => {
+        const out = [];
+        try {
+          const lines = String(normalized || '').replace(/\r\n/g, '\n').split('\n');
+          for (let li = 0; li < lines.length; li++) {
+            const line = String(lines[li] || '').trim();
+            if (!line) continue;
+            const numRe = /([0-9][0-9\.,\s]{0,40})/g;
+            let m;
+            while ((m = numRe.exec(line)) !== null) {
+              const token = String(m[1] || '').trim();
+              if (!token) continue;
+              const parsed = parseMoneyText(token) || null;
+              const digits = parsed ? parseInt(String(parsed).replace(/\D/g, ''), 10) || 0 : 0;
+                // Determine context window for labeling
+                const start = Math.max(0, (m.index || 0) - 60);
+                const end = Math.min(line.length, (m.index || 0) + (m[0] ? m[0].length : token.length) + 60);
+                const window = line.substring(start, end);
+                const windowLower = window.toLowerCase();
+                const label = (() => {
+                  try {
+                    const regWords = /\b(pendaftaran|pendaftaran|registrasi|registrasi pada gelombang|registrasi pada|registrasi\s+pada|pendaftaran pada gelombang|gelombang|early\s*bird|early)\b/i;
+                    const disallowed = /\b(dpp|dana\s+pendidikan|dana pendidikan pokok|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+                    const discountWords = /\b(potongan|diskon)\b/i;
+                    const uktWords = /\b(ukt|spp|uang\s+kuliah)\b/i;
+                    const totalWords = /\b(total\s+biaya|subtotal|subtotal\s+awal\s+masuk|total)\b/i;
+                    // Priority: registration discount (discount near registration)
+                    if (regWords.test(windowLower) && discountWords.test(windowLower)) return 'REGISTRATION_DISCOUNT';
+                    // Registration fee references (non-discount)
+                    if (regWords.test(windowLower) && !discountWords.test(windowLower)) return 'BIAYA_PENDAFTARAN';
+                    if (/\b(dpp|dana\s+pendidikan|dana pendidikan pokok)\b/i.test(windowLower)) return 'DPP';
+                    if (uktWords.test(windowLower)) return 'UKT';
+                    if (totalWords.test(windowLower)) return 'TOTAL_BIAYA_MASUK';
+                    if (disallowed.test(windowLower)) return 'OTHER';
+                  } catch (e) {}
+                  return 'OTHER';
+                })();
+                out.push({ lineIndex: li, line: line, token, parsed, digits, hasSeparator: /[\.,\s]/.test(token), index: m.index, window, label });
+            }
+            // Also look for explicit Rp tokens
+            for (const match of line.matchAll(/Rp\.?\s*([0-9][0-9\.,\s]{0,40})/gi)) {
+              const token = String(match[1] || '').trim();
+              const parsed = parseMoneyText(token) || null;
+              const digits = parsed ? parseInt(String(parsed).replace(/\D/g, ''), 10) || 0 : 0;
+                // Determine context window
+                const idx = line.indexOf(match[0]);
+                const start = Math.max(0, idx - 60);
+                const end = Math.min(line.length, idx + (match[0] ? match[0].length : token.length) + 60);
+                const window = line.substring(start, end);
+                const windowLower = window.toLowerCase();
+                const label = (() => {
+                  try {
+                    const regWords = /\b(pendaftaran|pendaftaran|registrasi|registrasi pada gelombang|registrasi pada|registrasi\s+pada|pendaftaran pada gelombang|gelombang|early\s*bird|early)\b/i;
+                    const discountWords = /\b(potongan|diskon)\b/i;
+                    const uktWords = /\b(ukt|spp|uang\s+kuliah)\b/i;
+                    const totalWords = /\b(total\s+biaya|subtotal|subtotal\s+awal\s+masuk|total)\b/i;
+                    if (regWords.test(windowLower) && discountWords.test(windowLower)) return 'REGISTRATION_DISCOUNT';
+                    if (regWords.test(windowLower) && !discountWords.test(windowLower)) return 'BIAYA_PENDAFTARAN';
+                    if (/\b(dpp|dana\s+pendidikan|dana pendidikan pokok)\b/i.test(windowLower)) return 'DPP';
+                    if (uktWords.test(windowLower)) return 'UKT';
+                    if (totalWords.test(windowLower)) return 'TOTAL_BIAYA_MASUK';
+                  } catch (e) {}
+                  return 'OTHER';
+                })();
+                out.push({ lineIndex: li, line: line, token: `Rp ${token}`, parsed, digits, hasSeparator: /[\.,\s]/.test(token), index: idx, window, label });
+            }
+          }
+        } catch (e) {}
+        return out;
+      };
+      feeStruct.moneyCandidates = collectMoneyCandidates();
+    } catch (e) {}
+  } catch (e) {}
+
+  // === TRACE: Validation ===
+  const isValid = validateParsedFeeStruct(feeStruct, item);
+  try {
+    console.log('[TRACE_PARSE_CHUNK_3_VALIDATION]', {
+      filename: item.filename,
+      chunkId: item.id,
+      isValid,
+      feeStruct: {
+        program: feeStruct.program,
+        wave: feeStruct.wave,
+        waveGroup: feeStruct.waveGroup,
+        academicYear: feeStruct.academicYear,
+        registrationFee: feeStruct.registrationFee,
+        dpp: feeStruct.dpp,
+        dppDiscount: feeStruct.dppDiscount,
+        registrationDiscount: feeStruct.registrationDiscount,
+        ukt: feeStruct.ukt,
+        scholarship: feeStruct.scholarship,
+        isGlobalDiscount: feeStruct.isGlobalDiscount
+      }
+    });
+  } catch (e) {}
+
+  if (!isValid) return reject('validation_failed', { feeStruct });
+  try { console.log('[TRACE_PARSE_FEE_RESULT]', { filename: item.filename, chunkId: item.id, feeStruct: { program: feeStruct.program, wave: feeStruct.wave, waveGroup: feeStruct.waveGroup, academicYear: feeStruct.academicYear, registrationFee: feeStruct.registrationFee, dpp: feeStruct.dpp, registrationDiscount: feeStruct.registrationDiscount, dppDiscount: feeStruct.dppDiscount, ukt: feeStruct.ukt, scholarship: feeStruct.scholarship, isGlobalDiscount: feeStruct.isGlobalDiscount } }); } catch (e) {}
   return feeStruct;
 }
 
 function parseFeeStructure(chunks, queryEntities) {
   if (!Array.isArray(chunks) || chunks.length === 0) return null;
 
-  const parsedCandidates = [];
+  // === TRACE #6a: Parse All Chunks ===
+  try {
+    console.log('[TRACE_PARSE_6a_ALL_CHUNKS]', {
+      inputChunksCount: chunks.length,
+      inputChunks: chunks.map(c => ({
+        id: c.id,
+        filename: c.filename,
+        updatedAt: c.updatedAt,
+        chunkPreview: String(c.chunk || '').substring(0, 100)
+      }))
+    });
+  } catch (e) {}
+
+  let parsedCandidates = [];
   const globalDiscountCandidates = [];
   for (const item of chunks) {
+    try {
+      console.log('[TRACE_PARSE_FEE_INPUT]', {
+        filename: item.filename,
+        chunkId: item.id,
+        queryEntities,
+        chunkPreview: String(item.chunk || '').substring(0, 200),
+        academicYear: queryEntities && queryEntities.academicYear ? queryEntities.academicYear : null
+      });
+    } catch (e) {}
     const parsed = parseFeeStructureFromChunk(item, queryEntities);
-    if (!parsed) continue;
+    if (!parsed) {
+      try { console.log('[TRACE_PARSE_FEE_RESULT]', { filename: item.filename, chunkId: item.id, parsed: null }); } catch (e) {}
+      continue;
+    }
+    try { console.log('[TRACE_PARSE_FEE_RESULT]', { filename: item.filename, chunkId: item.id, parsed: { program: parsed.program, wave: parsed.wave, waveGroup: parsed.waveGroup, academicYear: parsed.academicYear, registrationFee: parsed.registrationFee, dpp: parsed.dpp, registrationDiscount: parsed.registrationDiscount, dppDiscount: parsed.dppDiscount, ukt: parsed.ukt, scholarship: parsed.scholarship } }); } catch (e) {}
     if (parsed.isGlobalDiscount) {
       globalDiscountCandidates.push(parsed);
     } else {
       parsedCandidates.push(parsed);
     }
   }
+
+  if (!parsedCandidates.length && globalDiscountCandidates.length > 0) {
+    parsedCandidates = globalDiscountCandidates.slice();
+    try {
+      console.log('[TRACE_PARSE_6b_DISCOUNT_ONLY_BASE]', {
+        message: 'No explicit cost candidates were found; using discount-only chunks as base candidates',
+        discountOnlyBaseCount: globalDiscountCandidates.length,
+        selectedType: 'discount_only_fallback'
+      });
+    } catch (e) {}
+  }
+
+  // === TRACE_FEE_STRUCT: Parsed Results ===
+  try {
+    console.log('[TRACE_FEE_STRUCT]', {
+      costCandidatesCount: parsedCandidates.length,
+      globalDiscountCandidatesCount: globalDiscountCandidates.length,
+      costCandidates: parsedCandidates.map(c => ({
+        trainingId: c.sourceChunk ? c.sourceChunk.trainingId || null : null,
+        filename: c.sourceChunk ? c.sourceChunk.filename : null,
+        chunkType: tagChunkType(c.sourceChunk && c.sourceChunk.chunk),
+        programName: c.program || (c.sourceChunk && c.sourceChunk.programName) || null,
+        wave: c.wave,
+        waveGroup: c.waveGroup,
+        academicYear: c.academicYear,
+        registrationFee: c.registrationFee,
+        dpp: c.dpp,
+        sourceChunk: c.sourceChunk ? { id: c.sourceChunk.id, filename: c.sourceChunk.filename } : null
+      })),
+      globalDiscounts: globalDiscountCandidates.map(c => ({
+        trainingId: c.sourceChunk ? c.sourceChunk.trainingId || null : null,
+        filename: c.sourceChunk ? c.sourceChunk.filename : null,
+        chunkType: tagChunkType(c.sourceChunk && c.sourceChunk.chunk),
+        programName: c.program || (c.sourceChunk && c.sourceChunk.programName) || null,
+        wave: c.wave,
+        waveGroup: c.waveGroup,
+        academicYear: c.academicYear,
+        registrationDiscount: c.registrationDiscount,
+        dppDiscount: c.dppDiscount,
+        sourceChunk: c.sourceChunk ? { id: c.sourceChunk.id, filename: c.sourceChunk.filename } : null
+      }))
+    });
+  } catch (e) {}
+
   if (!parsedCandidates.length) return null;
+
+  if (queryEntities && queryEntities.academicYear) {
+    const exactYearCandidates = [];
+    const yearMismatchCandidates = [];
+    const yearNullCandidates = [];
+    for (const candidate of parsedCandidates) {
+      if (candidate.academicYear) {
+        if (candidate.academicYear === queryEntities.academicYear) exactYearCandidates.push(candidate);
+        else yearMismatchCandidates.push(candidate);
+      } else {
+        yearNullCandidates.push(candidate);
+      }
+    }
+    if (exactYearCandidates.length > 0) {
+      parsedCandidates = exactYearCandidates;
+      try {
+        console.log('[TRACE_PARSE_6b_YEAR_FILTER]', {
+          queryAcademicYear: queryEntities.academicYear,
+          selectedCandidateCount: parsedCandidates.length,
+          selectedType: 'exact_year_match'
+        });
+      } catch (e) {}
+    } else if (yearMismatchCandidates.length > 0) {
+      parsedCandidates = yearMismatchCandidates;
+      try {
+        console.log('[TRACE_PARSE_6b_YEAR_FALLBACK]', {
+          queryAcademicYear: queryEntities.academicYear,
+          usedCandidateCount: yearMismatchCandidates.length,
+          usedYears: Array.from(new Set(yearMismatchCandidates.map(c => c.academicYear))).sort(),
+          selectedType: 'year_mismatch_fallback'
+        });
+      } catch (e) {}
+    } else {
+      parsedCandidates = yearNullCandidates;
+      try {
+        console.log('[TRACE_PARSE_6b_YEAR_FILTER]', {
+          queryAcademicYear: queryEntities.academicYear,
+          selectedCandidateCount: parsedCandidates.length,
+          selectedType: 'year_null_candidates'
+        });
+      } catch (e) {}
+    }
+  }
 
   const parseYearKey = (year) => {
     if (!year) return 0;
@@ -3705,20 +5600,111 @@ function parseFeeStructure(chunks, queryEntities) {
     }
   }
 
+  // === TRACE #6c: Before Year Selection ===
+  try {
+    console.log('[TRACE_PARSE_6c_BEFORE_YEAR_SELECT]', {
+      queryEntitiesAcademicYear: queryEntities && queryEntities.academicYear ? queryEntities.academicYear : null,
+      baseCandidatesCount: baseCandidates.length,
+      baseCandidates: baseCandidates.map(c => ({
+        program: c.program,
+        wave: c.wave,
+        academicYear: c.academicYear,
+        parseYearKey: parseYearKey(c.academicYear),
+        updatedAt: c.updatedAt
+      }))
+    });
+  } catch (e) {}
+
   if (!queryEntities || !queryEntities.academicYear) {
-    const bestYear = Math.max(...baseCandidates.map(c => parseYearKey(c.academicYear)));
-    if (bestYear > 0) {
+    const allYears = baseCandidates.map(c => parseYearKey(c.academicYear));
+    const bestYear = Math.max(...allYears);
+    // Only apply strict year filtering if a clear majority of candidates contain year metadata.
+    const candidatesWithYear = baseCandidates.filter(c => parseYearKey(c.academicYear) > 0).length;
+    const applyYearFilter = baseCandidates.length > 0 && (candidatesWithYear / baseCandidates.length) >= 0.7;
+    console.log('[TRACE_PARSE_6c1_YEAR_SELECTION]', {
+      method: 'MAX_YEAR_NO_REQUESTED_YEAR',
+      allYears,
+      bestYear,
+      beforeCount: baseCandidates.length,
+      candidatesWithYear,
+      applyYearFilter
+    });
+    if (applyYearFilter && bestYear > 0) {
       baseCandidates = baseCandidates.filter(c => parseYearKey(c.academicYear) === bestYear);
     }
   } else {
-    baseCandidates = baseCandidates.filter(c => c.academicYear === queryEntities.academicYear);
+    const explicitYearCandidates = baseCandidates.filter(c => parseYearKey(c.academicYear) > 0);
+    const matchingYearCandidates = explicitYearCandidates.filter(c => c.academicYear === queryEntities.academicYear);
+    const yearlessCandidates = baseCandidates.filter(c => !c.academicYear);
+    console.log('[TRACE_PARSE_6c2_YEAR_SELECTION]', {
+      method: 'REQUESTED_YEAR',
+      requestedYear: queryEntities.academicYear,
+      beforeCount: baseCandidates.length,
+      explicitYearCandidatesCount: explicitYearCandidates.length,
+      matchingYearCandidatesCount: matchingYearCandidates.length,
+      yearlessCandidatesCount: yearlessCandidates.length,
+      candidatesToFilter: baseCandidates.map(c => ({
+        academicYear: c.academicYear,
+        matches: c.academicYear === queryEntities.academicYear
+      }))
+    });
+
+    const yearMismatchCandidates = baseCandidates.filter(c => c.academicYear && c.academicYear !== queryEntities.academicYear);
+    if (explicitYearCandidates.length > 0) {
+      if (matchingYearCandidates.length > 0) {
+        baseCandidates = matchingYearCandidates;
+      } else if (yearlessCandidates.length > 0) {
+        baseCandidates = yearlessCandidates;
+      } else if (yearMismatchCandidates.length > 0) {
+        baseCandidates = yearMismatchCandidates;
+        try {
+          console.log('[TRACE_PARSE_6c_YEAR_MISMATCH_FALLBACK]', {
+            queryAcademicYear: queryEntities.academicYear,
+            fallbackCount: yearMismatchCandidates.length,
+            fallbackYears: Array.from(new Set(yearMismatchCandidates.map(c => c.academicYear))).sort(),
+            selectedType: 'year_mismatch_fallback'
+          });
+        } catch (e) {}
+      } else {
+        baseCandidates = [];
+      }
+    }
   }
+
+  // === TRACE #6d: After Year Selection, Discount Matching ===
+  try {
+    console.log('[TRACE_PARSE_6d_AFTER_YEAR_SELECT]', {
+      baseCandidatesCountAfterYearFilter: baseCandidates.length,
+      baseCandidates: baseCandidates.map(c => ({
+        program: c.program,
+        wave: c.wave,
+        academicYear: c.academicYear,
+        updatedAt: c.updatedAt
+      }))
+    });
+  } catch (e) {}
 
   if (!baseCandidates.length) return null;
 
-  const base = baseCandidates
+  let base = baseCandidates
     .slice()
     .sort((a, b) => {
+      // Prefer candidates with more complete numeric fields (more likely a full fee table)
+      const countNumeric = (c) => {
+        if (!c) return 0;
+        const fields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
+        const total = fields.reduce((s, f) => s + (c[f] ? 1 : 0), 0);
+        const plausible = fields.reduce((s, f) => {
+          if (!c[f]) return s;
+          const n = parseInt(String(c[f]).replace(/\D/g, ''), 10) || 0;
+          return s + (n >= 1000 ? 1 : 0);
+        }, 0);
+        // Weight plausible numeric presence higher to avoid OCR-noise prioritization
+        return (plausible * 10) + total;
+      };
+      const aNumFields = countNumeric(a);
+      const bNumFields = countNumeric(b);
+      if (bNumFields !== aNumFields) return bNumFields - aNumFields;
       const aYear = parseYearKey(a.academicYear);
       const bYear = parseYearKey(b.academicYear);
       if (bYear !== aYear) return bYear - aYear;
@@ -3726,8 +5712,253 @@ function parseFeeStructure(chunks, queryEntities) {
       const bDate = new Date(b.updatedAt || 0).getTime();
       return bDate - aDate;
     })[0];
+  // If a program was explicitly requested, prefer a candidate whose declared
+  // program exactly matches the requested program to avoid cross-program answers.
+  try {
+    const programRequested = queryEntities && queryEntities.program ? normalizeProgramIdentifier(queryEntities.program) : null;
+    if (programRequested) {
+      const exactProg = baseCandidates.filter(c => c && c.program && normalizeProgramIdentifier(c.program) === programRequested);
+      if (exactProg.length > 0) {
+        const oldBaseProg = base && base.program ? base.program : null;
+        base = exactProg.slice().sort((a, b) => {
+          const countNumeric = (c) => {
+            if (!c) return 0;
+            const fields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
+            const total = fields.reduce((s, f) => s + (c[f] ? 1 : 0), 0);
+            const plausible = fields.reduce((s, f) => {
+              if (!c[f]) return s;
+              const n = parseInt(String(c[f]).replace(/\D/g, ''), 10) || 0;
+              return s + (n >= 1000 ? 1 : 0);
+            }, 0);
+            return (plausible * 10) + total;
+          };
+          const aNumFields = countNumeric(a);
+          const bNumFields = countNumeric(b);
+          if (bNumFields !== aNumFields) return bNumFields - aNumFields;
+          const aYear = parseYearKey(a.academicYear);
+          const bYear = parseYearKey(b.academicYear);
+          if (bYear !== aYear) return bYear - aYear;
+          const aDate = new Date(a.updatedAt || 0).getTime();
+          const bDate = new Date(b.updatedAt || 0).getTime();
+          return bDate - aDate;
+        })[0];
+        try { console.log('[PROGRAM_FILTER_APPLIED]', { programRequested, before: oldBaseProg, after: base.program }); } catch (e) {}
+      }
+    }
+  } catch (e) {}
 
-  const merged = { ...base, sourceChunks: [base.sourceChunk] };
+  // === TRACE #6e: Base Selection & Discount Matching ===
+  try {
+    console.log('[TRACE_PARSE_6e_BASE_SELECTED]', {
+      baseSelected: {
+        program: base.program,
+        wave: base.wave,
+        waveGroup: base.waveGroup,
+        academicYear: base.academicYear,
+        updatedAt: base.updatedAt,
+        registrationFee: base.registrationFee,
+        dpp: base.dpp
+      },
+      globalDiscountCandidatesCount: globalDiscountCandidates.length,
+      globalDiscounts: globalDiscountCandidates.map(d => ({
+        waveGroup: d.waveGroup,
+        academicYear: d.academicYear,
+        registrationDiscount: d.registrationDiscount,
+        dppDiscount: d.dppDiscount,
+        updatedAt: d.updatedAt,
+        sourceChunk: d.sourceChunk ? { id: d.sourceChunk.id, filename: d.sourceChunk.filename } : null
+      }))
+    });
+  } catch (e) {}
+
+  const merged = { ...base, sourceChunks: [base.sourceChunk], fieldSources: {} };
+  // initialize per-field provenance to the base candidate chunk
+  try {
+    const _fields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
+    for (const f of _fields) {
+      if (merged[f]) merged.fieldSources[f] = base && base.sourceChunk ? { id: base.sourceChunk.id, filename: base.sourceChunk.filename, sourceText: base.sourceChunk.chunk } : null;
+    }
+  } catch (e) {}
+
+  // --- Strong preference: if any of the provided `chunks` explicitly contains
+  // a registration discount phrasing (e.g. "Rp 2.000.000 jika registrasi pada Gelombang I"),
+  // prefer that chunk as the source for registrationDiscount.
+  try {
+    if (!merged.registrationDiscount) {
+      const explicitRegPhrase = /\b(jika\s+(registrasi|pendaftaran)|registrasi\s+pada\s+gelombang|pendaftaran\s+pada\s+gelombang)\b/i;
+      const rpRe = /Rp\.?\s*([0-9][0-9\.,\s]{1,40})/i;
+      const disallowedCtxRe = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+
+      // 1) Scan the provided `chunks` (topChunks) first
+      for (const ch of Array.isArray(chunks) ? chunks : []) {
+        try {
+          if (!ch || !ch.chunk) continue;
+          const txt = String(ch.chunk || '');
+          if (!explicitRegPhrase.test(txt)) continue;
+          if (disallowedCtxRe.test(txt)) continue;
+          const m = rpRe.exec(txt);
+          if (!m || !m[1]) continue;
+          const parsed = parseMoneyText(m[1]);
+          if (!parsed) continue;
+          // Ensure the explicit chunk is not a DPP/pengakuan-SKS-like context
+          const disallowedCtxRe_local = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+          if (disallowedCtxRe_local.test(txt)) {
+            try { console.log('[TRACE_PARSE_REGISTRATION_EXPLICIT_TOPCHUNKS_REJECTED]', { chosenChunkId: ch.id, reason: 'disallowed_context_in_explicit_chunk' }); } catch (e) {}
+          } else {
+            merged.registrationDiscount = parsed;
+            merged.fieldSources = merged.fieldSources || {};
+            merged.fieldSources.registrationDiscount = { id: ch.id, filename: ch.filename, sourceText: m[0] || txt };
+            if (!merged.sourceChunks.find(s => s && s.id === ch.id)) merged.sourceChunks.push(ch);
+            try { console.log('[TRACE_PARSE_REGISTRATION_EXPLICIT_TOPCHUNKS]', { chosenChunkId: ch.id, registrationDiscount: merged.registrationDiscount }); } catch (e) {}
+            break;
+          }
+          break;
+        } catch (e) {}
+      }
+
+      // 2) Fallback: scan index (restricted to same training/file where possible)
+      if (!merged.registrationDiscount) {
+        try {
+          const idx = loadIndex();
+          const baseTrainingId = base && base.sourceChunk && base.sourceChunk.trainingId ? base.sourceChunk.trainingId : null;
+          const baseFilename = base && base.sourceChunk && base.sourceChunk.filename ? base.sourceChunk.filename : null;
+          for (const it of Array.isArray(idx) ? idx : []) {
+            try {
+              if (!it || !it.chunk) continue;
+              if (baseTrainingId && it.trainingId && String(it.trainingId) !== String(baseTrainingId)) continue;
+              if (!baseTrainingId && baseFilename && it.filename && String(it.filename) !== String(baseFilename)) continue;
+              const txt = String(it.chunk || '');
+              if (!explicitRegPhrase.test(txt)) continue;
+              if (disallowedCtxRe.test(txt)) continue;
+              const m = rpRe.exec(txt);
+              if (!m || !m[1]) continue;
+              const parsed = parseMoneyText(m[1]);
+              if (!parsed) continue;
+              // Reject index-sourced explicit registration if the chunk contains disallowed DPP-like context
+              const itTxt = String(it.chunk || '').toLowerCase();
+              const disallowedCtxRe_it = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+              if (disallowedCtxRe_it.test(itTxt)) {
+                try { console.log('[TRACE_PARSE_REGISTRATION_EXPLICIT_INDEX_REJECTED]', { chosenChunkId: it.id, reason: 'disallowed_context_in_index_chunk' }); } catch (e) {}
+              } else {
+                merged.registrationDiscount = parsed;
+                merged.fieldSources = merged.fieldSources || {};
+                merged.fieldSources.registrationDiscount = { id: it.id, filename: it.filename, sourceText: m[0] || it.chunk };
+                if (!merged.sourceChunks.find(s => s && s.id === it.id)) merged.sourceChunks.push({ id: it.id, filename: it.filename, chunk: it.chunk });
+                try { console.log('[TRACE_PARSE_REGISTRATION_EXPLICIT_INDEX]', { chosenChunkId: it.id, registrationDiscount: merged.registrationDiscount }); } catch (e) {}
+                break;
+              }
+              break;
+            } catch (e) {}
+          }
+        } catch (e) {}
+      }
+    }
+  } catch (e) {}
+
+  // --- Prefer explicit registrationDiscount sources ---
+  try {
+    const allowedRegRe = /\b(pendaftaran|pendaftaran|registrasi|gelombang|potongan|diskon|early\s*bird)\b/i;
+    const disallowedRegRe = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+    const explicitCandidates = (parsedCandidates || []).filter(c => c && c.registrationDiscount);
+    const pickBestExplicit = (cands) => {
+      if (!cands || cands.length === 0) return null;
+      // prefer exact wave match
+      const qWave = queryEntities && queryEntities.wave ? normalizeWaveLabel(queryEntities.wave) : null;
+      if (qWave) {
+        const exact = cands.filter(x => x && x.wave && normalizeWaveLabel(x.wave) === qWave);
+        if (exact.length) return exact[0];
+      }
+      // prefer chunks whose text explicitly mentions registrasi/pendaftaran nearby
+      for (const x of cands) {
+        try {
+          const txt = String(x.sourceChunk && x.sourceChunk.chunk ? x.sourceChunk.chunk : x.rawChunk || '').toLowerCase();
+          if (allowedRegRe.test(txt) && !disallowedRegRe.test(txt)) return x;
+        } catch (e) {}
+      }
+      // fallback: pick the smallest registration discount (best deal)
+      return cands.slice().sort((a, b) => {
+        const na = parseInt(String(a.registrationDiscount || '').replace(/\D/g, ''), 10) || 0;
+        const nb = parseInt(String(b.registrationDiscount || '').replace(/\D/g, ''), 10) || 0;
+        return na - nb;
+      })[0];
+    };
+
+    const bestFromParsed = pickBestExplicit(explicitCandidates);
+    if (bestFromParsed && bestFromParsed.registrationDiscount) {
+      // ensure the parsed candidate's chunk does not contain disallowed DPP-like terms
+      const srcTxt_bfp = String((bestFromParsed.sourceChunk && bestFromParsed.sourceChunk.chunk) || (bestFromParsed.rawChunk || '')).toLowerCase();
+      const disallowedCtxRe_bfp = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+      if (disallowedCtxRe_bfp.test(srcTxt_bfp)) {
+        try { console.log('[TRACE_PARSE_REGISTRATION_FROM_PARSED_CANDIDATE_REJECTED]', { chosenChunkId: bestFromParsed.sourceChunk && bestFromParsed.sourceChunk.id, reason: 'disallowed_context_in_candidate' }); } catch (e) {}
+      } else {
+        merged.registrationDiscount = bestFromParsed.registrationDiscount;
+        merged.fieldSources = merged.fieldSources || {};
+        merged.fieldSources.registrationDiscount = { id: (bestFromParsed.sourceChunk && bestFromParsed.sourceChunk.id) || null, filename: (bestFromParsed.sourceChunk && bestFromParsed.sourceChunk.filename) || null, sourceText: (bestFromParsed.sourceChunk && bestFromParsed.sourceChunk.chunk) || bestFromParsed.rawChunk || null };
+        if (!merged.sourceChunks.find(s => s && s.id === (bestFromParsed.sourceChunk && bestFromParsed.sourceChunk.id))) merged.sourceChunks.push(bestFromParsed.sourceChunk);
+        try { console.log('[TRACE_PARSE_REGISTRATION_FROM_PARSED_CANDIDATE]', { chosenChunkId: bestFromParsed.sourceChunk && bestFromParsed.sourceChunk.id, registrationDiscount: merged.registrationDiscount }); } catch (e) {}
+      }
+    } else {
+      // If none in parsedCandidates, scan the local index for explicit registration rows
+      try {
+        const idx = loadIndex();
+        const baseTrainingId = base && base.sourceChunk && base.sourceChunk.trainingId ? base.sourceChunk.trainingId : null;
+        const baseFilename = base && base.sourceChunk && base.sourceChunk.filename ? base.sourceChunk.filename : null;
+        const idxCandidates = [];
+        for (const it of Array.isArray(idx) ? idx : []) {
+          try {
+            if (!it || !it.chunk) continue;
+            // restrict to same trainingId or same filename when possible to avoid noise
+            if (baseTrainingId && it.trainingId && String(it.trainingId) !== String(baseTrainingId)) continue;
+            if (!baseTrainingId && baseFilename && it.filename && String(it.filename) !== String(baseFilename)) continue;
+            const txt = String(it.chunk || '').toLowerCase();
+            if (!allowedRegRe.test(txt)) continue;
+            if (disallowedRegRe.test(txt)) continue;
+            idxCandidates.push(it);
+          } catch (e) {}
+        }
+        // parse candidates and pick explicit matches
+        const parsedIdxCands = [];
+        for (const ic of idxCandidates) {
+          try {
+            const p = parseFeeStructureFromChunk(ic, queryEntities);
+            if (p && p.registrationDiscount) parsedIdxCands.push({ parsed: p, sourceChunk: ic });
+          } catch (e) {}
+        }
+        if (parsedIdxCands.length) {
+          // prefer explicit 'Jika Registrasi' phrasing first
+          let chosen = null;
+          for (const pc of parsedIdxCands) {
+            try {
+              const s = String(pc.sourceChunk.chunk || '').toLowerCase();
+              if (/\bjika\b\s+registr/i.test(s) || /\bijika\b\s+pendaftaran/i.test(s)) { chosen = pc; break; }
+            } catch (e) {}
+          }
+          if (!chosen) {
+            // prefer wave match
+            const qWave = queryEntities && queryEntities.wave ? normalizeWaveLabel(queryEntities.wave) : null;
+            if (qWave) {
+              const byWave = parsedIdxCands.filter(pc => pc && pc.parsed && pc.parsed.wave && normalizeWaveLabel(pc.parsed.wave) === qWave);
+              if (byWave.length) chosen = byWave[0];
+            }
+          }
+          if (!chosen) chosen = parsedIdxCands[0];
+          if (chosen && chosen.parsed && chosen.parsed.registrationDiscount) {
+            const chosenTxt = String(chosen.sourceChunk.chunk || '').toLowerCase();
+            const disallowedCtxRe_chosen = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+            if (disallowedCtxRe_chosen.test(chosenTxt)) {
+              try { console.log('[TRACE_PARSE_REGISTRATION_FROM_INDEX_REJECTED]', { chosenChunkId: chosen.sourceChunk.id, reason: 'disallowed_context_in_index_choice' }); } catch (e) {}
+            } else {
+              merged.registrationDiscount = chosen.parsed.registrationDiscount;
+              merged.fieldSources = merged.fieldSources || {};
+              merged.fieldSources.registrationDiscount = { id: chosen.sourceChunk.id, filename: chosen.sourceChunk.filename, sourceText: chosen.sourceChunk.chunk };
+              if (!merged.sourceChunks.find(s => s && s.id === chosen.sourceChunk.id)) merged.sourceChunks.push({ id: chosen.sourceChunk.id, filename: chosen.sourceChunk.filename, chunk: chosen.sourceChunk.chunk });
+              try { console.log('[TRACE_PARSE_REGISTRATION_FROM_INDEX]', { chosenChunkId: chosen.sourceChunk.id, registrationDiscount: merged.registrationDiscount }); } catch (e) {}
+            }
+          }
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
   const moneyToNumber = (value) => {
     if (!value) return 0;
     const digits = String(value).replace(/\D/g, '');
@@ -3735,9 +5966,33 @@ function parseFeeStructure(chunks, queryEntities) {
   };
   const eligibleDiscounts = globalDiscountCandidates.filter((discount) => {
     if (!canMergeFeeChunks(base, discount)) return false;
-    if (!base.waveGroup || !discount.waveGroup || base.waveGroup !== discount.waveGroup) return false;
+    if (base.waveGroup && discount.waveGroup && base.waveGroup !== discount.waveGroup) return false;
+    const queryProgram = queryEntities && queryEntities.program ? String(queryEntities.program).toUpperCase() : null;
+    const discountProgram = discount.program ? String(discount.program).toUpperCase() : null;
+    if (queryProgram && discountProgram && queryProgram !== discountProgram) {
+      return false;
+    }
+    if (base.program && discount.program && base.program !== discount.program) {
+      return false;
+    }
     return true;
   });
+
+  // === TRACE #6f: Discount Filtering ===
+  try {
+    console.log('[TRACE_PARSE_6f_DISCOUNT_FILTER]', {
+      baseWaveGroup: base.waveGroup,
+      globalDiscountCandidatesCount: globalDiscountCandidates.length,
+      eligibleDiscountsAfterFilter: eligibleDiscounts.length,
+      discountFilterResults: globalDiscountCandidates.map(d => ({
+        waveGroup: d.waveGroup,
+        academicYear: d.academicYear,
+        canMerge: canMergeFeeChunks(base, d),
+        waveGroupMatch: d.waveGroup ? (base.waveGroup === d.waveGroup) : false,
+        willBeIncluded: eligibleDiscounts.includes(d)
+      }))
+    });
+  } catch (e) {}
 
   const pickBestDiscount = (field) => {
     return eligibleDiscounts
@@ -3746,7 +6001,11 @@ function parseFeeStructure(chunks, queryEntities) {
       .sort((a, b) => {
         const aValue = moneyToNumber(a[field]);
         const bValue = moneyToNumber(b[field]);
-        if (bValue !== aValue) return bValue - aValue;
+        // For registration discounts prefer the smaller value (better deal),
+        // otherwise prefer the larger discount for DPP and others.
+        if (aValue !== bValue) {
+          return field === 'registrationDiscount' ? aValue - bValue : bValue - aValue;
+        }
         const aDate = new Date(a.updatedAt || 0).getTime();
         const bDate = new Date(b.updatedAt || 0).getTime();
         return bDate - aDate;
@@ -3754,27 +6013,390 @@ function parseFeeStructure(chunks, queryEntities) {
   };
 
   const bestRegistrationDiscount = pickBestDiscount('registrationDiscount');
+  const bestDppDiscount = pickBestDiscount('dppDiscount');
+
+  // === TRACE #6g: Best Discounts Selected ===
+  try {
+    console.log('[TRACE_PARSE_6g_BEST_DISCOUNTS]', {
+      registrationDiscountFound: !!bestRegistrationDiscount,
+      registrationDiscountValue: bestRegistrationDiscount ? bestRegistrationDiscount.registrationDiscount : null,
+      dppDiscountFound: !!bestDppDiscount,
+      dppDiscountValue: bestDppDiscount ? bestDppDiscount.dppDiscount : null,
+      bestRegistrationDiscountSource: bestRegistrationDiscount ? { id: bestRegistrationDiscount.sourceChunk.id, filename: bestRegistrationDiscount.sourceChunk.filename } : null,
+      bestDppDiscountSource: bestDppDiscount ? { id: bestDppDiscount.sourceChunk.id, filename: bestDppDiscount.sourceChunk.filename } : null
+    });
+  } catch (e) {}
+
   if (bestRegistrationDiscount && bestRegistrationDiscount.registrationDiscount) {
-    merged.registrationDiscount = bestRegistrationDiscount.registrationDiscount;
-    merged.sourceChunks.push(bestRegistrationDiscount.sourceChunk);
+    // Reject if source chunk contains disallowed DPP-like context
+    const btxt = String(bestRegistrationDiscount.sourceChunk && bestRegistrationDiscount.sourceChunk.chunk || '').toLowerCase();
+    const disallowedCtxRe_br = /\b(dpp|dana\s+pendidikan|pengakuan\s+sks|jumlah\s+sks|biaya\s+kuliah|ukt)\b/i;
+    if (!disallowedCtxRe_br.test(btxt)) {
+      merged.registrationDiscount = bestRegistrationDiscount.registrationDiscount;
+      merged.sourceChunks.push(bestRegistrationDiscount.sourceChunk);
+      try { merged.fieldSources = merged.fieldSources || {}; merged.fieldSources.registrationDiscount = { id: bestRegistrationDiscount.sourceChunk.id, filename: bestRegistrationDiscount.sourceChunk.filename, sourceText: bestRegistrationDiscount.sourceChunk.chunk }; } catch (e) {}
+    } else {
+      try { console.log('[TRACE_PARSE_BEST_REG_DISCOUNT_REJECTED]', { sourceChunkId: bestRegistrationDiscount.sourceChunk && bestRegistrationDiscount.sourceChunk.id, reason: 'disallowed_context' }); } catch (e) {}
+    }
   }
 
-  const bestDppDiscount = pickBestDiscount('dppDiscount');
   if (bestDppDiscount && bestDppDiscount.dppDiscount) {
     merged.dppDiscount = bestDppDiscount.dppDiscount;
     if (!merged.sourceChunks.includes(bestDppDiscount.sourceChunk)) {
       merged.sourceChunks.push(bestDppDiscount.sourceChunk);
     }
+    try { merged.fieldSources = merged.fieldSources || {}; merged.fieldSources.dppDiscount = { id: bestDppDiscount.sourceChunk.id, filename: bestDppDiscount.sourceChunk.filename, sourceText: bestDppDiscount.sourceChunk.chunk }; } catch (e) {}
   }
 
   const numericFields = ['registrationFee', 'dpp', 'dppDiscount', 'registrationDiscount', 'ukt', 'scholarship'];
+  // Resolve minor OCR noise by ignoring implausibly small numeric tokens (likely OCR errors)
   const conflicts = numericFields.some(field => {
-    const values = new Set(baseCandidates.map(c => c[field] || '').filter(Boolean));
-    return values.size > 1;
+    const vals = baseCandidates.map(c => c[field] || '').filter(Boolean);
+    if (!vals || vals.length <= 1) return false;
+    const nums = vals.map(v => parseInt(String(v).replace(/\D/g, ''), 10) || 0);
+    // Filter out tiny numbers that are almost certainly OCR artifacts (e.g., '3', '13', '4')
+    const plausible = nums.filter(n => Number.isFinite(n) && n >= 1000);
+    const setToCheck = (plausible.length > 0) ? new Set(plausible) : new Set(nums);
+    return setToCheck.size > 1;
   });
-  if (conflicts) return null;
+  if (conflicts) {
+    try {
+      const conflictDetails = {};
+      for (const field of numericFields) {
+        const vals = baseCandidates.map(c => c[field] || '').filter(Boolean);
+        const nums = vals.map(v => parseInt(String(v).replace(/\D/g, ''), 10) || 0);
+        const plausible = nums.filter(n => Number.isFinite(n) && n >= 1000);
+        conflictDetails[field] = {
+          rawValues: vals.slice(0, 6),
+          normalized: nums.slice(0, 6),
+          plausibleSample: plausible.slice(0, 6)
+        };
+      }
+      console.log('[TRACE_PARSE_6f_CONFLICTS_DETECTED]', { conflictDetails });
+    } catch (e) {}
+    // Proceed using the selected `base` candidate (prefer most recent / highest-year),
+    // as strict rejection here causes fallback-only answers when documents contain
+    // mixed/overlapping fee tables (catalogs + program-specific rows).
+  }
+
+  // === TRACE #6h: Final Merged Result ===
+  try {
+    console.log('[TRACE_PARSE_6h_FINAL_MERGED]', {
+      merged: {
+        program: merged.program,
+        wave: merged.wave,
+        academicYear: merged.academicYear,
+        registrationFee: merged.registrationFee,
+        registrationDiscount: merged.registrationDiscount,
+        dpp: merged.dpp,
+        dppDiscount: merged.dppDiscount,
+        sourceChunksCount: merged.sourceChunks ? merged.sourceChunks.length : 0
+      }
+    });
+    try { console.log('[PROGRAM_SELECTED]', { program: merged.program }); } catch (e) {}
+    try { console.log('[SELECTED_FILE]', { files: merged.sourceChunks ? merged.sourceChunks.map(s => ({ id: s.id, filename: s.filename })) : [] }); } catch (e) {}
+    try { console.log('[FIELD_PROVENANCE]', merged.fieldSources || {}); } catch (e) {}
+  } catch (e) {}
+
+  // Persist consolidated initial-cost items (e.g., jas, kaos, tas) into feeStruct
+  try {
+    const chunksForItems = Array.isArray(merged.sourceChunks) ? merged.sourceChunks.map(s => String(s && s.chunk ? s.chunk : '')).filter(Boolean) : [];
+    const seenText = new Set();
+    const uniqueChunks = [];
+    for (const t of chunksForItems) {
+      const s = String(t || '').trim();
+      if (!s) continue;
+      if (seenText.has(s)) continue;
+      seenText.add(s);
+      uniqueChunks.push(s);
+    }
+    const combinedText = uniqueChunks.join('\n');
+    const rawLines = String(combinedText || '').replace(/\r\n/g, '\n').split('\n').map(l => String(l || '').trim()).filter(Boolean);
+
+    const splitNumberPrefix = (token) => {
+      const s = String(token || '').trim();
+      if (!s) return [];
+      const stuckDot = /^([0-9]{1,2})\.(?=[A-Za-z\p{L}])(\S.+)$/u.exec(s);
+      if (stuckDot && stuckDot[1] && stuckDot[2]) return [`${stuckDot[1]}.`, String(stuckDot[2]).trim()];
+      const stuckParen = /^([0-9]{1,2})\)(?=[A-Za-z\p{L}])(\S.+)$/u.exec(s);
+      if (stuckParen && stuckParen[1] && stuckParen[2]) return [`${stuckParen[1]}.`, String(stuckParen[2]).trim()];
+      return [s];
+    };
+    const splitLabelAmountTail = (token) => {
+      const s = String(token || '').trim();
+      if (!s) return [];
+      const m = /^(.+?)(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})$/.exec(s);
+      if (!m || !m[1] || !m[2]) return [s];
+      const left = String(m[1]).trim();
+      const right = String(m[2]).trim();
+      if (left.length < 3) return [s];
+      if (/^(rp\.?|idr)$/i.test(left)) return [s];
+      if (!/[A-Za-z\p{L}]/u.test(left)) return [s];
+      return [left, right];
+    };
+    const expandedLines = [];
+    for (const l of rawLines) {
+      const parts = splitNumberPrefix(l);
+      for (const p of parts) {
+        const more = splitLabelAmountTail(p);
+        for (const x of more) {
+          const t = String(x || '').trim();
+          if (t) expandedLines.push(t);
+        }
+      }
+    }
+
+    const lines = expandedLines;
+    const looksLikeAmount = (s) => {
+      const tok = String(s || '').trim();
+      if (!tok) return false;
+      if (/^\d{1,3}(?:\.\d{3})+(?:,\-)?$/.test(tok)) return true;
+      if (/^\d{6,}$/.test(tok)) return true;
+      return false;
+    };
+    const normalizeAmount = (s) => String(s || '').trim().replace(/,\-$/g, '');
+    const parseInlineRow = (rawLine) => {
+      const line = String(rawLine || '').replace(/\s{2,}/g, ' ').trim();
+      if (!line) return null;
+      const reNumbered = /^(\d+)\.?\s*[\)\.]\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
+      const reDashed = /^(?:[-ΓÇó]+)\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
+      const m1 = reNumbered.exec(line);
+      if (m1) {
+        const label = String(m1[2] || '').trim().replace(/^[ΓÇö\-]+\s*/g, '').trim();
+        const amount = normalizeAmount(m1[3]);
+        const timing = String(m1[4] || '').trim();
+        if (!label || !amount) return null;
+        return { label, amount, timing };
+      }
+      const m2 = reDashed.exec(line);
+      if (m2) {
+        const label = String(m2[1] || '').trim().replace(/^[ΓÇö\-]+\s*/g, '').trim();
+        const amount = normalizeAmount(m2[2]);
+        const timing = String(m2[3] || '').trim();
+        if (!label || !amount) return null;
+        return { label, amount, timing };
+      }
+      return null;
+    };
+
+    const stopWords = /^(Penjelasan\s*Tambahan\s*:|PenjelasanTambahan\s*:|Potongan\s*Biaya\s*Pendaftaran\s*:|PotonganBiayaPendaftaran\s*:)/i;
+    const items = [];
+    for (let li = 0; li < lines.length; li += 1) {
+      const l = lines[li];
+      const next = String(lines[li + 1] || '').trim();
+      if (stopWords.test(l)) break;
+      if (/^Penjelasan$/i.test(l) && /^Tambahan/i.test(next)) break;
+      if (/^Potongan$/i.test(l) && /^Biaya/i.test(next)) break;
+      if (/^(No\.|No|Jenis|Biaya|Rp|Waktu|Pembayaran)$/i.test(l)) continue;
+      if (/^T\.?A\b/i.test(l)) continue;
+      const inline = parseInlineRow(l);
+      if (inline) {
+        items.push(inline);
+        continue;
+      }
+    }
+
+    if (items.length) {
+      const seenItemKey = new Set();
+      const dedupedItems = [];
+      for (const it of items) {
+        const key = `${String(it.label || '').trim().toLowerCase()}|${String(it.amount || '').trim()}|${String(it.timing || '').trim().toLowerCase()}`;
+        if (seenItemKey.has(key)) continue;
+        seenItemKey.add(key);
+        dedupedItems.push({ label: String(it.label || '').trim(), amount: String(it.amount || '').trim(), timing: String(it.timing || '').trim() });
+      }
+      const pickBestPerLabelAmount = (rows) => {
+        const groups = new Map();
+        for (const r of rows) {
+          const labelKey = String(r.label || '').trim().toLowerCase();
+          const amountKey = String(r.amount || '').trim();
+          const key = `${labelKey}|${amountKey}`;
+          const arr = groups.get(key) || [];
+          arr.push(r);
+          groups.set(key, arr);
+        }
+        const scoreRow = (r) => {
+          const label = String(r.label || '');
+          const timing = String(r.timing || '');
+          const text = `${label} ${timing}`.toLowerCase();
+          let score = 0;
+          if (timing && timing.length > 0) score += 2;
+          if (/pada\s*saat\s*daftar|dicicil|menjelang|saat\s*registrasi|awal\s*semester|semester\s*ii|s\/d\s*uts/i.test(text)) score += 3;
+          if (/programstudi|waktu\s*pembayaran|jenis\s*biaya|no\.?\s*jenis|biayarp|dilik?anmahasiswa|kelasreguler/i.test(text)) score -= 8;
+          if (/[A-Z]{12,}/.test(`${label} ${timing}`)) score -= 4;
+          if (timing.length > 120) score -= 3;
+          return score;
+        };
+        const out = [];
+        for (const arr of groups.values()) {
+          arr.sort((a, b) => scoreRow(b) - scoreRow(a));
+          out.push(arr[0]);
+        }
+        return out;
+      };
+      const consolidatedItems = pickBestPerLabelAmount(dedupedItems);
+      merged.initialCostItems = Array.isArray(consolidatedItems) ? consolidatedItems.map(it => ({ label: it.label, amount: it.amount, timing: it.timing })) : [];
+    } else {
+      merged.initialCostItems = [];
+    }
+  } catch (e) {
+    try { console.log('[TRACE_PARSE_INITIAL_ITEMS_ERROR]', { err: e && e.message }); } catch (e2) {}
+    merged.initialCostItems = [];
+  }
+
+  // --- Compute additional canonical fields requested by product ---
+  try {
+    const moneyToNumberLocal = (value) => {
+      if (!value) return 0;
+      const digits = String(value).replace(/\D/g, '');
+      return digits ? parseInt(digits, 10) : 0;
+    };
+    const fmt = (n) => (Number.isFinite(n) ? `Rp ${n.toLocaleString('id-ID')}` : null);
+
+    const registrationFeeAmt = moneyToNumberLocal(merged.registrationFee);
+    const registrationDiscountAmt = moneyToNumberLocal(merged.registrationDiscount);
+    const registrationTotalAmt = Math.max(0, registrationFeeAmt - registrationDiscountAmt);
+
+    // classify onboarding items into more granular buckets
+    let uniformSum = 0; // jas / almamater + topi
+    let capSum = 0; // topi (when separated)
+    let shirtSum = 0; // kaos
+    let gmtiSum = 0; // gmti / gmt
+    let bagSum = 0; // tas
+
+    if (Array.isArray(merged.initialCostItems)) {
+      for (const it of merged.initialCostItems) {
+        const label = String((it && it.label) || '').toLowerCase();
+        const amt = moneyToNumberLocal(it && it.amount ? String(it.amount) : null);
+        if (!amt) continue;
+        if (/\b(jas|almamater|almamet|almamet(er)?|almameter)\b/.test(label)) {
+          uniformSum += amt;
+          continue;
+        }
+        if (/\b(topi|topi\b)/.test(label)) {
+          capSum += amt;
+          continue;
+        }
+        if (/\b(kaos|tshirt|t-shirt|shirt)\b/.test(label)) {
+          shirtSum += amt;
+          continue;
+        }
+        if (/\b(gmti|gmt|gmtI|gmti)\b/.test(label)) {
+          gmtiSum += amt;
+          continue;
+        }
+        if (/\b(tas|bag)\b/.test(label)) {
+          bagSum += amt;
+          continue;
+        }
+        // fallback: if unspecified but mentions kit, count as gmti/tas combined
+        if (/\b(kaos|tas|gmt|gmti|almamater|jas)\b/.test(label)) {
+          // allocate to shirt/kit fallback
+          shirtSum += amt;
+        }
+      }
+    }
+
+    const dppAmt = moneyToNumberLocal(merged.dpp);
+    const subtotalAwalMasukAmt = dppAmt + uniformSum + capSum + shirtSum + gmtiSum + bagSum;
+    const dppDiscountAmt = moneyToNumberLocal(merged.dppDiscount);
+    // Total biaya masuk should include registration total + (subtotal awal masuk - dpp discount)
+    const totalBiayaMasukAmt = Math.max(0, registrationTotalAmt + Math.max(0, subtotalAwalMasukAmt - dppDiscountAmt));
+
+    // Attach new canonical fields (strings in Rp format or null)
+    merged.registrationFee = merged.registrationFee || null;
+    merged.registrationDiscount = merged.registrationDiscount || null;
+    merged.registrationTotal = fmt(registrationTotalAmt);
+    merged.dpp = merged.dpp || null;
+    merged.uniformFee = fmt(uniformSum) || null;
+    merged.capFee = fmt(capSum) || null;
+    merged.shirtFee = fmt(shirtSum) || null;
+    merged.gmtiFee = fmt(gmtiSum) || null;
+    merged.bagFee = fmt(bagSum) || null;
+    merged.subtotalAwalMasuk = fmt(subtotalAwalMasukAmt) || null;
+    merged.dppDiscount = merged.dppDiscount || null;
+    merged.totalBiayaMasuk = fmt(totalBiayaMasukAmt) || null;
+    // preserve existing semester/ukt field
+    merged.ukt = merged.ukt || merged.semester || null;
+    try {
+      console.log('SELECTED_FEE_RECORD', {
+        program: merged.program,
+        wave: merged.wave,
+        academicYear: merged.academicYear,
+        registrationFee: merged.registrationFee,
+        dpp: merged.dpp,
+        initialCostItems: Array.isArray(merged.initialCostItems) ? merged.initialCostItems : [],
+        sourceChunks: Array.isArray(merged.sourceChunks) ? merged.sourceChunks.map(s => ({ id: s && s.id ? s.id : null, filename: s && s.filename ? s.filename : null, chunkPreview: String(s && s.chunk || '').substring(0, 400) })) : []
+      });
+    } catch (e) {}
+    try {
+      console.log('CALCULATED_TOTAL', {
+        registrationFeeAmt,
+        registrationDiscountAmt,
+        registrationTotalAmt,
+        dppAmt,
+        uniformSum,
+        capSum,
+        shirtSum,
+        gmtiSum,
+        bagSum,
+        subtotalAwalMasukAmt,
+        dppDiscountAmt,
+        totalBiayaMasukAmt,
+        formatted: {
+          registrationTotal: merged.registrationTotal,
+          subtotalAwalMasuk: merged.subtotalAwalMasuk,
+          totalBiayaMasuk: merged.totalBiayaMasuk
+        }
+      });
+    } catch (e) {}
+  } catch (e) {
+    try { console.log('[TRACE_PARSE_COMPUTE_FIELDS_ERROR]', { err: e && e.message }); } catch (e2) {}
+  }
 
   return merged;
+}
+
+// Conservative helper: try to extract a registration discount amount from a
+// chunk when the main parser rejected it (e.g., only discount lines present).
+function extractRegistrationDiscountFromChunk(item, queryEntities) {
+  if (!item || typeof item !== 'object') return null;
+  const chunk = String(item.chunk || '');
+  const normalized = repairOcrNumericNoise(chunk.replace(/\r\n/g, '\n'));
+  const requestedWaveLabel = queryEntities && queryEntities.wave ? normalizeWaveLabel(queryEntities.wave) : null;
+
+  // 1) Try explicit wave-attached patterns (prefer matching requested wave)
+  try {
+    for (const match of normalized.matchAll(/Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?[^\n]{0,120}?Rp\.?\s*([0-9][0-9\s\.,]{1,40})/gi)) {
+      const waveLabel = normalizeWaveLabel(`${match[1] || ''}${match[2] || ''}`);
+      if (!waveLabel) continue;
+      if (requestedWaveLabel && waveLabel === requestedWaveLabel) return `Rp ${match[3]}`;
+    }
+    for (const match of normalized.matchAll(/Rp\.?\s*([0-9][0-9\s\.,]{1,40})[^\n]{0,120}?Gelombang\s*(Khusus|IV|III|II|I|[0-9]{1,2})(?:\s*([A-C]))?/gi)) {
+      const waveLabel = normalizeWaveLabel(`${match[2] || ''}${match[3] || ''}`);
+      if (!waveLabel) continue;
+      if (requestedWaveLabel && waveLabel === requestedWaveLabel) return `Rp ${match[1]}`;
+    }
+  } catch (e) {}
+
+  // 2) Fallback: find any Rp tokens near registration-related words
+  try {
+    const re = /Rp\.?\s*([0-9][0-9\.,\s]{1,40})/gi;
+    let m;
+    while ((m = re.exec(normalized)) !== null) {
+      const idx = Math.max(0, m.index - 120);
+      const window = normalized.substring(idx, Math.min(normalized.length, m.index + 120));
+      if (/\b(registrasi|pendaftaran|jika\s+registrasi|biaya\s+pendaftaran)\b/i.test(window)) {
+        return `Rp ${m[1]}`;
+      }
+      // If wave is requested, prefer numbers that are near a wave mention
+      if (requestedWaveLabel && new RegExp(requestedWaveLabel, 'i').test(window)) {
+        return `Rp ${m[1]}`;
+      }
+    }
+  } catch (e) {}
+
+  return null;
 }
 
 function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
@@ -3858,19 +6480,124 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
   lines.push(`Gelombang ${displayWave}`);
   lines.push(`Tahun Akademik: ${displayAcademicYear}`);
   lines.push('');
-  if (feeStruct.registrationFee) lines.push(`Biaya Pendaftaran:\nRp ${registrationNet.toLocaleString('id-ID')}`);
-  if (feeStruct.registrationDiscount) {
-    const discountWaveLabel = feeStruct.waveGroup ? (feeStruct.waveGroup === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${feeStruct.waveGroup}`) : 'Gelombang';
-    lines.push(`\nPotongan Pendaftaran ${discountWaveLabel}:\nRp ${adjustedRegistrationDiscountAmount.toLocaleString('id-ID')}`);
+
+  // Build requested structured WA formatter for parsed fee fields.
+  const registrationSection = [];
+  const registrationDiscountLabel = requestedWaveGroup ? `Potongan Pendaftaran Gelombang ${requestedWaveGroup}` : 'Potongan Pendaftaran';
+  const dppDiscountLabel = requestedWaveGroup ? `Potongan DPP Gelombang ${requestedWaveGroup}` : 'Potongan DPP';
+  if (feeStruct.registrationFee || feeStruct.registrationDiscount || feeStruct.registrationTotal) {
+    registrationSection.push('Pendaftaran:');
+    if (feeStruct.registrationFee) {
+      registrationSection.push(`Biaya Pendaftaran:\n${feeStruct.registrationFee}`);
+    }
+    if (feeStruct.registrationDiscount) {
+      registrationSection.push(`${registrationDiscountLabel}:\n${feeStruct.registrationDiscount}`);
+    }
+    if (feeStruct.registrationTotal) {
+      registrationSection.push(`Total Pendaftaran:\n${feeStruct.registrationTotal}`);
+    }
   }
-  if (feeStruct.dpp) lines.push(`\nDPP:\nRp ${dppNet.toLocaleString('id-ID')}`);
-  if (feeStruct.dppDiscount) {
-    const discountWaveLabel = feeStruct.waveGroup ? (feeStruct.waveGroup === 'KHUSUS' ? 'Gelombang Khusus' : `Gelombang ${feeStruct.waveGroup}`) : 'Gelombang';
-    lines.push(`\nPotongan DPP ${discountWaveLabel}:\nRp ${dppDiscountAmount.toLocaleString('id-ID')}`);
+
+  const dppSection = [];
+  if (feeStruct.dpp || feeStruct.dppDiscount) {
+    dppSection.push('DPP:');
+    if (feeStruct.dpp) {
+      dppSection.push(`${feeStruct.dpp}`);
+    }
+    if (feeStruct.dppDiscount) {
+      dppSection.push(`${dppDiscountLabel}:\n${feeStruct.dppDiscount}`);
+    }
   }
-  if (feeStruct.ukt) lines.push(`\nUKT:\n${feeStruct.ukt}`);
-  if (feeStruct.scholarship) lines.push(`\nBeasiswa / potongan:\n${feeStruct.scholarship}`);
-  lines.push('');
+
+  const feeItemLines = [];
+  const perl = [
+    { k: 'uniformFee', label: 'Jas almamater' },
+    { k: 'capFee', label: 'Topi' },
+    { k: 'shirtFee', label: 'Kaos' },
+    { k: 'gmtiFee', label: 'GMTI' },
+    { k: 'bagFee', label: 'Tas' }
+  ];
+  for (const p of perl) {
+    if (feeStruct[p.k]) {
+      feeItemLines.push(`- ${p.label}: ${feeStruct[p.k]}`);
+    }
+  }
+
+  if (feeStruct.initialCostItems && Array.isArray(feeStruct.initialCostItems) && feeStruct.initialCostItems.length) {
+    // classify parsed cost items when available
+    const registrationItems = [];
+    const dppItems = [];
+    const semesterItems = [];
+    const onboardingItems = [];
+
+    for (const it of feeStruct.initialCostItems) {
+      const label = String((it && it.label) || '').trim();
+      const timing = String((it && it.timing) || '').trim();
+      const llabel = `${label}`.toLowerCase();
+      const ltiming = `${timing}`.toLowerCase();
+
+      if (/\b(jas|almamater|almameter|almamet(er)?|topi|kaos|tas|seragam|gmti|g?gmt)\b/.test(llabel) || /registrasi/.test(ltiming)) {
+        onboardingItems.push(it);
+        continue;
+      }
+      if (/\bpendaftaran\b/.test(llabel)) {
+        registrationItems.push(it);
+        continue;
+      }
+      if (/\b(dpp|dana\s+pendidikan\s+pokok|dana\s+pendidikan)\b/.test(llabel)) {
+        dppItems.push(it);
+        continue;
+      }
+      if (/\b(semester|per\s+semester|spp|biaya\s+pendidikan\s+per\s+semester)\b/.test(llabel)) {
+        semesterItems.push(it);
+        continue;
+      }
+    }
+
+    feeStruct.classifiedInitialCostItems = {
+      registrationItems,
+      dppItems,
+      semesterItems,
+      onboardingItems
+    };
+
+    for (const it of feeStruct.classifiedInitialCostItems.onboardingItems) {
+      if (it && it.amount) {
+        const dispAmt = String(it.amount).replace(/^Rp\s*/i, '');
+        feeItemLines.push(`- ${it.label}: Rp ${dispAmt}`);
+      }
+    }
+  }
+
+  if (registrationSection.length) {
+    lines.push('');
+    lines.push(...registrationSection);
+  }
+
+  if (dppSection.length) {
+    lines.push('');
+    lines.push(...dppSection);
+  }
+
+  if (feeItemLines.length) {
+    lines.push('');
+    lines.push('Biaya Perlengkapan:');
+    lines.push(...feeItemLines);
+  }
+
+  if (feeStruct.subtotalAwalMasuk) {
+    lines.push('');
+    lines.push(`Subtotal Awal Masuk: ${feeStruct.subtotalAwalMasuk}`);
+  }
+  if (feeStruct.totalBiayaMasuk) {
+    lines.push('');
+    lines.push(`Total Biaya Masuk:\n${feeStruct.totalBiayaMasuk}`);
+  }
+  if (feeStruct.ukt) {
+    lines.push('');
+    lines.push(`Biaya Pendidikan per Semester (UKT):\n${feeStruct.ukt}`);
+  }
+
   const sources = new Set();
   if (feeStruct.sourceFile) sources.add(feeStruct.sourceFile);
   if (feeStruct.sourceChunk && feeStruct.sourceChunk.filename) sources.add(feeStruct.sourceChunk.filename);
@@ -3887,39 +6614,598 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
       lines.push(`- ${source}`);
     }
   }
+  // Debug logs: expose the canonical fee record and select fields for tracing
+  try {
+    const record = feeStruct;
+    console.log('FEE_RECORD_RAW', JSON.stringify(record, null, 2));
+    console.log('FEE_FIELDS', {
+      registrationFee: record?.registrationFee,
+      dpp: record?.dpp,
+      jas: record?.uniformFee || record?.atribut1 || record?.registrasi || null,
+      topi: record?.capFee || null,
+      kaos: record?.shirtFee || record?.atribut2 || null,
+      gmti: record?.gmtiFee || record?.gmti || null,
+      tas: record?.bagFee || null,
+      gelombang: record?.wave || record?.gelombang || null,
+      program: record?.program || record?.programName || null
+    });
+      try {
+        console.log('FEE_FIELD_SOURCES', {
+          registrationFee: record?.fieldSources ? (record.fieldSources.registrationFee ? { id: record.fieldSources.registrationFee.id, filename: record.fieldSources.registrationFee.filename } : null) : null,
+          dpp: record?.fieldSources ? (record.fieldSources.dpp ? { id: record.fieldSources.dpp.id, filename: record.fieldSources.dpp.filename } : null) : null,
+          registrationDiscount: record?.fieldSources ? (record.fieldSources.registrationDiscount ? { id: record.fieldSources.registrationDiscount.id, filename: record.fieldSources.registrationDiscount.filename } : null) : null,
+          dppDiscount: record?.fieldSources ? (record.fieldSources.dppDiscount ? { id: record.fieldSources.dppDiscount.id, filename: record.fieldSources.dppDiscount.filename } : null) : null
+        });
+      } catch (e) {}
+      try {
+        console.log('MONEY_CANDIDATES', Array.isArray(record?.moneyCandidates) ? record.moneyCandidates.slice(0, 30) : []);
+      } catch (e) {}
+  } catch (e) {}
   return lines.join('\n').trim();
 }
 
 function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, topK, qEmb) {
-  if (!queryEntities || queryEntities.intent !== 'COST') return null;
+  if (!queryEntities || (queryEntities.intent !== 'COST' && queryEntities.academicIntent !== 'BIAYA')) return null;
   const strictCostMode = true;
   const q = String(question || '').toLowerCase();
   if (!/\b(biaya|harga|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|bayar|potongan|diskon)\b/.test(q)) return null;
   if (!queryEntities.program && !queryEntities.wave && !queryEntities.partner && !queryEntities.campus) return null;
 
+  // === TRACE_FEE_ROUTE: Enter exact cost route ===
+  try {
+    console.log('[TRACE_FEE_ROUTE]', {
+      route: 'tryStructuredExactCostAnswer',
+      question: String(question).substring(0, 100),
+      queryEntities,
+      indexCount: Array.isArray(indexForQuery) ? indexForQuery.length : 0,
+      topK: topK || 3
+    });
+  } catch (e) {}
+
+  // === TRACE #1: Input Parameters ===
+  try {
+    console.log('[TRACE_COST_INPUT_1_PARAMS]', {
+      question: String(question).substring(0, 100),
+      queryEntities: JSON.stringify(queryEntities),
+      indexCount: Array.isArray(indexForQuery) ? indexForQuery.length : 0,
+      topK: topK || 3
+    });
+  } catch (e) {}
 
   const candidates = [];
+  const rejectedCandidateReasons = [];
+  const allItemsForDebug = [];
+  // If a program is requested (or can be inferred from the question), restrict
+  // the candidate pool to only chunks that match that program. This enforces
+  // strict program-level filtering to avoid cross-program retrieval.
+  let programRequested = null;
+  try {
+    if (queryEntities && queryEntities.program) programRequested = String(queryEntities.program).toLowerCase();
+    else {
+      const ql = String(question || '').toLowerCase();
+      if (/\b(teknologi\s+informasi|\bti\b|teknik\s+informatika|informatika)\b/.test(ql)) programRequested = 'ti';
+      else if (/\b(sistem\s+informasi|\bsi\b)\b/.test(ql)) programRequested = 'si';
+      else if (/\b(sistem\s+komputer|\bs?k\b|sistem komputer)\b/.test(ql)) programRequested = 'sk';
+      else if (/\b(manajemen\s+informatika|\bmi\b)\b/.test(ql)) programRequested = 'mi';
+      else if (/\bdnui\b/.test(ql)) programRequested = 'dnui';
+      else if (/\bhelp\b/.test(ql)) programRequested = 'help';
+      else if (/\butb\b/.test(ql)) programRequested = 'utb';
+    }
+  } catch (e) { programRequested = null; }
+  try { console.log('[PROGRAM_REQUESTED]', { programRequested }); } catch (e) {}
+
+  // Normalize requested wave label (if any) - used to boost calendar/schedule chunks
+  let requestedWaveLabel = null;
+  try {
+    if (queryEntities && queryEntities.wave) requestedWaveLabel = normalizeWaveLabel(queryEntities.wave);
+    else requestedWaveLabel = normalizeWaveLabel(String(question || ''));
+    try { console.log('[TRACE_REQUESTED_WAVE_LABEL]', { requestedWaveLabel }); } catch (e) {}
+  } catch (e) { requestedWaveLabel = null; }
+
+  let allowedTrainingIds = null;
+  try {
+    if (programRequested) {
+      const fullIndex = loadIndex && typeof loadIndex === 'function' ? loadIndex() : (Array.isArray(indexForQuery) ? indexForQuery : []);
+      const tids = new Set();
+      for (const it of Array.isArray(fullIndex) ? fullIndex : []) {
+        if (!it || !it.trainingId) continue;
+        if (programMatchesChunk(programRequested, it)) {
+          tids.add(String(it.trainingId));
+        }
+      }
+      if (tids.size === 0) {
+        try { console.log('[TRACE_COST_ALLOWED_TRAINING_IDS]', { programRequested, count: 0, action: 'abortExactRoute' }); } catch (e) {}
+        return null;
+      }
+      allowedTrainingIds = tids;
+      try { console.log('[TRACE_COST_ALLOWED_TRAINING_IDS]', { programRequested, count: allowedTrainingIds.size, trainingIds: Array.from(allowedTrainingIds).slice(0, 20) }); } catch (e) {}
+    }
+  } catch (e) {}
+  
+  // PRE-SELECTION: ensure explicit fee documents (PDFs with BIAYA signals)
+  // are considered as candidates even when other exact-match heuristics
+  // would exclude them early. This only adjusts retrieval, not parsing.
+  try {
+    const programRequested = programRequested || (queryEntities && queryEntities.program) || null;
+    for (const it of Array.isArray(indexForQuery) ? indexForQuery : []) {
+      if (!it || typeof it !== 'object') continue;
+      const text = String(it.chunk || '') + ' ' + (it.filename || '');
+      const hasFeeSignal = /\b(biaya|rincian|dpp|pendaftaran|ukt|spp|rp|rupiah|gelombang)\b/i.test(text);
+      if (!hasFeeSignal) continue;
+      // If allowedTrainingIds is defined, only add items from those trainingIds
+      // or items that explicitly reference the requested program in filename/chunk.
+      if (allowedTrainingIds && it.trainingId && !allowedTrainingIds.has(String(it.trainingId))) {
+        const aliases = inferChunkProgramAliases(it);
+        if (!(programRequested && Array.from(aliases).map(a=>a.toLowerCase()).includes(String(programRequested).toLowerCase()))) continue;
+      }
+      // Avoid duplicates: will be filtered later when building final topChunks
+      try {
+        const itemEntities = getChunkEntities(it);
+        const keywordScore = getChunkKeywordScore(it.chunk || '', question) * 10;
+        const semanticScore = qEmb && Array.isArray(it.embedding) ? cosineSimilarity(qEmb, it.embedding) * 5 : 0;
+        const totalScore = 5 + Math.max(0, keywordScore) + Math.max(0, semanticScore);
+            // If programRequested is set, only include preselected fee signal items
+            // that match the requested program to avoid cross-program retrieval.
+            if (!programRequested || programMatchesChunk(programRequested, it)) {
+              candidates.push({ item: it, totalScore, exactMatchScore: 1, keywordScore, semanticScore, meta: { preselectedFeeSignal: true }, isGlobalDiscount: false, itemEntities });
+            }
+      } catch (e) {}
+    }
+  } catch (e) {}
+
   for (const item of Array.isArray(indexForQuery) ? indexForQuery : []) {
     if (!item || typeof item !== 'object') continue;
+    // If allowedTrainingIds is set, prefer training-level restriction, but
+    // allow items from the immediate query index when the item itself clearly
+    // matches the requested program (to handle cases where loadIndex() and
+    // indexForQuery differ during runtime/debugging).
+    if (allowedTrainingIds && item.trainingId && !allowedTrainingIds.has(String(item.trainingId))) {
+      const requestedProgram = programRequested || (queryEntities && queryEntities.program) || null;
+      const itemAllows = requestedProgram && (programMatchesChunk(requestedProgram, item) || (inferChunkProgramAliases(item) || new Set()).has(String(requestedProgram).toUpperCase()));
+      if (!itemAllows) continue;
+    }
     const itemEntities = getChunkEntities(item);
-    if (isExactEntityMismatch(queryEntities, itemEntities, item.chunk)) continue;
+    allItemsForDebug.push({
+      id: item.id,
+      filename: item.filename,
+      updatedAt: item.updatedAt,
+      itemProgram: itemEntities.program,
+      itemWave: itemEntities.wave,
+      itemWaveGroup: itemEntities.waveGroup,
+      chunkPreview: String(item.chunk || '').substring(0, 80)
+    });
+    
+    if (isExactEntityMismatch(queryEntities, itemEntities, item.chunk, item)) {
+      rejectedCandidateReasons.push({
+        itemId: item.id || null,
+        filename: item.filename || null,
+        reason: 'entity_mismatch',
+        queryEntities,
+        itemEntities,
+        chunkPreview: String(item.chunk || '').substring(0, 120)
+      });
+      continue;
+    }
+    // HARD filter: if a program was requested, skip items that do not match
+    if (programRequested && !programMatchesChunk(programRequested, item)) {
+      rejectedCandidateReasons.push({ itemId: item.id || null, filename: item.filename || null, reason: 'program_mismatch_hard_filter', programRequested, itemProgram: itemEntities.program, chunkPreview: String(item.chunk || '').substring(0, 120) });
+      continue;
+    }
     const matchResult = computeExactEntityMatchScore(queryEntities, itemEntities);
     const isGlobalDiscount = isGlobalWaveDiscountChunk(item.chunk);
-    if (!matchResult || matchResult.rejected || (matchResult.score <= 0 && !isGlobalDiscount)) continue;
+    const isProgramTrainingMatch = allowedTrainingIds && item.trainingId && allowedTrainingIds.has(String(item.trainingId));
+    if (!matchResult || matchResult.rejected || (matchResult.score <= 0 && !isGlobalDiscount && !isProgramTrainingMatch)) {
+      rejectedCandidateReasons.push({
+        itemId: item.id || null,
+        filename: item.filename || null,
+        reason: matchResult && matchResult.rejected ? matchResult.reason || 'match_rejected' : 'low_score',
+        score: matchResult ? matchResult.score : null,
+        exactMatchMeta: matchResult ? matchResult.meta : null,
+        isGlobalDiscount,
+        isProgramTrainingMatch,
+        itemEntities,
+        chunkPreview: String(item.chunk || '').substring(0, 120)
+      });
+      continue;
+    }
     const exactMatchScore = matchResult.score;
     const keywordScore = getChunkKeywordScore(item.chunk, question) * 20;
     const semanticScore = qEmb && Array.isArray(item.embedding) ? cosineSimilarity(qEmb, item.embedding) * 10 : 0;
-    let totalScore = exactMatchScore + keywordScore + semanticScore;
+    const feeSignalPattern = /\b(biaya|dpp|pendaftaran|ukt|spp|potongan|diskon|gelombang|scholarship|dana\s+pendidikan|uang\s+(kuliah|pendaftaran))\b/i;
+    const hasFeeSignal = feeSignalPattern.test(String(item.chunk || '')) || feeSignalPattern.test(String(item.filename || ''));
+    const feeSignalScore = hasFeeSignal ? 140 : 0;
+    // Additional boost for explicit table-like fee rows to prefer structured fee tables
+    let tableBoost = 0;
+    try {
+      const tableKw = /\b(pendaftaran|dpp|perlengkapan|biaya\s+pendidikan|total\s+biaya\s+masuk|biaya\s+masuk|uang\s*pangkal|biaya\s*pendaftaran)\b/i;
+      const hasTableKw = tableKw.test(String(item.chunk || '')) || tableKw.test(String(item.filename || ''));
+      const hasRp = /\brp\.?\b/i.test(String(item.chunk || '')) || /\brp\.?\b/i.test(String(item.filename || ''));
+      const hasBigNumber = /[0-9]{1,3}(?:\.[0-9]{3})+/.test(String(item.chunk || '')) || /\b[0-9]{4,}\b/.test(String(item.chunk || ''));
+      const lines = String(item.chunk || '').split(/\r?\n/).map(l => String(l || '').trim()).filter(Boolean);
+      let tableLikeRows = 0;
+      for (const l of lines) {
+        if (/(\brp\.?\s*[0-9]|[0-9]{1,3}(?:\.[0-9]{3})+)/i.test(l) && /[A-Za-z]{3,}/.test(l)) {
+          tableLikeRows += 1;
+        }
+      }
+      if (tableLikeRows >= 2) tableBoost += 160; // very strong boost for multi-row tables
+      else if (hasTableKw && (hasRp || hasBigNumber)) tableBoost += 110; // strong boost for keyword+numeric evidence
+      else if (hasTableKw) tableBoost += 60; // moderate boost for keyword-only
+    } catch (e) { /* ignore */ }
+
+    // Wave-aware boost: if a requestedWaveLabel exists and the chunk contains matching wave label tokens,
+    // apply a modest boost so schedule/calendar chunks are preserved for normalization.
+    let waveBoost = 0;
+    try {
+      if (requestedWaveLabel) {
+        const text = String(item.chunk || '') + ' ' + (item.filename || '');
+        const norm = normalizeWaveLabel(text);
+        if (norm && String(norm).toUpperCase() === String(requestedWaveLabel).toUpperCase()) {
+          waveBoost += 120; // significant boost to keep calendar chunks
+        } else if (new RegExp(`\\b${escapeRegex(String(requestedWaveLabel))}\\b`, 'i').test(text)) {
+          waveBoost += 80;
+        } else if (/\bI\s*A\b/i.test(text) && /^1A$/i.test(String(requestedWaveLabel))) {
+          waveBoost += 80;
+        }
+      }
+    } catch (e) {}
+
+    let totalScore = exactMatchScore + keywordScore + semanticScore + feeSignalScore + tableBoost + waveBoost;
     if (isGlobalDiscount && totalScore <= 0) totalScore = 1;
-    candidates.push({ item, totalScore, exactMatchScore, keywordScore, semanticScore, meta: matchResult.meta, isGlobalDiscount });
+    candidates.push({ item, totalScore, exactMatchScore, keywordScore, semanticScore, feeSignalScore, meta: matchResult.meta, isGlobalDiscount, itemEntities });
   }
 
-  if (!candidates.length) {
+  // TrainingId-level program affinity: compute which programs appear in each trainingId
+  // and select a single best matching trainingId for program-specific cost answers.
+  let selectedTrainingId = null;
+  try {
+    // Explicitly promote explicit fee-table chunks (rows/header) into candidates.
+    // This helps ensure structured fee tables outrank explanatory footnotes.
+    if (!AUDIT_DISABLE_COST_TABLE_INJECTION) {
+      try {
+        const tableRowSignal = /(^|\n)\s*1\.[\s\S]{0,120}(?:pendaftaran|dana\s+pendidikan|biaya\s+pendidikan|biaya\s+masuk|uang\s*pangkal)/i;
+        const tableHeaderSignal = /no\.?\s*jenis\s*biaya/i;
+        const injected = [];
+        for (const it of Array.isArray(indexForQuery) ? indexForQuery : []) {
+          try {
+            if (!it || !it.id) continue;
+            if (allowedTrainingIds && it.trainingId && !allowedTrainingIds.has(String(it.trainingId))) continue;
+            const text = String(it.chunk || '');
+            if (tableRowSignal.test(text) || tableHeaderSignal.test(text) || /1\.\s*Pendaftaran\b/i.test(text)) {
+              // Avoid duplicates
+              if (candidates.find(c => c.item && c.item.id === it.id)) continue;
+              const sem = qEmb && Array.isArray(it.embedding) ? cosineSimilarity(qEmb, it.embedding) : 0;
+              const keywordScore = getChunkKeywordScore(it.chunk || '', question) * 20;
+              const semanticScore = qEmb && Array.isArray(it.embedding) ? cosineSimilarity(qEmb, it.embedding) * 10 : 0;
+              const feeSignalScore = /\b(biaya|dpp|pendaftaran|ukt|spp|potongan|diskon|gelombang)\b/i.test(String(it.chunk || '')) ? 140 : 0;
+              const totalScore = 1000 + Math.max(0, keywordScore) + Math.max(0, semanticScore) + feeSignalScore;
+              candidates.push({ item: it, totalScore, exactMatchScore: 1, keywordScore, semanticScore, feeSignalScore, meta: { tableInjected: true }, isGlobalDiscount: false, itemEntities: getChunkEntities(it) });
+              injected.push(it.id);
+            }
+          } catch (e) { /* ignore per-item */ }
+        }
+        if (injected.length > 0) {
+          try { console.log('[TRACE_COST_TABLE_INJECTION]', { injectedCount: injected.length, ids: injected.slice(0,10) }); } catch (e) {}
+        }
+      } catch (e) { /* ignore injection errors */ }
+    }
+    if ((queryEntities && queryEntities.program) || programRequested) {
+      // --- LOG: top-20 candidates by totalScore (pre-training aggregation)
+      try {
+        const sortedCandidates = candidates.slice().sort((a, b) => (b.totalScore || 0) - (a.totalScore || 0));
+        // Build a detailed top20 breakdown including component scores and
+        // score breakdown from getChunkScoreBreakdown for debugging.
+        const top20Detailed = sortedCandidates.slice(0, Math.min(20, sortedCandidates.length)).map((c, idx) => {
+          try {
+            const sem = (c && typeof c.semanticScore === 'number') ? c.semanticScore : (qEmb && Array.isArray(c.item && c.item.embedding) ? cosineSimilarity(qEmb, c.item.embedding) * 10 : 0);
+            const breakdown = (typeof getChunkScoreBreakdown === 'function') ? getChunkScoreBreakdown(c.item, question, (queryEntities && queryEntities.intent) || 'COST', sem, queryEntities) : {};
+            const text = String((c.item && (c.item.chunk || c.item.filename)) || '');
+            const feeSignalScoreVal = (/\b(biaya|rincian|dpp|pendaftaran|ukt|spp|rp|rupiah|gelombang)\b/i.test(text)) ? 140 : 0;
+            let tableBoostVal = 0;
+            try {
+              const tableKw = /\b(pendaftaran|dpp|perlengkapan|biaya\s+pendidikan|total\s+biaya\s+masuk|biaya\s+masuk|uang\s*pangkal|biaya\s*pendaftaran)\b/i;
+              const hasTableKw = tableKw.test(text);
+              const hasRp = /\brp\.?\b/i.test(text);
+              const hasBigNumber = /[0-9]{1,3}(?:\.[0-9]{3})+/.test(text) || /\b[0-9]{4,}\b/.test(text);
+              const lines = String(c.item && c.item.chunk || '').split(/\r?\n/).map(l => String(l || '').trim()).filter(Boolean);
+              let tableLikeRows = 0;
+              for (const l of lines) {
+                if (/(\brp\.?\s*[0-9]|[0-9]{1,3}(?:\.[0-9]{3})+)/i.test(l) && /[A-Za-z]{3,}/.test(l)) tableLikeRows += 1;
+              }
+              if (tableLikeRows >= 2) tableBoostVal = 160;
+              else if (hasTableKw && (hasRp || hasBigNumber)) tableBoostVal = 110;
+              else if (hasTableKw) tableBoostVal = 60;
+            } catch (e) { tableBoostVal = 0; }
+
+            // Compute a simple waveBoost diagnostic value (mirror production logic)
+            let waveBoostVal = 0;
+            try {
+              if (requestedWaveLabel) {
+                const norm = normalizeWaveLabel(text);
+                if (norm && String(norm).toUpperCase() === String(requestedWaveLabel).toUpperCase()) waveBoostVal += 120;
+                else if (new RegExp(`\\b${escapeRegex(String(requestedWaveLabel))}\\b`, 'i').test(text)) waveBoostVal += 80;
+                else if (/\bI\s*A\b/i.test(text) && /^1A$/i.test(String(requestedWaveLabel))) waveBoostVal += 80;
+              }
+            } catch (e) {}
+
+            return {
+              rank: idx + 1,
+              id: c.item && c.item.id,
+              trainingId: c.item && c.item.trainingId,
+              filename: c.item && c.item.filename,
+              totalScore: c.totalScore,
+              exactMatchScore: c.exactMatchScore || 0,
+              keywordScore: c.keywordScore || 0,
+              semanticScore: c.semanticScore || 0,
+              feeSignalScore: c.feeSignalScore || feeSignalScoreVal,
+              tableBoost: c.tableBoost || tableBoostVal,
+              waveBoost: c.waveBoost || waveBoostVal,
+              breakdown: breakdown || {},
+              meta: c.meta || null,
+              chunkPreview: String(c.item && c.item.chunk || '').substring(0, 240)
+            };
+          } catch (e) {
+            return { rank: idx + 1, id: c && c.item && c.item.id || null, err: e && e.message };
+          }
+        });
+
+        console.log('[TRACE_TOP20_CANDIDATES_RAW]', { totalCandidates: candidates.length, top20Detailed });
+
+        const targetIdx = sortedCandidates.findIndex(c => c.item && String(c.item.id) === '7f6efb1c-4559-438e-857b-22537be53952');
+        if (targetIdx >= 0) {
+          const tc = sortedCandidates[targetIdx];
+          console.log('[TRACE_TARGET_CHUNK_IN_CANDIDATES]', { id: tc.item.id, rank: targetIdx + 1, trainingId: tc.item.trainingId, filename: tc.item.filename, score: tc.totalScore, meta: tc.meta });
+        } else {
+          const rej = rejectedCandidateReasons.find(r => r.itemId === '7f6efb1c-4559-438e-857b-22537be53952');
+          try { console.log('[TRACE_TARGET_CHUNK_MISSING_FROM_CANDIDATES]', { id: '7f6efb1c-4559-438e-857b-22537be53952', rejectedReason: rej || null }); } catch (e) {}
+        }
+      } catch (e) {}
+      const requestedProgram = normalizeProgramIdentifier(queryEntities && queryEntities.program ? queryEntities.program : programRequested);
+      const trainingScores = new Map();
+      for (const cand of candidates) {
+        const tid = cand.item && cand.item.trainingId ? String(cand.item.trainingId) : null;
+        if (!tid) continue;
+        if (!trainingScores.has(tid)) {
+          trainingScores.set(tid, { totalScore: 0, maxScore: 0, hasProgramMatch: false });
+        }
+        const entry = trainingScores.get(tid);
+        entry.totalScore += cand.totalScore;
+        entry.maxScore = Math.max(entry.maxScore, cand.totalScore || 0);
+        if (programMatchesChunk(requestedProgram, cand.item)) {
+          entry.hasProgramMatch = true;
+        }
+      }
+
+      const trainingEntries = Array.from(trainingScores.entries());
+      if (trainingEntries.length > 0) {
+        trainingEntries.sort((a, b) => {
+          const [aTid, aMeta] = a;
+          const [bTid, bMeta] = b;
+          if (aMeta.hasProgramMatch !== bMeta.hasProgramMatch) return (aMeta.hasProgramMatch ? -1 : 1);
+          if (bMeta.maxScore !== aMeta.maxScore) return bMeta.maxScore - aMeta.maxScore;
+          return bMeta.totalScore - aMeta.totalScore;
+        });
+        selectedTrainingId = trainingEntries[0][0];
+      }
+
+      if (selectedTrainingId) {
+        // By default restrict to the selected trainingId to avoid cross-training answers
+        // However, when the query mentions a specific wave/gelombang, preserve calendar
+        // / schedule chunks from other trainingIds that contain explicit wave labels
+        // (e.g., "I A", "I B", "II A", or similar) so we can normalize labels
+        // like "I A" -> "Gelombang I".
+        // Keep any previously-computed allowedTrainingIds (from programRequested)
+        // and ensure the selectedTrainingId is included. This avoids shadowing
+        // the outer `allowedTrainingIds` and losing calendar-injected trainingIds.
+        allowedTrainingIds = new Set([String(selectedTrainingId), ...(allowedTrainingIds ? Array.from(allowedTrainingIds) : [])]);
+        const waveMention = (queryEntities && queryEntities.wave) || /\bgelombang\b/i.test(String(question || ''));
+        if (waveMention) {
+          try {
+            const fullIndex = loadIndex && typeof loadIndex === 'function' ? loadIndex() : (Array.isArray(indexForQuery) ? indexForQuery : []);
+            try { console.log('[TRACE_WAVE_SCAN_START]', { waveMention: !!waveMention, selectedTrainingId: selectedTrainingId || null, fullIndexCount: Array.isArray(fullIndex) ? fullIndex.length : 0 }); } catch (e) {}
+            for (const it of Array.isArray(fullIndex) ? fullIndex : []) {
+              try {
+                if (!it || !it.id || !it.trainingId) continue;
+                const text = String(it.chunk || '') + ' ' + (it.filename || '');
+                // Quick heuristic log for calendar-like lines to debug OCR/formatting differences
+                if (/\bGEL\b|\bGELOMBANG\b|\bGEL\s*[IVX0-9]/i.test(text) || /\bIA\b|\bIB\b|\bIC\b|\bIIA\b/i.test(text)) {
+                  try { console.log('[TRACE_WAVE_SCAN_MATCH_CAND]', { id: it.id, trainingId: it.trainingId, preview: String(it.chunk || '').substring(0,120) }); } catch (e) {}
+                }
+                const norm = (typeof normalizeWaveLabel === 'function') ? normalizeWaveLabel(text) : null;
+                const hasWaveToken = norm !== null || /\b(?:I|II|III|IV|V|VI)\s*[A-C]\b/i.test(text) || /\bgelombang\s*(?:I|II|III|IV|[1-9])\b/i.test(text);
+                if (hasWaveToken) {
+                  const addedTid = String(it.trainingId);
+                  allowedTrainingIds.add(addedTid);
+                  try { console.log('[TRACE_CALENDAR_CANDIDATE_FOUND]', { chunkId: it.id, trainingId: addedTid, filename: it.filename, preview: String(it.chunk || '').substring(0,120), norm }); } catch (e) {}
+                  // If the calendar chunk wasn't part of candidates, inject it so provenance
+                  // and mapping are available downstream.
+                  if (!candidates.find(c => c.item && c.item.id === it.id)) {
+                    const itemEntities = getChunkEntities(it);
+                    const keywordScore = getChunkKeywordScore(it.chunk || '', question) * 10;
+                    const semanticScore = qEmb && Array.isArray(it.embedding) ? cosineSimilarity(qEmb, it.embedding) * 5 : 0;
+                    const totalScore = 50 + Math.max(0, keywordScore) + Math.max(0, semanticScore);
+                    candidates.push({ item: it, totalScore, exactMatchScore: 0, keywordScore, semanticScore, meta: { calendarInjected: true }, isGlobalDiscount: false, itemEntities });
+                    try { console.log('[TRACE_CALENDAR_INJECTED]', { chunkId: it.id, trainingId: addedTid, filename: it.filename }); } catch (e) {}
+                  }
+                }
+              } catch (e) { /* ignore per-item errors */ }
+            }
+          } catch (e) { /* ignore */ }
+        }
+
+        // Filter candidates to allowed training ids but keep detailed top-20 log for auditing
+        try {
+          const top20 = candidates.slice(0, Math.min(20, candidates.length)).map((c, idx) => ({ rank: idx+1, id: c.item && c.item.id, trainingId: c.item && c.item.trainingId, filename: c.item && c.item.filename, totalScore: c.totalScore, meta: c.meta }));
+          console.log('[TRACE_TOP20_CANDIDATES_BEFORE_FILTER]', { count: candidates.length, top20 });
+        } catch (e) {}
+        // Preserve calendar-injected chunks even if their trainingId isn't
+        // in the allowedTrainingIds set so wave-labeled schedule chunks
+        // survive training-level filtering.
+        candidates = candidates.filter(c => {
+          try {
+            const tid = c && c.item && c.item.trainingId ? String(c.item.trainingId) : null;
+            const isAllowed = tid && allowedTrainingIds && allowedTrainingIds.has(tid);
+            const isCalendarInjected = c && c.meta && c.meta.calendarInjected;
+            return !!(isAllowed || isCalendarInjected);
+          } catch (e) { return false; }
+        });
+        try { console.log('[TRACE_COST_SELECTED_TRAINING_ID]', { requestedProgram, selectedTrainingId, keptCandidates: candidates.length, allowedTrainingIds: Array.from(allowedTrainingIds).slice(0,20) }); } catch (e) {}
+        try {
+          const target = candidates.find(c => c.item && String(c.item.id) === '7f6efb1c-4559-438e-857b-22537be53952');
+          console.log('[TRACE_TARGET_CHUNK_SCORE]', { id: '7f6efb1c-4559-438e-857b-22537be53952', found: !!target, score: target ? target.totalScore : null, meta: target ? target.meta : null });
+        } catch (e) {}
+      }
+      // If the trainingId filter removed fee-signal preselected items, re-add
+      // any preselected fee-signal candidates that validate as trusted so they
+      // can contribute to a deterministic answer.
+      try {
+        const preselected = (Array.isArray(indexForQuery) ? indexForQuery : []).filter(it => {
+          if (!it) return false;
+          const text = String(it.chunk || '') + ' ' + (it.filename || '');
+          const hasFeeSignal = /\b(biaya|rincian|dpp|pendaftaran|ukt|spp|rp|rupiah|gelombang)\b/i.test(text);
+          const hasScheduleSignal = /\b(kalender|jadwal|tanggal|pendaftaran)\b/i.test(text) || (typeof normalizeWaveLabel === 'function' && normalizeWaveLabel(text) !== null);
+          return hasFeeSignal || hasScheduleSignal;
+        });
+        for (const it of preselected) {
+          if (!it || !it.id) continue;
+          if (candidates.find(c => c.item && c.item.id === it.id)) continue;
+          try {
+            const trust = validateSourceTrust(it);
+            if (trust && trust.trusted) {
+              const itemEntities = getChunkEntities(it);
+              const keywordScore = getChunkKeywordScore(it.chunk || '', question) * 10;
+              const semanticScore = qEmb && Array.isArray(it.embedding) ? cosineSimilarity(qEmb, it.embedding) * 5 : 0;
+              const totalScore = 10 + Math.max(0, keywordScore) + Math.max(0, semanticScore);
+              candidates.push({ item: it, totalScore, exactMatchScore: 1, keywordScore, semanticScore, meta: { reinstatedPreselect: true }, isGlobalDiscount: false, itemEntities });
+            }
+          } catch (e) {}
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+
+  // TrainingId-level program affinity: compute which programs appear in each trainingId
+  // and apply a penalty to candidates coming from files that do not contain the
+  // requested program (unless global discount). This prevents fee tables from
+  // other programs dominating when they contain many fee chunks.
+  try {
+    if (queryEntities && queryEntities.program && candidates.length) {
+      const trainingPrograms = new Map();
+      for (const it of Array.isArray(indexForQuery) ? indexForQuery : []) {
+        if (!it || !it.trainingId) continue;
+        const tid = String(it.trainingId);
+        const ent = getChunkEntities(it) || {};
+        const prog = ent.program || null;
+        if (!trainingPrograms.has(tid)) trainingPrograms.set(tid, new Set());
+        if (prog) trainingPrograms.get(tid).add(prog);
+        // also inspect filename/source for program aliases
+        const aliases = inferChunkProgramAliases(it);
+        for (const a of aliases) trainingPrograms.get(tid).add(a);
+      }
+
+      for (const cand of candidates) {
+        try {
+          const tid = cand.item && cand.item.trainingId ? String(cand.item.trainingId) : null;
+          if (!tid) continue;
+          const seen = trainingPrograms.get(tid);
+          if (seen && seen.size > 0 && !seen.has(queryEntities.program) && !cand.isGlobalDiscount) {
+            // Penalize heavily so these files don't win over exact-program files
+            cand.totalScore -= 50;
+            cand.programAffinityPenalty = true;
+          } else if (seen && seen.has(queryEntities.program)) {
+            // small boost for files that contain program
+            cand.totalScore += 20;
+            cand.programAffinityBoost = true;
+          }
+        } catch (e) {}
+      }
+    }
+  } catch (e) {}
+
+  // === TRACE #2: All Index Items Examined ===
+  try {
+    console.log('[TRACE_COST_INPUT_2_INDEX_SCAN]', {
+      totalItemsScanned: allItemsForDebug.length,
+      items: allItemsForDebug.slice(0, 10)
+    });
+  } catch (e) {}
+
+  // === TRACE #3: Matching Results ===
+  try {
+    console.log('[TRACE_COST_MATCH_3_CANDIDATES]', {
+      question,
+      queryEntities,
+      exactCandidateCount: candidates.length,
+      exactCandidates: candidates.slice(0, 5).map(c => ({
+        id: c.item && c.item.id ? c.item.id : null,
+        filename: c.item && c.item.filename ? c.item.filename : null,
+        updatedAt: c.item && c.item.updatedAt ? c.item.updatedAt : null,
+        program: c.itemEntities && c.itemEntities.program ? c.itemEntities.program : null,
+        wave: c.itemEntities && c.itemEntities.wave ? c.itemEntities.wave : null,
+        waveGroup: c.itemEntities && c.itemEntities.waveGroup ? c.itemEntities.waveGroup : null,
+        academicYear: c.itemEntities && c.itemEntities.academicYear ? c.itemEntities.academicYear : null,
+        totalScore: c.totalScore,
+        exactMatchScore: c.exactMatchScore,
+        keywordScore: c.keywordScore,
+        semanticScore: c.semanticScore,
+        isGlobalDiscount: c.isGlobalDiscount,
+        matchMeta: c.meta
+      })),
+      candidateRejectionCount: rejectedCandidateReasons.length
+    });
+  } catch (e) {}
+  try {
+    console.log('[TRACE_COST_MATCH_3_ALL_CANDIDATES]', {
+      question,
+      queryEntities,
+      allCandidates: candidates.slice(0, Math.min(30, candidates.length)).map(c => ({
+        id: c.item && c.item.id ? c.item.id : null,
+        filename: c.item && c.item.filename ? c.item.filename : null,
+        program: c.itemEntities && c.itemEntities.program ? c.itemEntities.program : null,
+        wave: c.itemEntities && c.itemEntities.wave ? c.itemEntities.wave : null,
+        waveGroup: c.itemEntities && c.itemEntities.waveGroup ? c.itemEntities.waveGroup : null,
+        academicYear: c.itemEntities && c.itemEntities.academicYear ? c.itemEntities.academicYear : null,
+        totalScore: c.totalScore,
+        exactMatchScore: c.exactMatchScore,
+        keywordScore: c.keywordScore,
+        semanticScore: c.semanticScore,
+        isGlobalDiscount: c.isGlobalDiscount,
+        matchMeta: c.meta
+      }))
+    });
+  } catch (e) {}
+  try {
+    console.log('[TRACE_COST_MATCH_3_REJECTED]', {
+      question,
+      queryEntities,
+      rejectedCandidateCount: rejectedCandidateReasons.length,
+      rejectedCandidateReasons: rejectedCandidateReasons.slice(0, 30)
+    });
+  } catch (e) {}
+
+  // === TRACE #3B: Best Exact Candidate Detail ===
+  try {
+    if (candidates.length) {
+      const bestExact = candidates.slice().sort((a,b) => (b.exactMatchScore||0) - (a.exactMatchScore||0))[0];
+      console.log('[TRACE_COST_BEST_EXACT_CANDIDATE]', {
+        id: bestExact.item && bestExact.item.id ? bestExact.item.id : null,
+        filename: bestExact.item && bestExact.item.filename ? bestExact.item.filename : null,
+        exactMatchScore: bestExact.exactMatchScore,
+        matchMeta: bestExact.meta,
+        itemEntities: bestExact.itemEntities,
+        chunkPreview: String(bestExact.item && bestExact.item.chunk).substring(0,120)
+      });
+    } else {
+      console.log('[TRACE_COST_BEST_EXACT_CANDIDATE]', { msg: 'no exact candidates' });
+    }
+  } catch (e) {}
+
+  if (!candidates.length && !AUDIT_DISABLE_COST_FALLBACK) {
     const fallbackChunks = [];
     for (const item of Array.isArray(indexForQuery) ? indexForQuery : []) {
       if (!item || typeof item !== 'object') continue;
       const itemEntities = getChunkEntities(item);
-      if (queryEntities.program && itemEntities.program && queryEntities.program !== itemEntities.program) continue;
+      if (isExactEntityMismatch(queryEntities, itemEntities, item.chunk, item)) continue;
       const chunkText = String(item.chunk || '');
       if (!/\b(biaya|dpp|ukt|spp|pendaftaran|potongan|diskon|uang\s+kuliah|uang\s+pendaftaran)\b/i.test(chunkText)) continue;
       const keywordScore = getChunkKeywordScore(chunkText, question) * 20;
@@ -3935,6 +7221,12 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
     }
 
     if (fallbackChunks.length) {
+      try {
+        console.log('[TRACE_COST_FALLBACK_CHUNKS]', {
+          count: fallbackChunks.length,
+          top: fallbackChunks.slice(0,5).map(c => ({ id: c.item && c.item.id ? c.item.id : null, filename: c.item && c.item.filename ? c.item.filename : null, totalScore: c.totalScore, chunkPreview: String(c.item && c.item.chunk).substring(0,120) }))
+        });
+      } catch (e) {}
       fallbackChunks.sort((a, b) => b.totalScore - a.totalScore);
       const topChunks = fallbackChunks.slice(0, Math.min(topK || 3, fallbackChunks.length)).map(c => c.item);
       // Before rejecting, try the deterministic backup parser for enrollment discounts.
@@ -3987,6 +7279,25 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
       };
     }
 
+    // No exact matches and no fallback chunks available. Try backup enrollment discount parsing
+    // before rejecting so wave-based biaya pendaftaran questions can still resolve from official backup data.
+    try {
+      const backupStructured = tryStructuredEnrollmentDiscountAnswer(question, null);
+      if (backupStructured && backupStructured.answer) {
+        return {
+          success: true,
+          answer: backupStructured.answer,
+          source: backupStructured.source || 'rag-fee-structured',
+          contexts: Array.isArray(backupStructured.contexts) ? backupStructured.contexts : [],
+          confidenceScore: 0,
+          confidenceTier: 'HIGH',
+          debug: { entity: queryEntities, reason: 'used_backup_fallback_no_index' }
+        };
+      }
+    } catch (e) {
+      // ignore backup helper failures and continue to reject
+    }
+
     return {
       success: true,
       answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia. Data tidak ditemukan pada dokumen resmi untuk kombinasi entitas yang diminta.',
@@ -3999,25 +7310,245 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
   }
 
   candidates.sort((a, b) => b.totalScore - a.totalScore);
+  try {
+    console.log('[TRACE_COST_TOP10_CANDIDATES]', {
+      question,
+      queryEntities,
+      top10: candidates.slice(0, 10).map((c, idx) => ({
+        rank: idx + 1,
+        id: c.item && c.item.id ? c.item.id : null,
+        filename: c.item && c.item.filename ? c.item.filename : null,
+        program: c.itemEntities && c.itemEntities.program ? c.itemEntities.program : null,
+        wave: c.itemEntities && c.itemEntities.wave ? c.itemEntities.wave : null,
+        totalScore: c.totalScore,
+        exactMatchScore: c.exactMatchScore,
+        keywordScore: c.keywordScore,
+        semanticScore: c.semanticScore,
+        isGlobalDiscount: !!c.isGlobalDiscount,
+        meta: c.meta || null,
+        chunkPreview: String(c.item && c.item.chunk).substring(0, 200)
+      }))
+    });
+  } catch (e) {}
   const topChunks = candidates.slice(0, Math.min(topK || 3, candidates.length)).map(c => c.item);
   for (const candidate of candidates) {
     if (candidate.isGlobalDiscount && !topChunks.includes(candidate.item)) {
       topChunks.push(candidate.item);
     }
   }
+  const extraTrustedFeeSignalCandidates = candidates
+    .filter(c => !topChunks.includes(c.item) && !c.isGlobalDiscount && c.meta && (c.meta.preselectedFeeSignal || c.meta.reinstatedPreselect))
+    .sort((a,b) => b.totalScore - a.totalScore)
+    .slice(0, 3);
+  if (extraTrustedFeeSignalCandidates.length > 0) {
+    for (const extra of extraTrustedFeeSignalCandidates) {
+      if (!topChunks.includes(extra.item)) topChunks.push(extra.item);
+    }
+    try {
+      console.log('[TRACE_COST_INCLUDE_EXTRA_FEE_SIGNAL_CANDIDATES]', {
+        addedCount: extraTrustedFeeSignalCandidates.length,
+        addedCandidateIds: extraTrustedFeeSignalCandidates.map(c => c.item && c.item.id ? c.item.id : null),
+        reason: 'include_high_priority_fee_signal_candidates_beyond_topK'
+      });
+    } catch (e) {}
+  }
+
+  // Ensure calendar/schedule chunks injected for a requested wave are preserved
+  // in the final topChunks so downstream parsing can normalize wave labels.
+  try {
+    if (requestedWaveLabel) {
+      const addedCalendar = [];
+      for (const c of candidates) {
+        try {
+          if (!c || !c.meta || !c.meta.calendarInjected) continue;
+          if (!c.item || !c.item.id) continue;
+          if (topChunks.find(t => t && t.id === c.item.id)) continue;
+          const text = String(c.item.chunk || '') + ' ' + (c.item.filename || '');
+          const norm = (typeof normalizeWaveLabel === 'function') ? normalizeWaveLabel(text) : null;
+          const exactMatch = norm && String(norm).toUpperCase() === String(requestedWaveLabel).toUpperCase();
+          const fuzzyMatch = new RegExp(`\\b${escapeRegex(String(requestedWaveLabel))}\\b`, 'i').test(text);
+          if (exactMatch || fuzzyMatch) {
+            topChunks.push(c.item);
+            addedCalendar.push(c.item.id);
+          }
+        } catch (e) { /* ignore per-item errors */ }
+      }
+      if (addedCalendar.length > 0) {
+        try { console.log('[TRACE_COST_INCLUDE_CALENDAR_INJECTED]', { addedCount: addedCalendar.length, addedIds: addedCalendar.slice(0,20) }); } catch (e) {}
+      }
+    }
+  } catch (e) {}
+
+  // === TRACE #3.5: Expand chunks from same trainingId (FIX for incomplete fee table retrieval) ===
+  try {
+    const trainingIdSet = new Set(topChunks.map(c => c && c.trainingId ? String(c.trainingId) : null).filter(Boolean));
+    console.log('[TRACE_COST_SELECT_3_5_EXPAND_SAME_FILE]', {
+      topChunksCount: topChunks.length,
+      uniqueTrainingIds: Array.from(trainingIdSet),
+      reason: 'expand_to_include_all_chunks_from_same_file_for_fee_table_completeness'
+    });
+  } catch (e) {}
+
+  // If we have cost-related candidates from specific trainingIds, include ALL fee-related chunks from those files.
+  // This ensures fee table chunks (which might not match exact entities) are included alongside discount chunks.
+  if (!AUDIT_DISABLE_COST_EXPAND_TOPCHUNKS && topChunks.length > 0) {
+    const trainingIdSet = new Set(topChunks.map(c => c && c.trainingId ? String(c.trainingId) : null).filter(Boolean));
+    if (trainingIdSet.size > 0) {
+      // Load full index to get ALL chunks from matching trainingIds (not just filtered indexForQuery)
+      const fullIndex = loadIndex();
+      const expandedChunks = [];
+      const seenIds = new Set(topChunks.map(c => c.id));
+      
+      for (const item of Array.isArray(fullIndex) ? fullIndex : []) {
+        if (!item || !item.trainingId) continue;
+        if (!trainingIdSet.has(String(item.trainingId))) continue;
+        if (seenIds.has(item.id)) continue;  // already included
+        
+        // Include chunks that look like they have fee/cost data
+        const chunkText = String(item.chunk || '').toLowerCase();
+        const hasFeeSignal = 
+          /\b(biaya|rincian|no\s*jenis|pendaftaran|dpp|ukt|spp|rupiah|rp|potongan|diskon|gelombang|beasiswa|semester|almamater|kaos|tas|jas|pengalaman\s+industri)\b/.test(chunkText);
+        
+        if (hasFeeSignal) {
+          expandedChunks.push(item);
+          seenIds.add(item.id);
+        }
+      }
+      
+      if (expandedChunks.length > 0) {
+        topChunks.push(...expandedChunks);
+        try {
+          console.log('[TRACE_COST_SELECT_3_5_EXPANDED]', {
+            addedChunks: expandedChunks.length,
+            newTopChunksCount: topChunks.length,
+            expandedChunkIds: expandedChunks.map(c => c.id).slice(0, 5)
+          });
+        } catch (e) {}
+      }
+    }
+  }
+
+  // === TRACE #4: Top Chunks Selected (Cost + Discount) ===
+  try {
+    console.log('[TRACE_COST_SELECT_4_TOP_CHUNKS]', {
+      selectedCount: topChunks.length,
+      topChunks: topChunks.map(c => ({
+        id: c.id,
+        trainingId: c.trainingId || null,
+        filename: c.filename,
+        sourceFile: c.sourceFile || null,
+        chunkType: tagChunkType(c.chunk),
+        programName: c.programName || getChunkEntities(c).program || null,
+        wave: getChunkEntities(c).wave || null,
+        updatedAt: c.updatedAt,
+        source: c.source,
+        category: c.category,
+        chunkPreview: String(c.chunk || '').substring(0, 100),
+        entities: getChunkEntities(c)
+      }))
+    });
+  } catch (e) {}
+
   const feeStruct = parseFeeStructure(topChunks, queryEntities);
+
+  // Backfill: if combined parsing missed a registrationFee, attempt per-chunk
+  // parsing and promote the first per-chunk result that contains a
+  // non-null/non-zero registrationFee. This helps when the aggregated
+  // parser fails but individual chunks contain clear table rows.
+  if (!AUDIT_DISABLE_COST_BACKFILL) {
+    try {
+      if (feeStruct && (!feeStruct.registrationFee || feeStruct.registrationFee === 'Rp 0')) {
+        for (const ch of Array.isArray(topChunks) ? topChunks : []) {
+          try {
+            const parsedPreview = parseFeeStructureFromChunk(ch, queryEntities);
+            if (parsedPreview && parsedPreview.registrationFee && parsedPreview.registrationFee !== 'Rp 0') {
+              feeStruct.registrationFee = parsedPreview.registrationFee;
+              // ensure the chunk is recorded as a source chunk
+              feeStruct.sourceChunks = feeStruct.sourceChunks || [];
+              if (!feeStruct.sourceChunks.find(s => s && s.id === ch.id)) {
+                feeStruct.sourceChunks.unshift(ch);
+              }
+              try { console.log('[TRACE_COST_BACKFILL_REGISTRATION]', { selectedChunkId: ch.id, registrationFee: parsedPreview.registrationFee }); } catch (e) {}
+              break;
+            }
+          } catch (e) { /* ignore per-chunk parse errors */ }
+        }
+      }
+    } catch (e) { /* ignore backfill errors */ }
+  }
+
+  // === TRACE #5: Fee Structure Parsed ===
+  try {
+    console.log('[TRACE_COST_PARSE_5_FEE_STRUCT]', {
+      feeStructExists: !!feeStruct,
+      feeStruct: feeStruct ? {
+        registrationFee: feeStruct.registrationFee,
+        dppFee: feeStruct.dppFee,
+        dppDiscountAmount: feeStruct.dppDiscountAmount,
+        registrationDiscountAmount: feeStruct.registrationDiscountAmount,
+        semester: feeStruct.semester,
+        totalAwalMasuk: feeStruct.totalAwalMasuk,
+        academicYear: feeStruct.academicYear,
+        wave: feeStruct.wave,
+        waveGroup: feeStruct.waveGroup,
+        program: feeStruct.program,
+        sourceChunksCount: feeStruct.sourceChunks ? feeStruct.sourceChunks.length : 0,
+        sourceChunks: feeStruct.sourceChunks ? feeStruct.sourceChunks.map(s => ({
+          id: s.id,
+          filename: s.filename,
+          updatedAt: s.updatedAt,
+          chunkPreview: String(s.chunk || '').substring(0, 100)
+        })) : []
+      } : null,
+      queryEntitiesRequested: queryEntities
+    });
+  } catch (e) {}
+
+  // === AUDIT: Expose baseCandidates/parsedCandidates/fieldSources/raw matches ===
+  try {
+    // baseCandidates and parsedCandidates live inside parseFeeStructure; reconstruct small audit views
+    // We can call parseFeeStructure with the topChunks earlier to obtain parsed candidates but avoid rerunning heavy parsing here.
+    // Instead, log what we have in `feeStruct` and `topChunks` plus per-chunk parsed preview via parseFeeStructureFromChunk.
+    const perChunkParsePreviews = (topChunks || []).map((ch) => {
+      try {
+        const parsedPreview = parseFeeStructureFromChunk(ch, queryEntities);
+        return {
+          id: ch.id,
+          filename: ch.filename,
+          program: parsedPreview ? parsedPreview.program : null,
+          registrationFee: parsedPreview ? parsedPreview.registrationFee : null,
+          dpp: parsedPreview ? parsedPreview.dpp : null,
+          registrationFeeRaw: parsedPreview ? parsedPreview.registrationFeeRaw : null,
+          dppRaw: parsedPreview ? parsedPreview.dppRaw : null,
+          dppDiscountRaw: parsedPreview ? parsedPreview.dppDiscountRaw : null,
+          registrationDiscountRaw: parsedPreview ? parsedPreview.registrationDiscountRaw : null,
+          moneyCandidatesCount: parsedPreview ? (Array.isArray(parsedPreview.moneyCandidates) ? parsedPreview.moneyCandidates.length : 0) : 0,
+          chunkPreview: String(ch.chunk || '').substring(0, 240)
+        };
+      } catch (e) {
+        return { id: ch.id, filename: ch.filename, error: e && e.message };
+      }
+    });
+    console.log('[AUDIT_PARSE_PREVIEWS]', { count: perChunkParsePreviews.length, perChunkParsePreviews });
+  } catch (e) {}
+
   // Require trusted sources for deterministic fee answers. If none of the
   // source chunks pass the source-trust validator, reject to avoid mixing
   // low-quality OCR or unofficial documents into a deterministic reply.
   try {
     const sources = Array.isArray(feeStruct && feeStruct.sourceChunks) ? feeStruct.sourceChunks : topChunks;
-    const anyTrusted = (Array.isArray(sources) ? sources : []).some(s => {
+    const trustResults = (Array.isArray(sources) ? sources : []).map(s => {
       try {
-        return validateSourceTrust(s).trusted;
+        const v = validateSourceTrust(s);
+        return Object.assign({ chunkId: s && s.id ? s.id : null }, v);
       } catch (e) {
-        return false;
+        return { chunkId: s && s.id ? s.id : null, score: 0, trusted: false, err: String(e && e.message ? e.message : e) };
       }
     });
+    try {
+      console.log('[TRACE_COST_SOURCE_TRUST_RESULTS]', { trustResults });
+    } catch (e) {}
+    const anyTrusted = trustResults.some(tr => tr && tr.trusted);
     if (!anyTrusted) {
       return {
         success: true,
@@ -4042,6 +7573,102 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
     };
   }
   if (!feeStruct) {
+    // Fallback option B: if parser failed but there exists a trusted chunk that
+    // contains a registrationDiscount value, build a structured answer from it.
+    try {
+      for (const chunkItem of Array.isArray(topChunks) ? topChunks : []) {
+        try {
+          const trust = validateSourceTrust(chunkItem);
+          if (!trust || !trust.trusted) continue;
+          const regDiscount = extractRegistrationDiscountFromChunk(chunkItem, queryEntities);
+          if (!regDiscount) continue;
+
+          // Try to enrich programName and academicYear from other chunks in the same training
+          let enrichedProgramName = chunkItem.programName || getChunkEntities(chunkItem).program || null;
+          let enrichedAcademicYear = chunkItem.academicYear || getChunkEntities(chunkItem).academicYear || null;
+          try {
+            if ((!enrichedProgramName || !enrichedAcademicYear) && Array.isArray(indexForQuery)) {
+              for (const cand of indexForQuery) {
+                if (!cand || !cand.trainingId) continue;
+                if (String(cand.trainingId) !== String(chunkItem.trainingId)) continue;
+                if (!enrichedProgramName && cand.programName) enrichedProgramName = cand.programName;
+                if (!enrichedProgramName) {
+                  const ent = getChunkEntities(cand);
+                  if (ent && ent.program) enrichedProgramName = ent.program;
+                }
+                if (!enrichedAcademicYear && (cand.academicYear || (cand.chunk && extractChunkEntities(cand.chunk).academicYear))) {
+                  enrichedAcademicYear = cand.academicYear || extractChunkEntities(cand.chunk).academicYear;
+                }
+                if (enrichedProgramName && enrichedAcademicYear) break;
+              }
+            }
+          } catch (e) {}
+
+          const fallbackFeeStruct = {
+            program: getChunkEntities(chunkItem).program || null,
+            programName: enrichedProgramName || chunkItem.programName || null,
+            wave: queryEntities.wave || getChunkEntities(chunkItem).wave || null,
+            waveGroup: normalizeWaveGroup(queryEntities.wave || getChunkEntities(chunkItem).wave),
+            academicYear: enrichedAcademicYear || getChunkEntities(chunkItem).academicYear || null,
+            partner: getChunkEntities(chunkItem).partner || null,
+            campus: getChunkEntities(chunkItem).campus || null,
+            sourceFile: chunkItem.sourceFile || chunkItem.filename || null,
+            updatedAt: chunkItem.updatedAt || chunkItem.createdAt || null,
+            registrationFee: null,
+            dpp: null,
+            dppDiscount: null,
+            registrationDiscount: regDiscount,
+            ukt: null,
+            scholarship: null,
+            isGlobalDiscount: false,
+            rawChunk: String(chunkItem.chunk || ''),
+            sourceChunks: [chunkItem],
+            sourceChunk: chunkItem
+          };
+
+          const answer = buildDeterministicFeeAnswer(fallbackFeeStruct, queryEntities);
+          if (!answer) continue;
+
+          // Determine confidence tier promotion conditions
+          let confTier = 'MEDIUM';
+          const haveFilename = !!(chunkItem.filename || chunkItem.sourceFile);
+          const haveTrainingId = !!chunkItem.trainingId;
+          if (trust && trust.trusted && trust.score >= 90 && haveFilename && haveTrainingId) {
+            confTier = 'HIGH';
+          }
+
+          try {
+            console.log('FINAL_FEE_RESPONSE', {
+              type: 'fallback_discount',
+              answer: answer && String(answer).substring(0, 800),
+              source: 'rag-fee-structured-fallback-discount',
+              contexts: [chunkItem && (chunkItem.filename || chunkItem.sourceFile || chunkItem.id)],
+              parsedDiscount: regDiscount
+            });
+          } catch (e) {}
+
+          return {
+            success: true,
+            answer,
+            source: 'rag-fee-structured-fallback-discount',
+            contexts: [chunkItem],
+            confidenceScore: candidates[0] ? candidates[0].totalScore : 0,
+            confidenceTier: confTier,
+            debug: { entity: queryEntities, reason: 'used_discount_only_fallback', parsedDiscount: regDiscount },
+            trustScore: trust && typeof trust.score === 'number' ? trust.score : null,
+            filename: chunkItem.filename || null,
+            sourceFile: chunkItem.sourceFile || chunkItem.filename || null,
+            trainingId: chunkItem.trainingId || null,
+            chunkContext: String(chunkItem.chunk || '').substring(0, 400)
+          };
+        } catch (e) {
+          // ignore per-chunk errors and continue
+        }
+      }
+    } catch (e) {
+      // ignore fallback errors and fall through to reject
+    }
+
     return {
       success: true,
       answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
@@ -4055,6 +7682,15 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
 
   const answer = buildDeterministicFeeAnswer(feeStruct, queryEntities);
   if (!answer) {
+    try {
+      console.log('FINAL_FEE_RESPONSE', {
+        type: 'build_answer_failed',
+        answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
+        source: 'rag-answer-rejected',
+        contexts: feeStruct.sourceChunks || topChunks,
+        feeStructPreview: feeStruct && { program: feeStruct.program, wave: feeStruct.wave }
+      });
+    } catch (e) {}
     return {
       success: true,
       answer: 'Data biaya tidak dapat dipastikan dari dokumen resmi yang tersedia.',
@@ -4065,6 +7701,39 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
       debug: { entity: queryEntities, feeStruct, reason: 'build_answer_failed' }
     };
   }
+
+  try {
+    try {
+      console.log('SELECTED_FEE_RECORD', {
+        program: feeStruct.program,
+        wave: feeStruct.wave,
+        registrationFee: feeStruct.registrationFee,
+        dpp: feeStruct.dpp,
+        sourceChunks: Array.isArray(feeStruct.sourceChunks) ? feeStruct.sourceChunks.map(s => ({ id: s.id, filename: s.filename, chunkPreview: String(s.chunk || '').substring(0,200) })) : []
+      });
+    } catch (e) {}
+    try {
+      console.log('RAW_FEE_TEXT', { rawChunk: feeStruct.rawChunk || (feeStruct.sourceChunks && feeStruct.sourceChunks[0] && feeStruct.sourceChunks[0].chunk) || null });
+    } catch (e) {}
+    try {
+      console.log('PARSED_FEE_STRUCTURE', {
+        registrationFee: feeStruct.registrationFee,
+        registrationDiscount: feeStruct.registrationDiscount,
+        registrationTotal: feeStruct.registrationTotal,
+        dpp: feeStruct.dpp,
+        dppDiscount: feeStruct.dppDiscount,
+        subtotalAwalMasuk: feeStruct.subtotalAwalMasuk,
+        totalBiayaMasuk: feeStruct.totalBiayaMasuk
+      });
+    } catch (e) {}
+    console.log('FINAL_FEE_RESPONSE', {
+      type: 'structured',
+      answer: answer && String(answer).substring(0, 800),
+      source: 'rag-fee-structured',
+      contexts: feeStruct.sourceChunks ? feeStruct.sourceChunks.map(c => (c && (c.filename || c.id))) : topChunks.map(c => (c && (c.filename || c.id))),
+      feeStructPreview: { program: feeStruct.program, wave: feeStruct.wave, registrationFee: feeStruct.registrationFee, dpp: feeStruct.dpp }
+    });
+  } catch (e) {}
 
   return {
     success: true,
@@ -4172,19 +7841,68 @@ function filterRelevantChunks(question, scored, queryEntities = null) {
   const metadataPattern = /\b(kop\s+surat|tanda\s+tangan|nomor\s+surat|halaman|tanggal|alamat|telepon|fax|faximile|website|www\.|email:|dokumen)\b/i;
   const legalPattern = /\b(force\s+majeure|perjanjian|kontrak|pasal|ayat|klausul|pihak\s+pertama|pihak\s+kedua|hak\s+dan\s+kewajiban|penyelesaian\s+sengketa)\b/i;
   const categoryFilter = queryEntities && queryEntities.category ? String(queryEntities.category).toUpperCase() : null;
+  const academicIntent = queryEntities && queryEntities.academicIntent ? String(queryEntities.academicIntent).toUpperCase() : null;
   const requestedProgram = queryEntities && queryEntities.program ? String(queryEntities.program).toUpperCase() : null;
   const requestedProgramPatterns = {
     SI: /\b(?:si|sistem informasi)\b/i,
     TI: /\b(?:ti|teknologi informasi)\b/i,
     BD: /\b(?:bd|bisnis digital)\b/i,
-    SK: /\b(?:sk|sistem komputer)\b/i
+    SK: /\b(?:sk|sistem komputer)\b/i,
+    MI: /\b(?:mi|manajemen informatika|manajemen informasi)\b/i
   };
+
+  const programMentionPatterns = {
+    SI: /\b(?:si|sistem informasi)\b/i,
+    TI: /\b(?:ti|teknologi informasi)\b/i,
+    BD: /\b(?:bd|bisnis digital)\b/i,
+    SK: /\b(?:sk|sistem komputer)\b/i,
+    MI: /\b(?:mi|manajemen informatika|manajemen informasi)\b/i
+  };
+
+  const normalizeProgramMentions = (text) => {
+    const lower = String(text || '').toLowerCase();
+    return Object.entries(programMentionPatterns)
+      .filter(([, pattern]) => pattern.test(lower))
+      .map(([code]) => code);
+  };
+
+  const isGenericProgramOverviewChunk = (item) => {
+    const chunkText = String((item && item.item && item.item.chunk) || '').toLowerCase();
+    const fname = String((item && item.item && (item.item.filename || item.item.trainingId)) || '').toLowerCase();
+    const overviewPattern = /\b(?:penjelasan\s+semua\s+program\s+studi|semua\s+program\s+studi|semua\s+prodi|overview\s+prodi|overview\s+program|ringkasan\s+singkat\s+masing-?masing\s+prodi|program\s+studi\s+yang\s+tersedia)\b/i;
+    return overviewPattern.test(fname) || overviewPattern.test(chunkText);
+  };
+
+  // Build a quick rank map and document-level program evidence set so we can
+  // allow chunks that don't mention the program but belong to a document
+  // that does (common for table/row chunks split by OCR).
+  const rankMap = new Map();
+  for (let i = 0; i < scored.length; i++) {
+    try { rankMap.set(scored[i].item && scored[i].item.id, i + 1); } catch (e) {}
+  }
+
+  const docEvidenceSet = new Set();
+  if (requestedProgram) {
+    for (const s of scored) {
+      try {
+        const itemEntities = getChunkEntities(s.item) || {};
+        const itemProgram = itemEntities.program ? String(itemEntities.program).toUpperCase() : null;
+        const mentions = chunkHasRequestedProgram(s.item, requestedProgram);
+        const docKey = String((s.item && (s.item.trainingId || s.item.filename)) || '').toLowerCase();
+        if (itemProgram === requestedProgram || mentions) docEvidenceSet.add(docKey);
+      } catch (e) { /* ignore per-item */ }
+    }
+  }
 
   const filtered = scored.filter((s) => {
     const chunk = String((s.item && s.item.chunk) || '').trim();
     if (!chunk) return false;
+    if (s.item && (s.item.excludeFromSearch === true || Number(s.item.retrievalWeight) === 0)) return false;
     const lower = chunk.toLowerCase();
     if (metadataPattern.test(lower) || isHeaderFooterChunk(chunk)) return false;
+    const isAdmin = isAdminInternalChunk(chunk, s.item.filename);
+    if (intent === 'ACADEMIC_PROGRAM' && isAcademicProgramBlacklistChunk(chunk, s.item.filename, s.item.docCategory)) return false;
+    if (isAdmin && !costPattern.test(lower) && !programPattern.test(lower) && !schedulePattern.test(lower)) return false;
     // If the detected intent is not a cost question, deprioritize/remove fee-related chunks
     if (intent !== 'COST' && costPattern.test(lower)) return false;
     if (isLegalDominantChunk(chunk) && intent !== 'GENERAL') return false;
@@ -4192,19 +7910,42 @@ function filterRelevantChunks(question, scored, queryEntities = null) {
       if (!costPattern.test(lower) && !programPattern.test(lower) && !schedulePattern.test(lower)) return false;
     }
     if (intent === 'COST' && !costPattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
-    if (intent === 'PROGRAM' && !programPattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
+    if ((intent === 'PROGRAM' || intent === 'ACADEMIC_PROGRAM') && !programPattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
     if (intent === 'SCHEDULE' && !schedulePattern.test(lower) && s.item.chunkType !== 'GENERAL') return false;
-    if (categoryFilter && s.item.category && String(s.item.category).toUpperCase() !== categoryFilter) return false;
+    if (academicIntent && !chunkMatchesAcademicIntent(chunk, s.item, academicIntent, queryEntities)) return false;
+    // Do not hard reject based on explicit query category. Use category signals in scoring instead.
+    // if (categoryFilter && s.item.category && String(s.item.category).toUpperCase() !== categoryFilter) return false;
     if (queryEntities && queryEntities.pageNumber && s.item.pageNumber && Number(queryEntities.pageNumber) !== Number(s.item.pageNumber)) return false;
     if (requestedProgram) {
       const itemEntities = getChunkEntities(s.item);
       const itemProgram = itemEntities.program ? String(itemEntities.program).toUpperCase() : null;
-      const requestedProgramRegex = requestedProgramPatterns[requestedProgram];
-      const mentionsRequestedProgram = requestedProgramRegex ? requestedProgramRegex.test(lower) : false;
-      const programMatches = Array.from(new Set((lower.match(/\b(?:si|ti|bd|sk)\b/ig) || []).map((m) => String(m || '').toUpperCase())));
-      if (itemProgram && itemProgram !== requestedProgram) return false;
-      if (!itemProgram && !mentionsRequestedProgram) return false;
-      if (mentionsRequestedProgram && programMatches.length > 1 && !programMatches.every((p) => p === requestedProgram)) return false;
+      const mentionsRequestedProgram = requestedProgram ? chunkHasRequestedProgram(s.item, requestedProgram) : false;
+      const mentionedPrograms = Array.from(new Set(normalizeProgramMentions(lower)));
+      const rank = rankMap.get(s.item && s.item.id) || null;
+      const score = typeof s.compositeScore === 'number' ? s.compositeScore : (typeof s.score === 'number' ? s.score : null);
+      if (itemProgram && itemProgram !== requestedProgram) {
+        try { console.log('[TRACE_FILTER_REJECT]', { id: s.item && s.item.id, filename: s.item && s.item.filename, reason: 'itemProgram_mismatch', itemProgram, requestedProgram, rank, score }); } catch (e) {}
+        return false;
+      }
+      if (!itemProgram && !mentionsRequestedProgram) {
+        // Allow this chunk if another chunk in the same document (filename/trainingId)
+        // contains program evidence for the requested program. This addresses the
+        // common OCR splitting where a schedule line (Rp X jika registrasi) does
+        // not repeat the program name but belongs to the same file that does.
+        const docKey = String((s.item && (s.item.trainingId || s.item.filename)) || '').toLowerCase();
+        if (docEvidenceSet.has(docKey)) {
+          try { console.log('[TRACE_FILTER_ALLOW_DOC_MATCH]', { id: s.item && s.item.id, filename: s.item && s.item.filename, reason: 'doc_has_program_evidence', requestedProgram, rank, score }); } catch (e) {}
+          // allow through
+        } else {
+          try { console.log('[TRACE_FILTER_REJECT]', { id: s.item && s.item.id, filename: s.item && s.item.filename, reason: 'no_itemProgram_no_mentions', aliases: Array.from(inferChunkProgramAliases(s.item || {}) || []), requestedProgram, rank, score }); } catch (e) {}
+          return false;
+        }
+      }
+      if (mentionedPrograms.length > 1 && !mentionedPrograms.every((p) => p === requestedProgram)) return false;
+      if (isAdmin && !itemProgram && !mentionsRequestedProgram) {
+        try { console.log('[TRACE_FILTER_REJECT]', { id: s.item && s.item.id, filename: s.item && s.item.filename, reason: 'admin_internal_no_program', requestedProgram }); } catch (e) {}
+        return false;
+      }
     }
     const tokens = tokenizeForRelevanceGuard(question);
     if (tokens.length >= 3) {
@@ -4214,9 +7955,28 @@ function filterRelevantChunks(question, scored, queryEntities = null) {
     return true;
   });
 
+  if (requestedProgram) {
+    const specificProgramCandidates = filtered.filter((s) => {
+      const itemEntities = getChunkEntities(s.item);
+      const itemProgram = itemEntities.program ? String(itemEntities.program).toUpperCase() : null;
+      if (itemProgram === requestedProgram) return true;
+      const lower = String((s.item && s.item.chunk) || '').toLowerCase();
+      const mentionList = normalizeProgramMentions(lower);
+      return mentionList.includes(requestedProgram) && mentionList.length === 1 && !isGenericProgramOverviewChunk(s);
+    });
+
+    if (specificProgramCandidates.length > 0) {
+      const filteredWithoutOverview = filtered.filter((s) => !isGenericProgramOverviewChunk(s));
+      if (filteredWithoutOverview.length > 0) {
+        return filteredWithoutOverview;
+      }
+    }
+  }
+
   const nonLowConfidence = filtered.filter(s => !s.item.lowConfidence);
   if (nonLowConfidence.length > 0) return nonLowConfidence;
   if (filtered.length > 0) return filtered;
+  if (academicIntent) return [];
 
   return scored.filter((s) => {
     const chunk = String((s.item && s.item.chunk) || '').trim();
@@ -4224,6 +7984,180 @@ function filterRelevantChunks(question, scored, queryEntities = null) {
     const lower = chunk.toLowerCase();
     if (intent !== 'COST' && costPattern.test(lower)) return false;
     return !metadataPattern.test(lower) && !(legalPattern.test(lower) && intent !== 'GENERAL');
+  });
+}
+
+/**
+ * Apply intent-aware filtering and evidence validation to scored chunks.
+ * This prevents using chunks that merely mention keywords but don't answer the question.
+ * 
+ * @param {string} question - User question
+ * @param {Array} scoredChunks - Array of scored chunks {item, score, compositeScore}
+ * @param {string} userIntent - User's classified intent (e.g., 'DEFINISI_PRODI', 'BIAYA_PENDIDIKAN')
+ * @returns {Array} Filtered and validated chunks with evidence annotations
+ */
+function applyIntentAwareFilteringAndValidation(question, scoredChunks, userIntent, debugCollector = null, queryEntities = null) {
+  if (!Array.isArray(scoredChunks) || scoredChunks.length === 0) {
+    return [];
+  }
+
+  const intent = String(userIntent || 'GENERAL').toUpperCase().trim();
+  const allowedCategories = getAllowedDocCategories(intent);
+  const forbiddenCategories = getForbiddenDocCategories(intent);
+
+  const validated = [];
+  const rejected = [];
+
+  // Build a set of documents (trainingId/filename) that contain program evidence
+  // for the requested program so we can allow related chunks to pass relevance checks.
+  const docEvidenceSet = new Set();
+  const requestedProgram = queryEntities && queryEntities.program ? String(queryEntities.program).toUpperCase() : null;
+  if (requestedProgram) {
+    for (const s of scoredChunks) {
+      try {
+        const itemEntities = getChunkEntities(s.item) || {};
+        const itemProgram = itemEntities.program ? String(itemEntities.program).toUpperCase() : null;
+        const mentions = chunkHasRequestedProgram(s.item, requestedProgram);
+        const docKey = String((s.item && (s.item.trainingId || s.item.filename)) || '').toLowerCase();
+        if (itemProgram === requestedProgram || mentions) docEvidenceSet.add(docKey);
+      } catch (e) { /* ignore per-item */ }
+    }
+  }
+
+  for (const scored of scoredChunks) {
+    if (!scored || !scored.item) continue;
+
+    const chunk = scored.item;
+    const chunkCategory = chunk.docCategory || chunk.category || 'UNKNOWN';
+
+    // Check 1: Is chunk in forbidden categories for this intent?
+    if (forbiddenCategories.has(chunkCategory)) {
+      rejected.push({
+        reason: 'forbidden_category',
+        category: chunkCategory,
+        intent,
+        chunkId: chunk.id
+      });
+      // record per-query reject when requested
+      if (debugCollector && Array.isArray(debugCollector.rejected)) debugCollector.rejected.push(rejected[rejected.length-1]);
+      continue;
+    }
+
+    // Check 2: For specific intents, use category as a ranking signal rather than a hard reject.
+    let categoryMismatch = false;
+    if (intent !== 'GENERAL' && allowedCategories.size > 0 && !allowedCategories.has(chunkCategory)) {
+      categoryMismatch = true;
+    }
+
+    // Check 3: Validate chunk has actual evidence for the intent
+    let evidenceValidation = { hasEvidence: true, confidence: 'MEDIUM' };
+    try {
+      evidenceValidation = validateChunkEvidence(chunk, intent);
+      // Do NOT hard-reject on missing evidence. Treat evidence as a confidence signal.
+      // Record low-confidence evidence in rejected list only for audit, but allow chunk to proceed.
+      if (!evidenceValidation.hasEvidence) {
+        if (debugCollector && Array.isArray(debugCollector.rejected)) {
+          debugCollector.rejected.push({ reason: 'no_evidence_for_intent', intent, chunkId: chunk.id, detail: evidenceValidation });
+        }
+      }
+    } catch (validationErr) {
+      logger.warn({ err: validationErr.message, chunkId: chunk.id }, '[RAG] Evidence validation error');
+      // On error, allow chunk but log warning
+      evidenceValidation = { hasEvidence: false, confidence: 'LOW', reasons: ['evidence_validation_error'] };
+    }
+
+    // Check 4: Validate chunk relevance to the specific question
+    let relevanceValidation = { relevant: true };
+    try {
+      relevanceValidation = validateChunkRelevanceToQuestion(chunk, question, intent);
+      if (!relevanceValidation.relevant) {
+        // Allow chunk to pass if it belongs to a document that contains program evidence
+        const docKey = String((chunk && (chunk.trainingId || chunk.filename)) || '').toLowerCase();
+        if (requestedProgram && docEvidenceSet.has(docKey)) {
+          if (debugCollector && Array.isArray(debugCollector.rejected)) debugCollector.rejected.push({ reason: 'relaxed_relevance_due_to_doc_evidence', intent, chunkId: chunk.id, docKey });
+          try { console.log('[TRACE_INTENT_ALLOW_DOC_EVIDENCE]', { id: chunk.id, filename: chunk.filename, reason: 'doc_has_program_evidence', requestedProgram }); } catch (e) {}
+          // treat as relevant and continue
+        } else {
+          rejected.push({
+            reason: 'not_relevant_to_question',
+            intent,
+            chunkId: chunk.id,
+            detail: relevanceValidation
+          });
+          if (debugCollector && Array.isArray(debugCollector.rejected)) debugCollector.rejected.push(rejected[rejected.length-1]);
+          continue;
+        }
+      }
+    } catch (relevanceErr) {
+      logger.warn({ err: relevanceErr.message, chunkId: chunk.id }, '[RAG] Relevance validation error');
+      // On error, allow chunk but log warning
+    }
+
+    // All checks passed - include this chunk with validation metadata
+    validated.push({
+      ...scored,
+      validationMetadata: {
+        category: chunkCategory,
+        categoryMismatch,
+        allowedCategories: Array.from(allowedCategories),
+        evidenceConfidence: evidenceValidation.confidence,
+        matchesIntent: true,
+        intent
+      }
+    });
+  }
+
+  if (process.env.RAG_DEBUG_INTENT_FILTERING) {
+    try {
+      logger.info({
+        intent,
+        question: String(question || '').substring(0, 80),
+        totalChunks: scoredChunks.length,
+        validated: validated.length,
+        rejected: rejected.length,
+        rejectionReasons: rejected.slice(0, 5).map(r => r.reason),
+        sampleRejected: rejected.slice(0, 5).map(r => ({
+          reason: r.reason,
+          category: r.category || r.allowed || 'unknown',
+          chunkId: r.chunkId
+        }))
+      }, '[RAG] Intent-aware filtering stats');
+    } catch (e) {
+      // Ignore debug logging errors
+    }
+  }
+
+  // Audit logging for rejected chunks
+  if (process.env.RAG_AUDIT_LOGGING === 'true' && rejected.length > 0) {
+    try {
+      for (const rejection of rejected.slice(0, 20)) {
+        const chunk = scoredChunks.find(s => s.item?.id === rejection.chunkId);
+          auditLogger.logFilteringDecision(
+            rejection.chunkId,
+            chunk?.item?.filename || 'unknown',
+            rejection.category || 'UNKNOWN',
+            intent,
+            'REJECT',
+            rejection.reason
+          );
+          // note: per-item rejected reasons already collected into debugCollector above
+      }
+    } catch (auditErr) {
+      logger.warn({ err: auditErr.message }, '[RAG AUDIT] Failed to log filtering decisions');
+    }
+  }
+
+  return validated;
+}
+
+function validateAcademicProgramContexts(question, scored, queryEntities = null) {
+  const academicIntent = queryEntities && queryEntities.academicIntent ? String(queryEntities.academicIntent).toUpperCase() : extractAcademicIntent(question);
+  if (!academicIntent) return false;
+  if (!Array.isArray(scored) || scored.length === 0) return false;
+
+  return scored.some((s) => {
+    const chunk = String((s.item && s.item.chunk) || '');
+    return chunkMatchesAcademicIntent(chunk, s.item, academicIntent, queryEntities);
   });
 }
 
@@ -4282,11 +8216,48 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
   try {
     const opts = (options && typeof options === 'object') ? options : {};
     const divisionKey = typeof opts.divisionKey === 'string' ? String(opts.divisionKey).toLowerCase().trim() : null;
-    const filename = typeof opts.filename === 'string' ? opts.filename : null;
-    const sourceFile = typeof opts.sourceFile === 'string' ? opts.sourceFile : filename;
+    const optsFilename = typeof opts.filename === 'string' ? opts.filename : null;
+    const optsSourceFile = typeof opts.sourceFile === 'string' ? opts.sourceFile : null;
     const fileHash = typeof opts.fileHash === 'string' ? opts.fileHash : null;
     const trainingVersion = typeof opts.trainingVersion === 'string' ? opts.trainingVersion : null;
     const uploadedById = typeof opts.uploadedById === 'string' ? opts.uploadedById : null;
+
+    logger.info({
+      trainingId,
+      source,
+      optsFilename,
+      optsSourceFile,
+      divisionKey
+    }, '[TRACE_INGEST_OPTS]');
+
+    let filename = optsFilename;
+    let sourceFile = optsSourceFile;
+
+    if (source === 'upload' && !filename && trainingId) {
+      try {
+        const trainingRow = await prisma.trainingData.findUnique({
+          where: { id: trainingId },
+          select: { filename: true }
+        });
+        if (trainingRow && typeof trainingRow.filename === 'string') {
+          filename = trainingRow.filename;
+        }
+        logger.info({ trainingId, dbFilename: trainingRow ? trainingRow.filename : null }, '[TRACE_INGEST_OPTS]');
+      } catch (dbErr) {
+        logger.warn({ err: dbErr.message, trainingId }, '[TRACE_INGEST_OPTS] Failed DB filename fallback');
+      }
+    }
+
+    const resolvedFilename = filename || null;
+    const resolvedSourceFile = sourceFile || resolvedFilename;
+
+    logger.info({
+      trainingId,
+      resolvedFilename,
+      resolvedSourceFile,
+      source,
+      divisionKey
+    }, '[TRACE_INGEST_OPTS_RESOLVED]');
 
     const index = loadIndex();
 
@@ -4355,7 +8326,8 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
       const id = crypto.randomUUID();
       const structured = extractStructuredChunkMetadata(chunk);
       const detectedProgram = structured.program || normalizeProgramLabel(chunk) || null;
-      filteredIndex.push({
+      
+      const chunkObj = {
         id,
         trainingId,
         chunk,
@@ -4369,8 +8341,8 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         divisionKey: divisionKey || null,
-        filename: filename || null,
-        sourceFile: sourceFile || filename || null,
+        filename: resolvedFilename || null,
+        sourceFile: resolvedSourceFile || resolvedFilename || null,
         fileHash: fileHash || null,
         trainingVersion: trainingVersion || null,
         uploadedById: uploadedById || null,
@@ -4386,7 +8358,17 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
         category: structured.category || null,
         sectionTitle: structured.sectionTitle || null,
         pageNumber: structured.pageNumber || null
-      });
+      };
+      
+      // Enrich chunk with document category for intent-aware filtering
+      try {
+        const enrichedChunk = enrichChunkWithCategory(chunkObj);
+        filteredIndex.push(enrichedChunk);
+      } catch (enrichErr) {
+        logger.warn({ err: enrichErr.message }, '[RAG] Failed to enrich chunk category, using original');
+        filteredIndex.push(chunkObj);
+      }
+      
       existingHashes.add(key);
     }
 
@@ -4398,7 +8380,7 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
       if (!existingHashes.has(summaryKey)) {
         const embedding = await computeEmbedding(summaryText);
         const summaryId = crypto.randomUUID();
-        filteredIndex.push({
+        const summaryChunk = {
           id: summaryId,
           trainingId,
           chunk: summaryText,
@@ -4411,15 +8393,43 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
           embedding,
           source,
           createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
           divisionKey: divisionKey || null,
-          filename: filename || null,
+          filename: resolvedFilename || null,
+          sourceFile: resolvedSourceFile || resolvedFilename || null,
+          fileHash: fileHash || null,
+          trainingVersion: trainingVersion || null,
           uploadedById: uploadedById || null
-        });
+        };
+        
+        // Enrich summary chunk with document category
+        try {
+          const enrichedSummary = enrichChunkWithCategory(summaryChunk);
+          filteredIndex.push(enrichedSummary);
+        } catch (enrichErr) {
+          logger.warn({ err: enrichErr.message }, '[RAG] Failed to enrich summary chunk category, using original');
+          filteredIndex.push(summaryChunk);
+        }
       }
     }
 
     saveIndex(filteredIndex);
     logger.info({ trainingId, chunks: chunks.length, skippedDuplicates, divisionKey: divisionKey || null }, '[RAG] Ingested chunks');
+    
+    // Audit logging: verify docCategory enrichment
+    if (process.env.RAG_AUDIT_LOGGING === 'true') {
+      const withDocCategory = filteredIndex.filter(c => c && c.docCategory && c.docCategory !== 'UNKNOWN').length;
+      const totalChunks = filteredIndex.length;
+      logger.info({
+        trainingId,
+        totalChunks,
+        withDocCategory,
+        enrichmentRate: (withDocCategory / totalChunks * 100).toFixed(2) + '%',
+        categories: [...new Set(filteredIndex.map(c => c.docCategory))].sort()
+      }, '[RAG AUDIT] Ingest enrichment summary');
+      auditLogger.logIngest(trainingId, chunks.length - skippedDuplicates, withDocCategory);
+    }
+    
     return { success: true, ingested: chunks.length - skippedDuplicates, skippedDuplicates, totalChunks: chunks.length };
   } catch (err) {
     logger.error({ err: err.message }, '[RAG] Ingest error');
@@ -4560,6 +8570,12 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
 
   if (regMap.size === 0 && dppMap.size === 0) return null;
 
+  try {
+    const regEntries = Array.from(regMap.entries()).map(e => ({ wave: e[0], amount: e[1] }));
+    const dppEntries = Array.from(dppMap.entries()).map(e => ({ wave: e[0], amount: e[1] }));
+    console.log('[TRACE_ENROLL_DISCOUNT_MAPS]', { regCount: regMap.size, dppCount: dppMap.size, regEntries, dppEntries, requestedWave });
+  } catch (e) {}
+
   const lines = [];
   const actualWaveLabels = new Set([...regMap.keys(), ...dppMap.keys()]);
 
@@ -4601,6 +8617,10 @@ function tryStructuredEnrollmentDiscountAnswer(question, top) {
   }
 
   if (lines.length === 0) return null;
+
+  try {
+    console.log('[TRACE_ENROLL_DISCOUNT_RESULT]', { requestedWave, resolvedRequestedLabels, linesPreview: lines.slice(0,8) });
+  } catch (e) {}
 
   const answer = `Potongan biaya pendaftaran yang tersedia adalah:\n\n${lines.join('\n')}\n\nUntuk informasi lain di luar daftar di atas, silakan konfirmasi ke admin kampus untuk kepastian.`;
   const contexts = [];
@@ -4968,7 +8988,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
   if (asksSchoolList) {
     const normalized = text.replace(/\s+/g, ' ');
     const lower = normalized.toLowerCase();
-    const looksLikeSchoolListContext = /(sman\s*\d|smkn\s*\d|smk\s*ti\s*bali\s*global|smk\s*pandawa\s*bali\s*global)/i.test(lower);
+    const looksLikeSchoolListContext = /(sman\s*\d|smkn\s*\d|smk\s*ti|smk\s*pandawa)/i.test(lower);
 
     const examples = [];
     const addUnique = (name) => {
@@ -4983,13 +9003,8 @@ function tryStructuredScholarshipAnswer(question, contextText) {
       const matches = normalized.match(rx) || [];
       for (const m of matches.slice(0, 10)) addUnique(m);
 
-      if (/smk\s*ti\s*bali\s*global\s*sebali/i.test(lower)) addUnique('SMK TI Bali Global Sebali');
-      if (/smk\s*pandawa\s*bali\s*global\s*abiansemal/i.test(lower)) addUnique('SMK Pandawa Bali Global Abiansemal');
+      // Do not reveal specific school names from this context.
     }
-
-    const lines = [];
-    lines.push('Daftar sekolah untuk kategori "sekolah tertentu" itu cukup panjang (lebih dari beberapa sekolah).');
-    lines.push('Kalau yang terkirim hanya beberapa nama, itu biasanya potongan dari lampiran (bukan berarti cuma itu saja).');
 
     if (examples.length) {
       lines.push('');
@@ -4999,7 +9014,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
     }
 
     lines.push('');
-    lines.push('Kalau kakak sebutkan nama sekolahnya, saya bantu cek apakah termasuk daftar "sekolah tertentu" atau masuk kategori SMA/K/MA lainnya.');
+    lines.push('Silakan hubungi PMB untuk informasi apakah sekolah Anda termasuk daftar yang mendapatkan potongan atau beasiswa khusus.');
 
     return {
       answer: lines.join('\n'),
@@ -5078,8 +9093,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
 
     const lines = [];
     if (asksSchoolCertainMeaning && !asksRanking) {
-      lines.push('Maksud "sekolah tertentu" adalah sekolah yang termasuk dalam daftar/lampiran sekolah (sesuai ketentuan kampus).');
-      lines.push('Kalau kakak sebutkan nama sekolahnya, saya bisa bantu cek apakah termasuk daftar itu atau kategori SMA/K/MA lainnya.');
+      lines.push('Silakan hubungi PMB untuk informasi detail mengenai daftar sekolah yang berhak mendapatkan potongan atau beasiswa.');
     } else {
       lines.push('Ada program beasiswa untuk calon mahasiswa baru yang memiliki ranking di kelas (kelas XII semester 1 atau 2).');
     }
@@ -5113,11 +9127,11 @@ function tryStructuredScholarshipAnswer(question, contextText) {
         const parts = formatParts(primaryPair);
         if (parts.length) lines.push(`- ${parts.join('; ')}`);
         lines.push('');
-        lines.push('Keterangan: "sekolah tertentu" = sekolah yang ada di daftar/lampiran. Untuk besaran potongan DPP, angkanya sama dengan kategori SMA/K/MA lainnya.');
+        lines.push('Keterangan: silakan hubungi PMB untuk informasi lengkap mengenai sekolah yang berhak mendapat potongan atau beasiswa.');
       } else {
         if (hasPrimary) {
           const parts = formatParts(primaryPair);
-          if (parts.length) lines.push(`- Sekolah tertentu (sesuai daftar sekolah): ${parts.join('; ')}`);
+          if (parts.length) lines.push(`- Sekolah yang tercantum di lampiran resmi: ${parts.join('; ')} (silakan hubungi PMB untuk informasi lengkap)`);
         }
 
         if (hasOther) {
@@ -5126,7 +9140,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
         }
 
         lines.push('');
-        lines.push('Keterangan: "sekolah tertentu" = sekolah yang ada di daftar/lampiran (sesuai ketentuan kampus).');
+        lines.push('Keterangan: Daftar sekolah tersedia di lampiran resmi; silakan hubungi PMB untuk konfirmasi.');
       }
     }
 
@@ -5189,6 +9203,16 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   if (!question) return null;
   const currentQ = extractCurrentUserQuestionText(question);
   const qLower = String(currentQ || '').toLowerCase();
+  try {
+    console.log('[TRACE_FEE_BREAKDOWN]', {
+      route: 'tryStructuredFeeBreakdownAnswer',
+      question: String(question).substring(0, 140),
+      currentQ: String(currentQ).substring(0, 140),
+      qLower: qLower.substring(0, 140),
+      topCount: Array.isArray(top) ? top.length : 0,
+      opts: opts && typeof opts === 'object' ? { conversationContext: opts.conversationContext, lastProgramHint: opts.lastProgramHint } : null
+    });
+  } catch (e) {}
   if (!qLower.trim()) return null;
 
   // NOTE: Suffix queries like "1C", "II B", "gelombang 2A" are NORMALIZED to base wave.
@@ -5950,15 +9974,15 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
         : (programKey === 'utb'
           ? 'Dual Degree (National Class) UTB'
           : (programKey === 'sk'
-            ? 'Kelas Reguler ΓÇö Program Studi Sistem Komputer'
-            : (programKey === 'mi'
-              ? 'Kelas Reguler ΓÇö Program Studi Manajemen Informatika (Diploma)'
-              : (programKey === 'ti'
-                ? 'Kelas Reguler ΓÇö Program Studi Teknologi Informasi'
-                : (programKey === 'bd'
-                  ? 'Kelas Reguler ΓÇö Program Studi Bisnis Digital'
-                  : (programKey === 'si'
-                    ? 'Kelas Reguler ΓÇö Program Studi Sistem Informasi'
+? 'Kelas Reguler - Program Studi Sistem Komputer'
+          : (programKey === 'mi'
+            ? 'Kelas Reguler - Program Studi Manajemen Informatika (Diploma)'
+            : (programKey === 'ti'
+              ? 'Kelas Reguler - Program Studi Teknologi Informasi'
+              : (programKey === 'bd'
+                ? 'Kelas Reguler - Program Studi Bisnis Digital'
+                : (programKey === 'si'
+                  ? 'Kelas Reguler - Program Studi Sistem Informasi'
                     : 'rincian biaya')))))));
 
   if (wantsSemesterOnly) {
@@ -6006,7 +10030,7 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   const bullets = sortedItems.map(it => {
     const amt = it.amount ? `Rp ${it.amount}` : '';
     const cleanTiming = String(it.timing || '').trim();
-    const time = cleanTiming ? ` ΓÇö ${cleanTiming}` : '';
+    const time = cleanTiming ? ` - ${cleanTiming}` : '';
     return `- ${it.label}: ${amt}${time}`.trim();
   });
 
@@ -6034,16 +10058,28 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
     const dppAmt = findAmount(l => /dana pendidikan pokok|dpp/.test(l)) || (feeStruct && feeStruct.dpp) || null;
     const dppDiscount = (feeStruct && feeStruct.dppDiscount) ? feeStruct.dppDiscount : null;
 
-    // Collect awal masuk items (DPP + jas + kaos + tas + GMTI)
+    // Classify initial items and collect onboarding-only awal masuk items (e.g., jas, topi, kaos, tas, GMTI)
     const awalTokens = ['dana pendidikan pokok','dpp','jas','almamater','topi','kaos','tas','gmti','gmt'];
-    const awalItems = sortedItems.filter(it => awalTokens.some(t => (it.label || '').toLowerCase().includes(t)));
-
+    const onboardingTokens = ['jas','almamater','almameter','topi','kaos','tas','seragam','gmti','gmt'];
     const parseIntAmt = (s) => parseMoneyToInt(s || '0');
     const formatRp = (n) => 'Rp ' + String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
 
-    const subtotalAwal = awalItems.reduce((sum, it) => sum + (parseIntAmt(it.amount) || 0), 0);
+    // full awalItems (used for classification) and onboarding-specific items for display
+    const awalItems = sortedItems.filter(it => awalTokens.some(t => (it.label || '').toLowerCase().includes(t)));
+    const awalOnboardingItems = sortedItems.filter(it => onboardingTokens.some(t => (it.label || '').toLowerCase().includes(t) || (it.timing || '').toLowerCase().includes('registrasi')));
+
+    const subtotalAwal = awalOnboardingItems.reduce((sum, it) => sum + (parseIntAmt(it.amount) || 0), 0);
     const dppDiscountInt = parseIntAmt(dppDiscount);
     const totalAwalAfterDiscount = subtotalAwal - (dppDiscountInt || 0);
+
+    // attach classified sets to feeStruct for audit/debug
+    if (!feeStruct) feeStruct = {};
+    feeStruct.classifiedInitialCostItems = {
+      registrationItems: sortedItems.filter(it => /pendaftaran/i.test(String(it.label || ''))),
+      dppItems: sortedItems.filter(it => /dana pendidikan pokok|dpp/i.test(String(it.label || ''))),
+      semesterItems: sortedItems.filter(it => /biaya pendidikan per semester|per semester|spp/i.test(String(it.label || ''))),
+      onboardingItems: awalOnboardingItems
+    };
 
     const regAmtInt = parseIntAmt(registrationAmt);
     const regDiscInt = parseIntAmt(registrationDiscount);
@@ -6065,16 +10101,15 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
     if (registrationDiscount) linesOut.push(`* Potongan biaya pendaftaran (Gelombang ${displayWaveGroup || 'terkait'}): ${registrationDiscount}`);
     if (registrationAmt) linesOut.push(`Total biaya pendaftaran (Gelombang ${displayWaveGroup || 'terkait'}): ${formatRp(regAfter)}`);
     linesOut.push('');
-    // Awal masuk block
+    // Awal masuk block - ONLY onboarding items (no DPP/pendaftaran/semester here)
     linesOut.push(`Biaya awal masuk untuk Prodi ${displayProgram}:`);
-    if (dppAmt) linesOut.push(`* DPP: ${dppAmt}`);
-    for (const it of awalItems) {
-      if (!/dana pendidikan pokok|dpp/i.test(it.label)) linesOut.push(`* ${it.label}: Rp ${it.amount}`);
+    for (const it of awalOnboardingItems) {
+      linesOut.push(`${it.label}: Rp ${it.amount}`);
     }
     linesOut.push(``);
     linesOut.push(`Subtotal biaya awal masuk: ${formatRp(subtotalAwal)}`);
-    if (dppDiscount) linesOut.push(`* Potongan biaya DPP (Gelombang ${displayWaveGroup || 'terkait'}): ${dppDiscount}`);
-    linesOut.push(`Total awal masuk setelah potongan (Gelombang ${displayWaveGroup || 'terkait'}): ${formatRp(totalAwalAfterDiscount)}`);
+    if (dppDiscount) linesOut.push(`\nPotongan biaya DPP: ${dppDiscount}`);
+    linesOut.push(`Total biaya awal masuk setelah potongan (Gelombang ${displayWaveGroup || 'terkait'}): ${formatRp(totalAwalAfterDiscount)}`);
     linesOut.push('');
     if (feeStruct && feeStruct.ukt) linesOut.push(`Biaya pendidikan per semester (UKT): ${feeStruct.ukt}`);
     linesOut.push('');
@@ -6084,7 +10119,7 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
     linesOut.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
     linesOut.push('* Beasiswa Prestasi');
     linesOut.push('* Beasiswa Yayasan');
-    linesOut.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+    linesOut.push('Silakan hubungi PMB untuk informasi sekolah yang mendapatkan potongan atau beasiswa khusus.');
     linesOut.push('* Kuliah Sambil Kerja di Luar Negeri');
     linesOut.push('');
     linesOut.push('Apakah Kakak ingin dijelaskan tentang?');
@@ -6134,7 +10169,29 @@ async function query(question, topK = 8, options = null) {
     // [VALIDATOR] Query normalization: fix colloquial abbreviations pre-retrieval
     const queryForRetrieval = normalizeQueryForRetrieval(normalizedUserQ);
     
-    const queryEntities = extractStructuredEntities(queryForRetrieval || normalizedUserQ || currentUserQ || question);
+    // Use the normalized user query for structured entity extraction and intent detection.
+    // queryForRetrieval may add retrieval-specific expansions and should not influence intent.
+    const queryEntities = extractStructuredEntities(normalizedUserQ || currentUserQ || question);
+
+    const traceRagDecision = (details) => {
+      if (String(process.env.TRACE_RAG_DECISION).toLowerCase() !== 'true') return;
+      try {
+        console.log('[TRACE_RAG_DECISION]', {
+          timestamp: new Date().toISOString(),
+          question: String(question || '').substring(0, 160),
+          ...details
+        });
+      } catch (e) {}
+    };
+
+    try {
+      console.log('[TRACE_RAG_QUERY_ENTITIES]', {
+        queryForRetrieval,
+        normalizedUserQ,
+        currentUserQ,
+        queryEntities
+      });
+    } catch (e) {}
     
     let queryEmbedding = null;
 
@@ -6279,23 +10336,6 @@ async function query(question, topK = 8, options = null) {
       logger.warn({ err: e.message }, '[RAG] Dual-degree-fee rule failed');
     }
 
-    // Deterministic rule: fee breakdown for UTB/DNUI/HELP should not depend on retrieval.
-    // This prevents "Tidak ada jawaban" when strict/coverage guards reject the retrieved top-K.
-    // SKIP this early rule if user is asking specifically about fee for a specific gelombang.
-    // If they say "biaya prodi si gelombang 1A", let the discount extractor handle it instead.
-    const feeBreakdownQCheck = String(queryForRetrieval || normalizedUserQ || currentUserQ || question || '').toLowerCase();
-    const asksAboutSpecificGelombangFee = feeBreakdownQCheck.includes('biaya') && feeBreakdownQCheck.includes('gelombang');
-    if (!asksAboutSpecificGelombangFee) {
-      try {
-        const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null, opts);
-        if (feeBreakdownEarly && feeBreakdownEarly.answer) {
-          return wrapRagResult(cleanAnswerLanguage(feeBreakdownEarly.answer), feeBreakdownEarly.source, 'HIGH', question);
-        }
-      } catch (e) {
-        logger.warn({ err: e.message }, '[RAG] Fee-breakdown early rule failed');
-      }
-    }
-
     // Deterministic rule: "gelombang yang sedang dibuka sekarang" should not depend on retrieval/coverage.
     // This fixes cases where relevance/coverage guards return null even though the schedule table exists.
     try {
@@ -6319,6 +10359,7 @@ async function query(question, topK = 8, options = null) {
     }
 
     try {
+      console.log('[TRACE_FEE_ROUTE]', { route: 'tryStructuredProgramRegistrationFeeAnswer', question, snippet: String(question || '').substring(0, 120) });
       const feeReg = tryStructuredProgramRegistrationFeeAnswer(question, opts);
       if (feeReg && feeReg.answer) {
         return wrapRagResult(cleanAnswerLanguage(feeReg.answer), feeReg.source || 'rag-program-fee-registration', 'HIGH', question);
@@ -6369,18 +10410,8 @@ async function query(question, topK = 8, options = null) {
       logger.warn({ err: e.message }, '[RAG] Accreditation early rule failed');
     }
 
-    // Deterministic rule: program/jurusan recommendation for social-media content questions.
-    // This is guidance and should not depend on retrieval.
-    try {
-      const majorFit = await tryStructuredProgramRecommendationAnswer(question, indexForQuery);
-      if (majorFit && majorFit.answer) {
-        return wrapRagResult(cleanAnswerLanguage(majorFit.answer), majorFit.source, 'HIGH', question);
-      }
-    } catch (e) {
-      logger.warn({ err: e.message }, '[RAG] Major-recommendation rule failed');
-    }
-
     // Deterministic rule: overview of all programs (brief summaries)
+    // PRIORITY: Execute this BEFORE major-recommendation to catch queries like "Ada program studi apa saja?"
     try {
       const overview = tryStructuredProgramOverviewAnswer(question);
       if (overview && overview.answer) {
@@ -6388,6 +10419,26 @@ async function query(question, topK = 8, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Program-overview rule failed');
+    }
+
+    // Deterministic rule: program/jurusan recommendation for social-media content questions.
+    // Prefer retrieval-first behavior: include contexts/debug when available; fall back to heuristics.
+    try {
+      if (!queryEntities || (!queryEntities.program && queryEntities.intent !== 'ACADEMIC_PROGRAM')) {
+        const majorFit = await tryStructuredProgramRecommendationAnswer(question, indexForQuery);
+        if (majorFit && majorFit.answer) {
+          return {
+            success: true,
+            answer: formatRagAnswer(cleanAnswerLanguage(majorFit.answer), majorFit.source, majorFit.confidenceTier || 'HIGH', question),
+            source: majorFit.source,
+            contexts: Array.isArray(majorFit.contexts) ? majorFit.contexts : [],
+            confidenceTier: majorFit.confidenceTier || 'HIGH',
+            debug: majorFit.debug || null
+          };
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Major-recommendation rule failed');
     }
 
     // Deterministic rule: compare two programs (SI vs SK)
@@ -6400,7 +10451,7 @@ async function query(question, topK = 8, options = null) {
       logger.warn({ err: e.message }, '[RAG] Program-comparison rule failed');
     }
 
-    if (queryEntities.intent === 'COST') {
+    if (queryEntities.intent === 'COST' || queryEntities.academicIntent === 'BIAYA') {
       try {
         queryEmbedding = await computeEmbedding(queryForRetrieval || normalizedUserQ || currentUserQ || question);
         const costResult = tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, 3, queryEmbedding);
@@ -6413,12 +10464,26 @@ async function query(question, topK = 8, options = null) {
             contexts: Array.isArray(costResult.contexts) ? costResult.contexts : [],
             confidenceScore: costResult.confidenceScore || null,
             confidenceTier: costResult.confidenceTier || 'HIGH',
-            debug: costResult.debug || null
+            debug: costResult.debug || null,
+            trustScore: costResult.trustScore !== undefined ? costResult.trustScore : null,
+            filename: costResult.filename || null,
+            sourceFile: costResult.sourceFile || null,
+            trainingId: costResult.trainingId || null,
+            chunkContext: costResult.chunkContext || null
           };
         }
       } catch (e) {
         logger.warn({ err: e.message }, '[RAG] Structured exact-cost rule failed');
       }
+    }
+
+    try {
+      const feeBreakdownEarly = tryStructuredFeeBreakdownAnswer(question, null, opts);
+      if (feeBreakdownEarly && feeBreakdownEarly.answer) {
+        return wrapRagResult(cleanAnswerLanguage(feeBreakdownEarly.answer), feeBreakdownEarly.source, 'HIGH', question);
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Fee-breakdown early rule failed');
     }
 
     // Jika belum ada index sama sekali, jangan paksa AI menjawab tanpa konteks
@@ -6434,12 +10499,183 @@ async function query(question, topK = 8, options = null) {
 
     const qEmb = queryEmbedding || await computeEmbedding(queryForRetrieval || normalizedUserQ || currentUserQ || question);
     const intent = detectIntent(queryForRetrieval || normalizedUserQ); // Intent detection on normalized query
+    const debugCollector = { queryEntities, initialCandidatesCount: 0, afterRelevantCount: 0, afterIntentValidationCount: 0, rejected: [] };
+
     let scored = indexForQuery.map(item => {
       const semanticScore = cosineSimilarity(qEmb, item.embedding);
-      const compositeScore = computeChunkCompositeScore(item, question, intent, semanticScore, queryEntities);
-      return { item, score: semanticScore, compositeScore };
+      const breakdown = getChunkScoreBreakdown(item, question, intent, semanticScore, queryEntities);
+      return {
+        item,
+        score: semanticScore,
+        semanticScore,
+        finalScore: breakdown.finalScore,
+        compositeScore: breakdown.compositeScore,
+        attributeScore: breakdown.attributeScore,
+        metadataBoost: breakdown.metadataBoost,
+        scoreComponents: {
+          rawSemanticScore: breakdown.semantic,
+          semanticBoost: breakdown.semanticBoost,
+          evidenceScore: breakdown.evidenceScore,
+          keywordScore: breakdown.keywordScore,
+          attributeScore: breakdown.attributeScore,
+          exactBoost: breakdown.exactBoost,
+          metadataBoost: breakdown.metadataBoost,
+          rawScore: breakdown.rawScore,
+          finalScore: breakdown.finalScore,
+          categorySignal: breakdown.categorySignal,
+          trustBoost: breakdown.trustBoost,
+          otherBoosts: breakdown.otherBoosts,
+          legalPenalty: breakdown.legalPenalty,
+          headerPenalty: breakdown.headerPenalty,
+          lowOcrPenalty: breakdown.lowOcrPenalty,
+          feeKeywordPenalty: breakdown.feeKeywordPenalty,
+          programOverviewPenalty: breakdown.programOverviewPenalty,
+          multiProgramPenalty: breakdown.multiProgramPenalty,
+          feeComponentBoost: breakdown.feeComponentBoost,
+          tableRowBoost: breakdown.tableRowBoost,
+          notePenalty: breakdown.notePenalty,
+          itemEntities: breakdown.itemEntities,
+          itemCategory: breakdown.itemCategory,
+          queryCategory: breakdown.queryCategory,
+          exactMatch: breakdown.exactMatch
+        }
+      };
     });
+    debugCollector.initialCandidatesCount = scored.length;
     scored.sort((a, b) => b.compositeScore - a.compositeScore);
+    // Explicit candidate injection: for academic program intents, ensure we include
+    // additional candidates from PRODI_PROFILE/KURIKULUM/PROSPEK_KERJA even if their
+    // semantic score is slightly lower than high-scoring BIAYA chunks. This guarantees
+    // these categories are present in the candidate pool before intent filtering.
+    try {
+      const intentUpper = String(intent || '').toUpperCase();
+      const academicIntents = new Set(['DEFINISI_PRODI', 'KURIKULUM_PEMBELAJARAN', 'PROSPEK_KERJA', 'ACADEMIC_PROGRAM']);
+      const forcedCats = new Set(['PRODI_PROFILE', 'KURIKULUM', 'PROSPEK_KERJA']);
+      if (academicIntents.has(intentUpper) || (queryEntities && queryEntities.program)) {
+        const existingIds = new Set(scored.map(s => s.item && s.item.id));
+        const forced = [];
+        // build program tokens to look for in filenames/chunks
+        const progTokens = new Set();
+        if (queryEntities && queryEntities.program) {
+          progTokens.add(String(queryEntities.program).toLowerCase());
+        }
+        const qLow = String(queryForRetrieval || normalizedUserQ || currentUserQ || question || '').toLowerCase();
+        // common abbreviation expansions
+        if (qLow.includes(' ti ') || qLow.endsWith(' ti') || qLow.startsWith('ti ')) progTokens.add('teknologi informasi');
+        if (qLow.includes(' si ') || qLow.endsWith(' si') || qLow.startsWith('si ')) progTokens.add('sistem informasi');
+        if (qLow.includes(' sk ') || qLow.endsWith(' sk') || qLow.startsWith('sk ')) progTokens.add('sistem komputer');
+        if (qLow.includes(' bd ') || qLow.endsWith(' bd') || qLow.startsWith('bd ')) progTokens.add('bisnis digital');
+        if (qLow.includes(' mi ') || qLow.endsWith(' mi') || qLow.startsWith('mi ')) progTokens.add('manajemen informasi');
+        for (const it of indexForQuery) {
+          try {
+            const docCat = String(it.docCategory || it.category || '').toUpperCase();
+            const fname = String(it.filename || it.trainingId || '').toLowerCase();
+            const filenameMatch = /(?:program studi|penjelasan\s+semua|penjelasan\s+prodi|penjelasan prodi|penjelasan prodi dan karier|prodi|kurikulum|mata kuliah|mata_kuliah|mata-kuliah|karier|career|prospek|peluang\s+kerja|profil)/i.test(fname);
+            // also check if chunk or filename contains program tokens
+            const chunkLow = String(it.chunk || '').toLowerCase();
+            let programMention = false;
+            for (const t of progTokens) {
+              if (!t) continue;
+              if (chunkLow.includes(t) || fname.includes(t)) { programMention = true; break; }
+            }
+            if (!forcedCats.has(docCat) && !filenameMatch && !programMention) continue;
+            if (existingIds.has(it.id)) continue;
+            const sem = qEmb && Array.isArray(it.embedding) ? cosineSimilarity(qEmb, it.embedding) : 0;
+            const comp = computeChunkCompositeScore(it, question, intent, sem, queryEntities);
+            const forcedFinal = Number.isFinite(comp) ? Math.max(-1, Math.min(1, comp)) : -1;
+            // Only consider non-negative composite scores to avoid injecting clearly irrelevant chunks
+            if (comp > -0.5) forced.push({ item: it, score: sem, compositeScore: comp, finalScore: forcedFinal });
+          } catch (e) {
+            /* ignore per-item errors */
+          }
+        }
+        if (forced.length > 0) {
+          forced.sort((a, b) => b.compositeScore - a.compositeScore);
+          const takeN = Math.max(4, Math.min(12, Math.floor(Math.max(4, scored.length * 0.15))));
+          const toAdd = forced.slice(0, takeN);
+          if (toAdd.length > 0) {
+            scored.push(...toAdd);
+            // Re-sort after injection
+            scored.sort((a, b) => b.compositeScore - a.compositeScore);
+          }
+        }
+      }
+    } catch (e) { /* ignore injection errors */ }
+    // Explicit candidate injection: for COST intents, ensure fee-table chunks
+    // (table-like rows or explicit fee components) are present in the candidate
+    // pool BEFORE the relevance filtering so they can survive downstream
+    // intent-aware validation.
+    try {
+      const intentUpper2 = String(intent || '').toUpperCase();
+      const costIntents = new Set(['COST']);
+      if (costIntents.has(intentUpper2) || (queryEntities && (String(queryEntities.intent || '').toUpperCase() === 'COST' || String(queryEntities.academicIntent || '').toUpperCase() === 'BIAYA'))) {
+        const existingIds = new Set(scored.map(s => s.item && s.item.id));
+        const forced = [];
+        for (const it of indexForQuery) {
+          try {
+            if (!it || !it.id) continue;
+            if (existingIds.has(it.id)) continue;
+            const sem = qEmb && Array.isArray(it.embedding) ? cosineSimilarity(qEmb, it.embedding) : 0;
+            const br = getChunkScoreBreakdown(it, question, intent, sem, queryEntities);
+            const isTableLike = (br.tableRowBoost && br.tableRowBoost >= 1) || (br.feeComponentBoost && br.feeComponentBoost >= 1.8) || (br.otherBoosts && br.otherBoosts > 2.0);
+            // Skip items that look heavily like footnote/note
+            if (br.otherBoosts && br.otherBoosts < -1.5) continue;
+            if (!isTableLike) continue;
+            const comp = computeChunkCompositeScore(it, question, intent, sem, queryEntities);
+            const forcedFinal = Number.isFinite(comp) ? Math.max(-1, Math.min(1, comp)) : -1;
+            if (comp > -0.6) forced.push({ item: it, score: sem, compositeScore: comp, finalScore: forcedFinal, breakdown: br });
+          } catch (e) { /* ignore per-item errors */ }
+        }
+        if (forced.length > 0) {
+          forced.sort((a, b) => b.compositeScore - a.compositeScore);
+          const takeN = Math.max(1, Math.min(6, Math.floor(Math.max(1, scored.length * 0.08))));
+          const toAdd = forced.slice(0, takeN);
+          if (toAdd.length > 0) {
+            const mapped = toAdd.map(f => {
+              const br = f.breakdown || getChunkScoreBreakdown(f.item, question, intent, f.score, queryEntities);
+              return {
+                item: f.item,
+                score: f.score,
+                semanticScore: f.score,
+                finalScore: br.finalScore,
+                compositeScore: br.compositeScore,
+                attributeScore: br.attributeScore,
+                metadataBoost: br.metadataBoost,
+                scoreComponents: {
+                  rawSemanticScore: br.semantic,
+                  semanticBoost: br.semanticBoost,
+                  evidenceScore: br.evidenceScore,
+                  keywordScore: br.keywordScore,
+                  attributeScore: br.attributeScore,
+                  exactBoost: br.exactBoost,
+                  metadataBoost: br.metadataBoost,
+                  rawScore: br.rawScore,
+                  finalScore: br.finalScore,
+                  categorySignal: br.categorySignal,
+                  trustBoost: br.trustBoost,
+                  otherBoosts: br.otherBoosts,
+                  legalPenalty: br.legalPenalty,
+                  headerPenalty: br.headerPenalty,
+                  lowOcrPenalty: br.lowOcrPenalty,
+                  feeKeywordPenalty: br.feeKeywordPenalty,
+                  programOverviewPenalty: br.programOverviewPenalty,
+                  multiProgramPenalty: br.multiProgramPenalty,
+                  itemEntities: br.itemEntities,
+                  itemCategory: br.itemCategory,
+                  queryCategory: br.queryCategory,
+                  exactMatch: br.exactMatch,
+                  feeComponentBoost: br.feeComponentBoost,
+                  tableRowBoost: br.tableRowBoost,
+                  notePenalty: br.notePenalty
+                }
+              };
+            });
+            scored.push(...mapped);
+            scored.sort((a, b) => b.compositeScore - a.compositeScore);
+          }
+        }
+      }
+    } catch (e) { /* ignore injection errors */ }
     if (process.env.RAG_DEBUG_CHUNK_SCORING) {
       try {
         const topDebug = scored.slice(0, 8).map((s) => ({
@@ -6448,7 +10684,13 @@ async function query(question, topK = 8, options = null) {
           chunkType: s.item && s.item.chunkType ? s.item.chunkType : null,
           category: s.item && s.item.category ? s.item.category : null,
           score: Number(s.score.toFixed(4)),
-          compositeScore: Number(s.compositeScore.toFixed(4)),
+          rawScore: Number((s.compositeScore || 0).toFixed(4)),
+          finalScore: Number(s.finalScore.toFixed(4)),
+          semanticBoost: Number((s.scoreComponents && s.scoreComponents.semanticBoost || 0).toFixed(4)),
+          evidenceScore: Number((s.scoreComponents && s.scoreComponents.evidenceScore || 0).toFixed(4)),
+          attributeScore: Number((s.scoreComponents && s.scoreComponents.attributeScore || 0).toFixed(4)),
+          metadataBoost: Number((s.scoreComponents && s.scoreComponents.metadataBoost || 0).toFixed(4)),
+          otherBoosts: Number((s.scoreComponents && s.scoreComponents.otherBoosts || 0).toFixed(4)),
           chunkPreview: String(s.item && s.item.chunk ? s.item.chunk : '').slice(0, 120).replace(/\s+/g, ' ').trim()
         }));
         const debugQuery = queryForRetrieval || normalizedUserQ || currentUserQ || question;
@@ -6457,6 +10699,68 @@ async function query(question, topK = 8, options = null) {
         logger.warn({ err: e && e.message ? e.message : String(e) }, '[RAG] chunk scoring debug failed');
       }
     }
+    // Intent-aware reranking: apply stronger boosts/penalties per-category
+    // BEFORE duplicate penalty and before any Top-K truncation so the
+    // final candidate ordering reflects intent preferences.
+    try {
+      const intentUpper = String(intent || '').toUpperCase();
+      const isDefinisi = intentUpper === 'DEFINISI_PRODI' || intentUpper === 'ACADEMIC_PROGRAM' || intentUpper === 'DEFINISI';
+      const isKurikulum = intentUpper === 'KURIKULUM_PEMBELAJARAN';
+      const isProspek = intentUpper === 'PROSPEK_KERJA';
+
+      for (const s of scored) {
+        try {
+          const docCat = String(s.item && (s.item.docCategory || s.item.category) || '').toUpperCase();
+          const fname = String((s.item && (s.item.filename || s.item.trainingId)) || '').toLowerCase();
+          const chunkText = String(s.item && s.item.chunk || '').toLowerCase();
+          // Heuristic category detection from content/filename when docCategory is missing or UNKNOWN
+          let inferredCat = null;
+          if (/(profil\s+lulusan|profil\s+prodi|profil\s+program|profil\b|profil\s)/i.test(chunkText) || /profil/.test(fname)) {
+            inferredCat = 'PRODI_PROFILE';
+          } else if (/\b(kurikulum|mata\s+kuliah|mata_kuliah|kurikulum\b)/i.test(chunkText) || /kurikulum|mata kuliah/.test(fname)) {
+            inferredCat = 'KURIKULUM';
+          } else if (/\b(prospek\s+kerja|karier|karir|lulusan|peluang\s+kerja)\b/i.test(chunkText) || /karier|career|prospek/.test(fname)) {
+            inferredCat = 'PROSPEK_KERJA';
+          }
+          const effectiveCat = (docCat && docCat !== 'UNKNOWN') ? docCat : (inferredCat || docCat);
+          let delta = 0;
+
+          // Boost preferences
+          if (isDefinisi) {
+            if (effectiveCat === 'PRODI_PROFILE') delta += 2.2; // stronger boost for definitions
+            if (effectiveCat === 'KURIKULUM') delta += 1.2; // medium
+            if (effectiveCat === 'PROSPEK_KERJA') delta += 1.2;
+          }
+          if (isKurikulum) {
+            if (effectiveCat === 'KURIKULUM') delta += 1.5;
+            if (effectiveCat === 'PRODI_PROFILE') delta += 0.9;
+            if (effectiveCat === 'PROSPEK_KERJA') delta += 0.9;
+          }
+          if (isProspek) {
+            if (effectiveCat === 'PROSPEK_KERJA') delta += 1.6;
+            if (effectiveCat === 'PRODI_PROFILE') delta += 0.9;
+            if (effectiveCat === 'KURIKULUM') delta += 0.9;
+          }
+
+          // Universal penalties to demote noisy categories
+          if (effectiveCat === 'BIAYA') delta -= 1.8; // stronger penalty
+          if (effectiveCat === 'SK') delta -= 1.6; // high penalty
+          if (effectiveCat === 'AKREDITASI') delta -= 0.8; // medium
+          if (effectiveCat === 'TEMPLATE' || effectiveCat === 'SURAT') delta -= 1.3; // high
+
+          // Also penalize based on filename hints (templates, surat)
+          if (/(template|template_|template\s|formulir|surat|pengumuman)/i.test(fname)) delta -= 0.9;
+
+          // Apply delta to compositeScore
+          s.compositeScore = Number((s.compositeScore + delta).toFixed(6));
+        } catch (e) { /* ignore per-item */ }
+      }
+      // Re-sort after rerank
+      scored.sort((a, b) => b.compositeScore - a.compositeScore);
+    } catch (e) {
+      /* ignore rerank errors */
+    }
+
     applyDuplicateChunkPenalty(scored);
 
     // If the query explicitly names a program, prefer chunks whose entities
@@ -6479,7 +10783,11 @@ async function query(question, topK = 8, options = null) {
           const progRegex = new RegExp(`\\b${qProgEsc}\\b`, 'i');
           const mentionsProgram = progRegex.test(chunkText) || progRegex.test(fname);
 
-          if (itemProg && itemProg === qProg) {
+          // If the chunk explicitly declares the same program but appears to be
+          // an overview/multi-program chunk (e.g., "Penjelasan Semua Program Studi"),
+          // don't treat it as a strong exact match. This prevents overview files
+          // that mention many programs from outranking dedicated program chunks.
+          if (itemProg && itemProg === qProg && !isOverview) {
             exactMatches.push(s);
             continue;
           }
@@ -6511,6 +10819,108 @@ async function query(question, topK = 8, options = null) {
       if (reRanked.length > 0) {
         scored.length = 0;
         scored.push(...reRanked);
+      }
+    }
+    debugCollector.afterRelevantCount = (relevantScored && relevantScored.length) ? relevantScored.length : scored.length;
+
+    // Apply intent-aware filtering and evidence validation
+    // This prevents using chunks that merely mention keywords but don't answer the question
+    const userIntent = classifyIntent(question);
+    const validatedScored = applyIntentAwareFilteringAndValidation(question, scored, userIntent, debugCollector, queryEntities);
+    debugCollector.afterIntentValidationCount = validatedScored.length;
+    // Store validatedScored for detailed audit reporting (with enriched metadata)
+    debugCollector.validatedScored = validatedScored.slice(0, 20).map(v => ({
+      id: v.item && v.item.id,
+      filename: v.item && (v.item.filename || v.item.trainingId),
+      docCategory: v.item && (v.item.docCategory || v.item.category),
+      text: v.item && v.item.chunk ? String(v.item.chunk).substring(0, 150) : '',
+      score: v.score,
+      semanticScore: v.semanticScore,
+      rawScore: v.compositeScore,
+      finalScore: v.finalScore,
+      compositeScore: v.compositeScore,
+      attributeScore: v.attributeScore,
+      metadataBoost: v.metadataBoost,
+      scoreComponents: v.scoreComponents,
+      validationMetadata: v.validationMetadata
+    }));
+    
+    // COMPREHENSIVE AUDIT LOGGING
+    if (process.env.RAG_AUDIT_LOGGING === 'true' || process.env.RAG_DEBUG_INTENT_FILTERING === 'true') {
+      try {
+        // Log detailed audit info
+        const auditInfo = {
+          question: String(question || '').substring(0, 150),
+          detectedIntent: userIntent,
+          topBefore: scored.slice(0, 20).map((s, idx) => ({
+            rank: idx + 1,
+            id: s.item?.id,
+            file: s.item?.filename,
+            docCat: s.item?.docCategory || s.item?.category || 'NONE',
+            semanticScore: Number(s.score?.toFixed(4) || 0),
+            rawScore: Number((s.compositeScore || 0).toFixed(4)),
+            finalScore: Number((typeof s.finalScore === 'number' ? s.finalScore : s.compositeScore)?.toFixed(4) || 0),
+            attributeScore: Number((s.attributeScore || 0).toFixed(4)),
+            metadataBoost: Number((s.metadataBoost || 0).toFixed(4)),
+            chunk: String(s.item?.chunk || '').substring(0, 80).replace(/\n/g, ' ')
+          })),
+          topAfter: validatedScored.slice(0, 20).map((s, idx) => ({
+            rank: idx + 1,
+            id: s.item?.id,
+            file: s.item?.filename,
+            docCat: s.item?.docCategory || s.item?.category || 'NONE',
+            semanticScore: Number(s.score?.toFixed(4) || 0),
+            rawScore: Number((s.compositeScore || 0).toFixed(4)),
+            finalScore: Number((typeof s.finalScore === 'number' ? s.finalScore : s.compositeScore)?.toFixed(4) || 0),
+            attributeScore: Number((s.attributeScore || 0).toFixed(4)),
+            metadataBoost: Number((s.metadataBoost || 0).toFixed(4)),
+            chunk: String(s.item?.chunk || '').substring(0, 80).replace(/\n/g, ' ')
+          })),
+          filterStats: {
+            before: scored.length,
+            after: validatedScored.length,
+            filtered: scored.length - validatedScored.length
+          }
+        };
+        
+        logger.info(auditInfo, '[RAG AUDIT] Query retrieval before/after filtering');
+        auditLogger.logQueryRetrieval(question, userIntent, scored, validatedScored);
+      } catch (auditErr) {
+        logger.warn({ err: auditErr.message }, '[RAG AUDIT] Logging failed');
+      }
+    }
+    
+    if (process.env.RAG_DEBUG_INTENT_FILTERING) {
+      logger.info({
+        userIntent,
+        totalChunksAfterRelevance: scored.length,
+        validatedChunks: validatedScored.length,
+        filtered: scored.length - validatedScored.length
+      }, '[RAG] Intent validation applied');
+    }
+
+    // Apply Minimum Evidence Rule: If no chunks with proper evidence found, return no answer
+    // instead of using unrelated chunks (e.g., cost chunks for definition questions)
+    let chunksToUse = validatedScored.length > 0 ? validatedScored : scored;
+    let skipRagAnswer = false;
+    
+    if (validatedScored.length === 0 && scored.length > 0 && userIntent !== 'GENERAL') {
+      // Check if remaining chunks are all from forbidden categories
+      const allForbidden = scored.every(s => {
+        const chunkCat = s.item.docCategory || s.item.category || 'UNKNOWN';
+        const forbidden = getForbiddenDocCategories(userIntent);
+        return forbidden.has(chunkCat);
+      });
+      
+      if (allForbidden) {
+        if (process.env.RAG_DEBUG_INTENT_FILTERING) {
+          logger.info({
+            userIntent,
+            question: String(question || '').substring(0, 80),
+            reason: 'all_chunks_forbidden_for_intent'
+          }, '[RAG] Skipping RAG answer due to minimum evidence rule');
+        }
+        skipRagAnswer = true;
       }
     }
 
@@ -6547,7 +10957,7 @@ async function query(question, topK = 8, options = null) {
       }
     }
 
-    const filtered = scored.filter(s => s.score >= minScore);
+    const filtered = chunksToUse.filter(s => s.score >= minScore || (typeof s.finalScore === 'number' && s.finalScore >= minScore));
 
     const currentQ = extractCurrentUserQuestionText(question);
     const qLower = String(currentQ || question || '').toLowerCase();
@@ -6769,6 +11179,14 @@ async function query(question, topK = 8, options = null) {
           divisionKey: s.item.divisionKey
         }));
 
+        traceRagDecision({
+          source: 'rag-low-confidence',
+          retrievalScore: topScoreAll,
+          evidenceCount: topFallback.length,
+          ragModel: null,
+          fallbackReason: 'low-confidence'
+        });
+
         return {
           success: true,
           answer: null,
@@ -6863,6 +11281,11 @@ async function query(question, topK = 8, options = null) {
     const top = topScored.map(s => ({
       id: s.item.id,
       score: s.score,
+      compositeScore: s.compositeScore,
+      semanticScore: s.semanticScore,
+      attributeScore: s.attributeScore,
+      metadataBoost: s.metadataBoost,
+      scoreComponents: s.scoreComponents,
       chunk: s.item.chunk,
       trainingId: s.item.trainingId,
       filename: s.item.filename,
@@ -6870,12 +11293,74 @@ async function query(question, topK = 8, options = null) {
       updatedAt: s.item.updatedAt || null,
       createdAt: s.item.createdAt || null
     }));
+
+    if (queryEntities && queryEntities.intent === 'ACADEMIC_PROGRAM') {
+      const hasAcademicProgramEvidence = validateAcademicProgramContexts(question, topScored, queryEntities);
+      if (!hasAcademicProgramEvidence) {
+        return {
+          success: true,
+          answer: null,
+          source: 'rag-no-relevant-academic-context',
+          contexts: top,
+          confidenceScore: topScoreAll,
+          debug: {
+            divisionKey: divisionKey || null,
+            includeGlobal,
+            usedGlobalFallback,
+            minScoreUsed: minScore,
+            topScore: topScoreAll,
+            requestedIntent: 'ACADEMIC_PROGRAM',
+            reason: 'academic_context_validation_failed'
+          }
+        };
+      }
+    }
+
+    if (queryEntities && queryEntities.program) {
+      const requestedProgram = String(queryEntities.program || '').toUpperCase().trim();
+      const hasProgramEvidence = topScored.some((s) => chunkHasRequestedProgram(s.item, requestedProgram));
+      if (!hasProgramEvidence) {
+        return {
+          success: true,
+          answer: null,
+          source: 'rag-program-mismatch',
+          contexts: top,
+          confidenceScore: confidenceScoreTop,
+          debug: {
+            divisionKey: divisionKey || null,
+            includeGlobal,
+            usedGlobalFallback,
+            minScoreUsed: minScore,
+            topScore: confidenceScoreTop,
+            requestedProgram,
+            reason: 'no_program_evidence_in_top_contexts'
+          }
+        };
+      }
+    }
+
     const staleCheck = detectStaleChunks(topScored.map(s => s.item));
     if (staleCheck.hasStale) {
       logger.warn({ staleCheck, question: String(question || '').slice(0, 120), topScore: topScoreAll }, '[RAG] Stale top chunks detected');
     }
-    const confidenceScoreTopRaw = (top && top[0] && typeof top[0].score === 'number') ? top[0].score : topScoreAll;
-    let confidenceScoreTop = confidenceScoreTopRaw;
+    const topSemantic = (top && top[0] && typeof top[0].score === 'number') ? top[0].score : topScoreAll;
+    const topCompositeRaw = (top && top[0] && typeof top[0].compositeScore === 'number') ? top[0].compositeScore : null;
+
+    // Use semantic score as primary; when semantic is low but compositeScore
+    // (metadata/evidence boosts) is high, derive a normalized confidence
+    // from composite score to better reflect retrieval quality for
+    // heavily-boosted categories (program profiles, prospek kerja, etc.).
+    let confidenceScoreTop = topSemantic;
+    try {
+      if ((typeof topSemantic !== 'number' || topSemantic < 0.2) && Number.isFinite(topCompositeRaw)) {
+        // Normalize composite to [0, 0.99] using a simple scaling factor.
+        // Composite values around ~4 → map close to 1.0; keep conservative cap.
+        const scaled = Math.min(0.99, Math.max(0, topCompositeRaw / 4));
+        confidenceScoreTop = scaled;
+      }
+    } catch (e) {
+      confidenceScoreTop = topSemantic;
+    }
     // In test/dev mode without OpenAI embeddings, the query embedding vector is a mock
     // and may not be directly comparable to stored vectors. Make the confidence score
     // more conservative so the min-confidence guard works predictably.
@@ -7144,6 +11629,13 @@ async function query(question, topK = 8, options = null) {
     // Gunakan AI engine (OpenAI) untuk menjawab berdasarkan konteks yang sudah ditemukan
     if (!process.env.OPENAI_API_KEY) {
       logger.error('[RAG] OPENAI_API_KEY tidak dikonfigurasi, tidak bisa memanggil OpenAI');
+      traceRagDecision({
+        source: 'rag-no-ai',
+        retrievalScore: confidenceScoreTop,
+        evidenceCount: top.length,
+        ragModel: null,
+        fallbackReason: 'no-ai'
+      });
       return {
         success: true,
         answer: formatRagAnswer('Maaf, engine AI belum dikonfigurasi (OPENAI_API_KEY kosong), jadi saya belum bisa menjawab saat ini.', 'rag-no-ai', 'HIGH', question),
@@ -7156,6 +11648,42 @@ async function query(question, topK = 8, options = null) {
     const ragModel = (process.env.OPENAI_RAG_MODEL || '').toString().trim() || (process.env.OPENAI_MODEL || 'gpt-5.2');
     const ragTimeoutMsRaw = parseInt(process.env.OPENAI_RAG_TIMEOUT_MS || process.env.OPENAI_TIMEOUT_MS || '20000', 10);
     const ragTimeoutMs = (Number.isFinite(ragTimeoutMsRaw) && ragTimeoutMsRaw > 0) ? ragTimeoutMsRaw : 20000;
+    
+    // **MINIMUM EVIDENCE RULE**: If all chunks are from forbidden categories for this intent,
+    // return "no answer" instead of trying to generate one
+    if (skipRagAnswer) {
+      if (process.env.RAG_DEBUG_INTENT_FILTERING) {
+        logger.info({
+          userIntent,
+          question: String(question || '').substring(0, 80),
+          reason: 'minimum_evidence_rule_enforced'
+        }, '[RAG] Returning no answer due to minimum evidence rule');
+      }
+      traceRagDecision({
+        source: 'rag-no-evidence',
+        retrievalScore: topScoreAll,
+        evidenceCount: top.length,
+        ragModel: null,
+        fallbackReason: 'no-evidence'
+      });
+      return {
+        success: true,
+        answer: null,
+        source: 'rag-no-evidence',
+        contexts: top,
+        confidenceScore: topScoreAll,
+        debug: {
+          divisionKey: divisionKey || null,
+          includeGlobal,
+          usedGlobalFallback,
+          minScoreUsed: minScore,
+          topScore: topScoreAll,
+          reason: 'minimum_evidence_rule',
+          intent: userIntent
+        }
+      };
+    }
+    
     const aiEngine = new AIReplyEngine(process.env.OPENAI_API_KEY, ragModel, { timeoutMs: ragTimeoutMs });
     const assistHints = extractHintsFromChunks(top);
     const ragStyle = getRagStyle();
@@ -7220,6 +11748,13 @@ async function query(question, topK = 8, options = null) {
         logger.warn({ err: e.message }, '[RAG] Lexical fallback after AI failure failed');
       }
 
+      traceRagDecision({
+        source: 'rag-ai-error',
+        retrievalScore: confidenceScoreTop,
+        evidenceCount: top.length,
+        ragModel,
+        fallbackReason: 'ai-error'
+      });
       return {
         success: false,
         answer: null,
@@ -7267,6 +11802,45 @@ async function query(question, topK = 8, options = null) {
       finalAnswer = cleanAnswerLanguage(finalAnswer);
     }
 
+    // SANITIZE: remove any user-visible forbidden school names or mojibake artifacts
+    try {
+      const forbiddenPatterns = [
+        /\bSMK\s*TI\s*Bali\s*Global\b/gi,
+        /\bSMK\s*Pandawa\s*Bali\s*Global\b/gi,
+        /\bsekolah\s*tertentu\b/gi
+      ];
+      let containsForbidden = false;
+      for (const p of forbiddenPatterns) {
+        if (p.test(finalAnswer)) {
+          containsForbidden = true;
+          finalAnswer = finalAnswer.replace(p, '');
+        }
+      }
+
+      // Normalize mojibake artifacts using sanitizer helper, with conservative fallbacks
+      try {
+        finalAnswer = sanitizeWhatsappText(finalAnswer);
+      } catch (e) {}
+      // Extra-safe direct replacements for observed mojibake tokens
+      finalAnswer = finalAnswer
+        .replace(/ΓÇª/g, '...')
+        .replace(/ΓÇó/g, '-')
+        .replace(/ΓÇ—/g, '-')
+        .replace(/ΓÇö/g, '-')
+        .replace(/ΓÇ£/g, '"')
+        .replace(/ΓÇ¥/g, '"')
+        .replace(/ΓÇÿ/g, "'")
+        .replace(/ΓÇÖ/g, "'");
+
+      if (containsForbidden) {
+        finalAnswer = finalAnswer.trim();
+        // Append PMB guidance in place of removed specific school mentions
+        finalAnswer += '\n\nSilakan hubungi PMB untuk informasi sekolah yang mendapatkan potongan atau beasiswa khusus.';
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Failed to sanitize forbidden phrases');
+    }
+
     // [VALIDATOR] Final answer validation for HIGH confidence - check for hallucination, numeric grounding, entity consistency
     const tempRagResultHigh = {
       answer: finalAnswer,
@@ -7300,6 +11874,33 @@ async function query(question, topK = 8, options = null) {
       };
     }
 
+    if (opts && opts.returnDebug === true) {
+      traceRagDecision({
+        source: aiResult.model || 'ai',
+        retrievalScore: confidenceScoreTop,
+        evidenceCount: top.length,
+        ragModel,
+        fallbackReason: null
+      });
+      return {
+        success: true,
+        answer: finalAnswer,
+        source: aiResult.model || 'ai',
+        contexts: top,
+        contextSummary: buildMultiDocSummary(top, question),
+        confidenceScore: confidenceScoreTop,
+        confidenceTier: 'HIGH',
+        debug: debugCollector
+      };
+    }
+
+    traceRagDecision({
+      source: aiResult.model || 'ai',
+      retrievalScore: confidenceScoreTop,
+      evidenceCount: top.length,
+      ragModel,
+      fallbackReason: null
+    });
     return {
       success: true,
       answer: finalAnswer,
@@ -7319,6 +11920,28 @@ function getIndexPath() {
   return INDEX_PATH;
 }
 
+function parseCompactRupiahNumber(raw, opts = null) {
+  if (!raw && raw !== 0) return null;
+  let s = String(raw || '').trim();
+  if (!s) return null;
+
+  // Repair common OCR noise
+  s = s.replace(/[oO]/g, '0').replace(/[lI]/g, '1');
+
+  // Remove currency prefix like 'Rp' optionally followed by dot/space
+  s = s.replace(/^Rp[\s\.]*/i, '');
+
+  // Keep only digits, dots and commas
+  const digitsAndSep = s.replace(/[^0-9\.,]/g, '');
+  if (!digitsAndSep) return null;
+
+  // Remove thousand separators (both '.' and ',') — rupiah amounts are integers
+  const cleaned = digitsAndSep.replace(/[\.,]/g, '');
+  if (!/^[0-9]+$/.test(cleaned)) return null;
+  const n = parseInt(cleaned, 10);
+  return Number.isNaN(n) ? null : n;
+}
+
 module.exports = {
   ingestTrainingData,
   query,
@@ -7328,6 +11951,8 @@ module.exports = {
   formatRagAnswer,
   validateFinalAnswer,
   validateNumericGrounding,
+  parseCompactRupiahNumber,
+  parseFeeStructure,
   isSafeForInference,
   scoreSourceTrust,
   validateSourceTrust,
@@ -7337,7 +11962,15 @@ module.exports = {
   getRagStyle,
   normalizeProgramLabel,
   normalizeWaveLabel,
+  extractStructuredEntities,
+  extractAcademicIntent,
+  filterRelevantChunks,
+  validateAcademicProgramContexts,
   extractStructuredChunkMetadata,
-  tryStructuredExactCostAnswer
+  getChunkEntities,
+  getChunkScoreBreakdown,
+  tryStructuredExactCostAnswer,
+  tryStructuredProgramRecommendationAnswer,
+  tokenizeForRelevanceGuard
 };
 

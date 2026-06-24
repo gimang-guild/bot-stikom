@@ -456,6 +456,8 @@ const authRateLimitMax = parseInt(process.env.RATE_LIMIT_AUTH_MAX_REQUESTS || '3
 app.use('/auth', rateLimitMiddleware(authRateLimitMax, rateLimitWindow), createAuthRoute());
 
 // === INITIALIZE WHATSAPP PROVIDER ===
+// Diagnostic: mark start of WhatsApp provider initialization
+try { console.log('[SERVER_INIT] INITIALIZE_WHATSAPP_PROVIDER_START'); } catch (e) {}
 let provider = new MockWhatsAppProvider();
 
 const whatsappProvider = String(process.env.WHATSAPP_PROVIDER || '').toLowerCase();
@@ -522,6 +524,8 @@ if (whatsappProvider === 'business' || whatsappProvider === 'wati' || whatsappPr
 } else {
   logger.info('[Server] WhatsApp Provider: Mock (development)');
 }
+// Diagnostic: mark end of WhatsApp provider initialization
+try { console.log('[SERVER_INIT] INITIALIZE_WHATSAPP_PROVIDER_DONE'); } catch (e) {}
 
 // Forward provider 'message' events to internal /provider/webhook so
 // incoming messages (from providers that emit events) are processed by the app flow.
@@ -550,6 +554,8 @@ if (enableProviderForwarder && !provider.__providerForwarderAttached) {
 }
 
 // Mount router provider dengan injection adapter
+// Diagnostic: mark router mounting start
+try { console.log('[SERVER_INIT] MOUNTING_ROUTERS_START'); } catch (e) {}
 // Endpoint: POST /provider/webhook
 app.use('/provider', providerRouterFactory(provider));
 
@@ -580,6 +586,9 @@ app.use('/telegram', telegramRouterFactory(provider));
 const adminRateLimitMax = parseInt(process.env.RATE_LIMIT_ADMIN_MAX_REQUESTS || '50', 10);
 app.use('/admin', verifyToken, adminRateLimitMiddleware(adminRateLimitMax, rateLimitWindow), adminRouterFactory(provider));
 
+// Diagnostic: routers mounted
+try { console.log('[SERVER_INIT] MOUNTING_ROUTERS_DONE'); } catch (e) {}
+
 // === BROADCAST SCHEDULER ===
 // Jalankan background scheduler untuk memproses broadcast terjadwal
 const broadcastScheduler = new BroadcastScheduler(provider, 10000); // check setiap 10 detik
@@ -588,8 +597,12 @@ const disableScheduler =
   String(process.env.NODE_ENV || '').toLowerCase() === 'test' ||
   Boolean(process.env.JEST_WORKER_ID);
 
+// Diagnostic: broadcast scheduler initialization
+try { console.log('[SERVER_INIT] BROADCAST_SCHEDULER_INIT', { disabled: !!disableScheduler }); } catch (e) {}
 if (!disableScheduler) {
+  try { console.log('[SERVER_INIT] BROADCAST_SCHEDULER_STARTING'); } catch (e) {}
   broadcastScheduler.start();
+  try { console.log('[SERVER_INIT] BROADCAST_SCHEDULER_STARTED'); } catch (e) {}
 }
 
 // === ERROR HANDLING MIDDLEWARE ===
@@ -636,11 +649,19 @@ app.use((err, req, res, next) => {
 
 // Jalankan server
 const PORT = process.env.PORT || 4000;
+try { console.log('[SERVER_STARTING]', PORT); } catch (e) {}
 const server = app.listen(PORT, async () => {
+  try { console.log('[SERVER_LISTEN_CALLBACK_ENTER]', PORT); } catch (e) {}
   logger.info({ port: PORT, env: process.env.NODE_ENV || 'development' }, '[Server] Listening');
 
   // Initialize Redis untuk rate limiting (optional)
-  await initializeRedis();
+  try {
+    await initializeRedis();
+    try { console.log('[SERVER_READY]', PORT); } catch (e) {}
+  } catch (err) {
+    try { console.error('[SERVER_INIT_ERROR] initializeRedis failed', err && err.message ? err.message : err); } catch (e) {}
+    logger.error({ err: err && err.message ? err.message : err }, '[Server] initializeRedis failed');
+  }
 });
 
 // Prevent Node from crashing on unhandled server 'error' events (e.g., EADDRINUSE)

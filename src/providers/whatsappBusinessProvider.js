@@ -1,5 +1,7 @@
 const { WhatsAppProvider } = require('./whatsappProvider');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 function envTruthy(name, defaultValue = false) {
   const raw = process.env[name];
@@ -86,6 +88,23 @@ function isAllowedOutboundImageUrl(url) {
   }
 }
 
+function normalizeWhatsAppTarget(chatId) {
+  const raw = String(chatId || '').trim();
+  if (!raw) return '';
+  const cleaned = raw.replace(/^tel:/i, '').replace(/[^\d+]/g, '');
+  let digits = cleaned.replace(/\D/g, '');
+  if (!digits) return '';
+
+  if (digits.startsWith('0')) {
+    digits = '62' + digits.slice(1);
+  } else if (digits.startsWith('8')) {
+    digits = '62' + digits;
+  }
+
+  if (!/^\d{6,20}$/.test(digits)) return '';
+  return digits;
+}
+
 function isWhatsvaMode() {
   const provider = String(process.env.WHATSAPP_PROVIDER || '').toLowerCase().trim();
   const endpoint = String(process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase();
@@ -155,15 +174,26 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
       }
 
-      // Normalize chatId to digits-only and ensure it has country code
-      // (most providers use E.164 without '+', e.g. 62812xxxxxxx)
-      let to = String(chatId || '').trim();
-      let toDigits = to.replace(/\D/g, '');
-      if (toDigits) {
-        if (toDigits.startsWith('0')) toDigits = '62' + toDigits.slice(1);
-        else if (toDigits.startsWith('8')) toDigits = '62' + toDigits;
+      const normalizedChatId = normalizeWhatsAppTarget(chatId);
+      if (!normalizedChatId) {
+        const errMsg = `Invalid WhatsApp target: ${String(chatId || '')}`;
+        if (process.env.NODE_ENV !== 'production') {
+          console.warn('[WhatsAppBusiness] Skipping send in non-production mode: invalid WhatsApp target', {
+            chatId: String(chatId || ''),
+            message: safeTextForLog(message, 120)
+          });
+          this.emit('sent', { chatId: String(chatId || ''), message, ts: Date.now(), status: 'skipped', reason: 'invalid_target' });
+          return { success: true, skipped: true };
+        }
+        throw new Error(errMsg);
       }
-      const normalizedChatId = toDigits || to;
+
+      // TRACE: final message preview before any provider-specific send
+      try {
+        console.log('[TRACE_BEFORE_SEND]', message);
+      } catch (e) {
+        console.log('[TRACE_BEFORE_SEND] <unserializable message>');
+      }
 
       // Auto-detect: if callers accidentally send a bare image URL as text,
       // deliver it as a WhatsApp image message instead (WATI only).
@@ -208,6 +238,23 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
           console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WhatsVA. to=${maskChatId(normalizedChatId)} id=${messageId}`);
           this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
+
+          // Persistent audit log for provider send result
+          try {
+            const out = {
+              timestamp: new Date().toISOString(),
+              provider: 'whatsva',
+              chatId: normalizedChatId,
+              messageId: messageId || null,
+              success: true,
+              providerResponse: resp || null
+            };
+            const logPath = path.join(process.cwd(), 'tmp', 'provider_send_results.log');
+            fs.appendFileSync(logPath, JSON.stringify(out) + '\n', { encoding: 'utf8' });
+          } catch (e) {
+            console.error('[WhatsAppBusiness] Failed to write provider_send_results.log for WhatsVA:', e && e.message ? e.message : e);
+          }
+
           return { success: true, messageId, provider: 'whatsva', response: resp };
         } catch (err) {
           console.error('[WhatsAppBusiness] WhatsVA send failed:', err.message || err);
@@ -250,6 +297,23 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
           console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WATI. to=${maskChatId(normalizedChatId)} id=${messageId}`);
           this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
+
+          // Persistent audit log for provider send result
+          try {
+            const out = {
+              timestamp: new Date().toISOString(),
+              provider: 'wati',
+              chatId: normalizedChatId,
+              messageId: messageId || null,
+              success: true,
+              providerResponse: resp || null
+            };
+            const logPath = path.join(process.cwd(), 'tmp', 'provider_send_results.log');
+            fs.appendFileSync(logPath, JSON.stringify(out) + '\n', { encoding: 'utf8' });
+          } catch (e) {
+            console.error('[WhatsAppBusiness] Failed to write provider_send_results.log for WATI:', e && e.message ? e.message : e);
+          }
+
           return { success: true, messageId };
         } catch (err) {
           console.error('[WhatsAppBusiness] WATI send failed:', err.message || err);
@@ -287,6 +351,23 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         const messageId = Array.isArray(response?.id) ? response.id[0] : (response?.id || response?.requestid || null);
         console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via Fonnte. to=${maskChatId(normalizedChatId)} id=${messageId}`);
         this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
+
+        // Persistent audit log for provider send result
+        try {
+          const out = {
+            timestamp: new Date().toISOString(),
+            provider: 'fonnte',
+            chatId: normalizedChatId,
+            messageId: messageId || null,
+            success: true,
+            providerResponse: response || null
+          };
+          const logPath = path.join(process.cwd(), 'tmp', 'provider_send_results.log');
+          fs.appendFileSync(logPath, JSON.stringify(out) + '\n', { encoding: 'utf8' });
+        } catch (e) {
+          console.error('[WhatsAppBusiness] Failed to write provider_send_results.log for Fonnte:', e && e.message ? e.message : e);
+        }
+
         return { success: true, messageId, provider: 'fonnte', response };
       }
 
@@ -315,6 +396,22 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         messageId,
         status: 'sent'
       });
+
+      // Persistent audit log for provider send result (Meta Graph)
+      try {
+        const out = {
+          timestamp: new Date().toISOString(),
+          provider: 'meta',
+          chatId: normalizedChatId,
+          messageId: messageId || null,
+          success: true,
+          providerResponse: response || null
+        };
+        const logPath = path.join(process.cwd(), 'tmp', 'provider_send_results.log');
+        fs.appendFileSync(logPath, JSON.stringify(out) + '\n', { encoding: 'utf8' });
+      } catch (e) {
+        console.error('[WhatsAppBusiness] Failed to write provider_send_results.log for Meta:', e && e.message ? e.message : e);
+      }
 
       return { success: true, messageId };
     } catch (err) {

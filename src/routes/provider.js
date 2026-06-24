@@ -9,11 +9,15 @@ const path = require('path');
 const crypto = require('crypto');
 const { handleFSM, upsertSession } = require('../engine/fsm');
 const { findReplyByRules } = require('../engine/replyEngine');
-const { query: ragQuery } = require('../engine/ragEngine');
+const { query: ragQuery, extractStructuredEntities } = require('../engine/ragEngine');
 const { AnalyticsEngine } = require('../engine/analyticsEngine');
 const { appendChatMessage, getChatMessages } = require('../engine/chatLog');
 const { webSearchFallbackAnswer } = require('../engine/webSearchFallback');
 const { sanitizeWhatsappText } = require('../utils/textSanitizer');
+const { decorateBotAnswerText: decorateBotAnswerTextCore } = require('../engine/conversationalStyle');
+const { safeSessionUpsert: safeSessionUpsertBase } = require('../utils/sessionUpsert');
+const safeSessionUpsert = (...args) => safeSessionUpsertBase(prisma, ...args);
+const { buildHumanizedWhatsappReply } = require('../utils/whatsappFormatter');
 const { sendTelegramMessage } = require('../utils/telegram');
 const { createIncident, formatIncidentForTelegram } = require('../utils/incidentManager');
 
@@ -38,6 +42,10 @@ const HAS_BUNDLED_RAG_INDEX = checkBundledIndexAvailable();
 // - FSM (menu) diproses lebih dulu.
 // - Rule-based keyword reply diproses sebelum RAG untuk menghemat biaya,
 //   dan bisa dimatikan via DISABLE_KEYWORD_RULES=true.
+
+function stripKamuInginTahuHeader(text) {
+  return String(text || '').replace(/^[\s\u00A0\p{So}]*\s*Kamu\s+ingin\s+tahu[^\n]*\r?\n+/iu, '');
+}
 
 // expecting body: { chatId, text }
 module.exports = function (provider) {
@@ -394,9 +402,33 @@ module.exports = function (provider) {
       const row = await prisma.setting.findUnique({ where: { key: k }, select: { value: true } }).catch(() => null);
       const v = row && row.value ? String(row.value).trim() : '';
       return v || null;
-    } catch {
-      return null;
-    }
+          try {
+            const finalText = String(cleaned || '');
+            const headers = finalText.split(/\r?\n/).map(l => String(l || '').trim()).filter(Boolean);
+            const headerMatch = headers.length > 0 ? headers[0].match(/(?:.*?Program Studi)\s+(.+)$/i) : null;
+            const headerProgram = headerMatch ? String(headerMatch[1]).trim().replace(/[\.:]$/,'') : null;
+            const allMatches = Array.from(finalText.matchAll(/(?:.*?Program Studi)\s+(.+?)(?=[\.|\n]|$)/ig));
+            const bodyProgram = allMatches.length > 1 ? String(allMatches[1][1]).trim().replace(/[\.:]$/,'') : (allMatches.length === 1 ? String(allMatches[0][1]).trim().replace(/[\.:]$/,'') : null);
+            console.log('[TRACE_COST_RESPONSE]', {
+              headerProgram,
+              bodyProgram,
+              finalProgram: headerProgram || bodyProgram || null,
+              preview: String(finalText || '').slice(0, 240)
+            });
+          } catch (e) {
+            console.log('[TRACE_COST_RESPONSE_ERROR]', { err: e && e.message ? e.message : String(e), preview: String(cleaned || '').slice(0, 240) });
+          }
+        } catch (e) {}
+        // Snapshot session after preparing final message
+        try {
+          const outDir = path.join(__dirname, '..', '..', 'tmp');
+          if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+          try {
+            const afterSession = await prisma.session.findUnique({ where: { chatId: toChatId } }).catch(() => null);
+            fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_SESSION_AFTER', chatId: toChatId, session: (afterSession && afterSession.data) ? afterSession.data : null }) + '\n');
+          } catch (e) {}
+        } catch (e) {}
+        await sendBotMessageOriginal(toChatId, cleaned);
   }
 
   function inferDivisionKeyFromQuestion(questionText) {
@@ -467,7 +499,15 @@ module.exports = function (provider) {
   // Intent detection for better RAG filtering
   function detectIntent(question) {
     const q = String(question || '').toLowerCase().trim();
-    if (/\b(harga|biaya|mahal|murah|pendaftaran|dpp|ukt|potongan|diskon|kuliah|pendidikan|bayar|total)\b/.test(q)) return 'COST';
+    const careerSignal = /\b(coding|ngoding|programmer|software engineer|software\s+engineer|data analyst|ai engineer|ai\s+engineer|cyber security|cybersecurity)\b/.test(q);
+    if (careerSignal) return 'ACADEMIC_PROGRAM';
+    const programSignal = /\b(si|ti|bd|sk|mi|rpl|sistem informasi|teknologi informasi|bisnis digital|sistem komputer|manajemen informatika|rekayasa perangkat lunak)\b/.test(q);
+    const academicSignal = /\b(apa\s+itu|belajar\s+apa|mata\s+kuliah|kurikulum|fokus|prospek\s+kerja|karir|coding|ngoding|akreditasi|konsentrasi|bidang\s+keahlian|jurusan\s+apa|apa\s+yang\s+dipelajari)\b/.test(q);
+    // Recommendation signals: hobby/interest → ask which program fits
+    const recommendSignal = /\b(suka\s+ngoding|suka\s+bikin\s+aplikasi|suka\s+aplikasi|suka\s+komputer|suka\s+teknologi|cocok\s+(jurusan|masuk\s+jurusan)|jurusan\s+yang\s+sesuai|minat\s+jurusan|rekomendasi\s+jurusan)\b/.test(q);
+    if (/\b(harga|biaya|mahal|murah|pendaftaran|gelombang|dpp|ukt|potongan|diskon|kuliah|pendidikan|bayar|total)\b/.test(q)) return 'COST';
+    if (programSignal && academicSignal) return 'ACADEMIC_PROGRAM';
+    if (recommendSignal) return 'ACADEMIC_PROGRAM';
     if (/\b(ada\s+ga|ada\s+gak|ada\s+tidak)\b/.test(q) && /\b(internasional|double degree|dual degree|dnui|help|utb|program|kelas\s+internasional|kelas\s+nasional|china|bali|online)\b/.test(q)) return 'PROGRAM';
     if (/\b(internasional|double degree|dual degree|dnui|help|utb|china|bali|online|program|kelas)\b/.test(q)) return 'PROGRAM';
     if (/\b(jadwal|gelombang|daftar|pendaftaran|deadline|tanggal)\b/.test(q)) return 'SCHEDULE';
@@ -475,6 +515,63 @@ module.exports = function (provider) {
     if (/\b(beasiswa|scholarship|potongan|diskon)\b/.test(q)) return 'SCHOLARSHIP';
     if (/\b(ukm|ormawa|organisasi|mahasiswa)\b/.test(q)) return 'UKM';
     return 'GENERAL';
+  }
+
+  function simplifyMultiIntentSubject(subject) {
+    if (!subject) return 'program studi';
+    let s = String(subject || '').trim().replace(/[?!.]+$/g, '').trim();
+    s = s.replace(/\b(apa saja|daftar|list|jenis|yang tersedia|yang ada|ada|ada tidak|ada ga|ada gak)\b/gi, '').trim();
+    if (/^(program studi|prodi|jurusan)\b/i.test(s)) return 'program studi';
+    if (!s) return 'program studi';
+    return s;
+  }
+
+  // Split potential multi-intent questions into intent clauses.
+  // Returns array of clause texts (at least one).
+  function splitIntoIntents(rawText) {
+    const t = String(rawText || '').trim();
+    if (!t) return [t];
+
+    // Quick check for explicit conjunctions signaling multiple asks
+    const conjRe = /\b(?:dan|serta|lalu|kemudian|beserta)\b|,\s*/i;
+    if (!conjRe.test(t)) return [t];
+
+    // Split by common conjunctions and commas
+    const parts = t.split(/\b(?:dan|serta|lalu|kemudian|beserta)\b|,\s*/i)
+      .map(p => String(p || '').trim())
+      .filter(Boolean);
+
+    if (parts.length <= 1) return [t];
+
+    // If subsequent parts are short and referential (e.g. "apa kelebihannya", "bagaimana prospeknya"),
+    // attach subject/context from the first clause for clarity.
+    const first = parts[0] || t;
+    const rawSubject = (typeof extractSpecificProgramHint === 'function' && extractSpecificProgramHint(first))
+      || (typeof extractProgramHint === 'function' && extractProgramHint(first))
+      || first.split(/[?.!]/)[0] || first;
+    const subject = simplifyMultiIntentSubject(rawSubject);
+
+    const normalized = parts.map((p, idx) => {
+      const low = String(p || '').toLowerCase();
+      // common short follow-ups that need subject
+      if (idx > 0 && /^(apa\b|apa saja\b|apa itu\b|apa kelebihan|apa kelebihannya|kelebihannya|kelebihan)\b/i.test(low)) {
+        // make it a full question referencing the subject
+        return `Apa kelebihan ${subject.replace(/\?+$/,'').trim()}?`;
+      }
+      if (idx > 0 && /^(bagaimana\b|bagaimana prospek|prospek|prospeknya|prospek kerjanya)\b/i.test(low)) {
+        return `Bagaimana prospek kerja ${subject.replace(/\?+$/,'').trim()}?`;
+      }
+      if (idx > 0 && /^(berapa\b|berapa biaya|biaya)\b/i.test(low)) {
+        return `Berapa biaya kuliah ${subject.replace(/\?+$/,'').trim()}?`;
+      }
+      if (idx > 0 && /^(syarat|persyaratan|apa syarat|apa persyaratan)\b/i.test(low)) {
+        return `Apa saja persyaratan ${subject.replace(/\?+$/,'').trim()}?`;
+      }
+      // otherwise return clause as-is
+      return p;
+    });
+
+    return normalized.filter(Boolean);
   }
 
   // Relevance filter to avoid irrelevant contexts
@@ -492,13 +589,15 @@ module.exports = function (provider) {
       return false;
     }
 
-    // Keyword overlap check
-    const questionWords = q.split(/\s+/).filter(w => w.length > 2);
-    const contextWords = ctx.split(/\s+/).filter(w => w.length > 2);
+    // Keyword overlap check with support for short program aliases
+    const questionWords = q.split(/\s+/).filter(w => w.length > 2 || /\b(si|ti|bd|sk|mi|dkv|trpl|tk|mm|an|dg|rpl|dnui|utb|help)\b/i.test(w));
+    const contextWords = ctx.split(/\s+/).filter(w => w.length > 2 || /\b(si|ti|bd|sk|mi|dkv|trpl|tk|mm|an|dg|rpl|dnui|utb|help)\b/i.test(w));
     const overlap = questionWords.filter(word => contextWords.includes(word)).length;
     const overlapRatio = overlap / Math.max(questionWords.length, 1);
+    const aliasProgramMatch = /\b(si|ti|bd|sk|mi|dkv|trpl|tk|mm|an|dg|rpl|dnui|utb|help)\b/i.test(q)
+      && /\b(sistem informasi|teknologi informasi|bisnis digital|sistem komputer|manajemen informatika|desain komunikasi visual|teknologi rekayasa perangkat lunak|teknologi komputer|multimedia|animasi|desain grafis|rekayasa perangkat lunak|dnui|utb|help university)\b/i.test(ctx);
 
-    return overlapRatio >= 0.1 || overlap >= 2; // At least 10% overlap or 2 matching words
+    return overlapRatio >= 0.1 || overlap >= 2 || aliasProgramMatch; // At least 10% overlap or 2 matching words, or program alias/full-name match
   }
 
   function isJestOrTestEnv() {
@@ -588,6 +687,17 @@ module.exports = function (provider) {
   }
 
   async function ragQueryWithEval(chatId, question, topK, options) {
+    try {
+      console.log('[TRACE_PROVIDER_ENTER]', { chatId, question: String(question || '').slice(0,200), topK, options: (options && typeof options === 'object') ? options : null });
+      try {
+        const outDir = path.join(__dirname, '..', '..', 'tmp');
+        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+        const logPath = path.join(outDir, 'provider_traces.log');
+        fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_ENTER', chatId, question: String(question || '').slice(0,200), topK }) + '\n');
+      } catch (e) {}
+    } catch (e) {}
+
+            
     const answerHasOutboundImageMarker = (text) => {
       const t = String(text || '');
       if (!t.trim()) return false;
@@ -665,12 +775,64 @@ module.exports = function (provider) {
       merged._comparisonMeta = comparisonMeta;
     }
 
+    let originalQuery = String(question || '').trim();
+    const effectiveQueryEntities = (typeof extractStructuredEntities === 'function') ? extractStructuredEntities(effectiveQuestion) : {};
+    try {
+      console.log('[TRACE_RAG_QUERY_ENTITIES]', {
+        originalQuery,
+        effectiveQuestion,
+        divisionKey,
+        effectiveQueryEntities
+      });
+    } catch (e) {}
+
+    // Enable verbose RAG debug output for tracing when configured in env.
+    try {
+      if (process.env.RAG_AUDIT_LOGGING === 'true' || process.env.RAG_DEBUG_CHUNK_SCORING === 'true') {
+        merged.returnDebug = true;
+        // Also relax minScore to capture broader contexts for auditing if explicitly requested
+        if (typeof merged.minScore !== 'number') merged.minScore = (typeof merged.minScore === 'undefined') ? 0 : merged.minScore;
+      }
+    } catch (e) {}
+
     // Prefer deterministic bundled-index answer for fee/total cost questions when available.
     let ragResult = null;
     try {
       const qForDet = String(questionForDivision || question || '').trim();
+      const augmentedQuery = String(questionForDivision || '').trim();
+      const costCheckInput = originalQuery;
+      const providerIntentOnOriginal = detectIntent(originalQuery);
+      try { console.log('[TRACE_INTENT_PROVIDER]', { providerIntentOnOriginal, originalQuery }); } catch(e) {}
+      const isCostIntent = providerIntentOnOriginal === 'COST' || /\b(?:biaya|dpp|pendaftaran|gelombang|ukt|cicilan|total biaya|harga)\b/i.test(costCheckInput);
+      try {
+        logger.info({ originalQuery, augmentedQuery, costCheckInput, providerIntentOnOriginal, isCostIntent }, '[TRACE_COST_CHECK_INPUT]');
+      } catch (e) {}
       const feeChoice = (typeof parseFeeDetailChoice === 'function') ? parseFeeDetailChoice(qForDet) : null;
       const wantsTotal = (typeof isTotalCostRequest === 'function') ? !!isTotalCostRequest(qForDet) : false;
+
+      // Scholarship hint augmentation: only add hint when the ORIGINAL query
+      // explicitly references a scholarship (or provider intent strongly indicates it).
+      // This avoids converting cost queries into scholarship-focused RAG prompts.
+      try {
+        const scholarshipNameForHint = extractScholarshipName(originalQuery);
+        if (!scholarshipNameForHint && opts && typeof opts.answerQuestion === 'string') {
+          // Do not infer scholarship hint from the anchored answerQuestion; only
+          // respect explicit scholarship mentions in the user's original query.
+        }
+        if (scholarshipNameForHint || providerIntentOnOriginal === 'SCHOLARSHIP') {
+          const scholarshipHint = `Fokus pada beasiswa ${scholarshipNameForHint || ''}`.trim();
+          if (scholarshipHint && !String(question || '').includes(scholarshipHint)) {
+            question = `${String(question || '').trim()}\n\n${scholarshipHint}`.trim();
+          }
+          if (opts.answerQuestion && String(opts.answerQuestion).trim()) {
+            if (!String(opts.answerQuestion).includes(scholarshipHint)) {
+              opts.answerQuestion = `${String(opts.answerQuestion).trim()}\n\n${scholarshipHint}`;
+            }
+          } else {
+            opts.answerQuestion = question;
+          }
+        }
+      } catch (e) {}
 
       // Determine if bundled index fallback is allowed (best-effort)
       let allowBundledIndexLocal = false;
@@ -683,31 +845,57 @@ module.exports = function (provider) {
         allowBundledIndexLocal = HAS_BUNDLED_RAG_INDEX;
       }
 
-      let programHintDet = (typeof extractProgramHint === 'function') ? extractProgramHint(qForDet) : null;
+      const activeProgramDebug = getActiveProgram({ chatId, userText: qForDet, sessionData });
+      const programHintDet = activeProgramDebug && activeProgramDebug.activeProgram ? String(activeProgramDebug.activeProgram) : null;
       let gelDet = (typeof parseGelombang === 'function') ? parseGelombang(qForDet) : null;
 
-      // Fallback: if program/gelombang not explicit in this question, try session hints
+      // Fallback: if gelombang not explicit in this question, try session hints.
+      // Program hints are resolved centrally through getActiveProgram().
       try {
-        if (!programHintDet && sessionData && sessionData.lastProgramHint) {
-          programHintDet = sessionData.lastProgramHint;
-        }
         if (!gelDet) {
-          // Fallback to session pending gelombang if not found in current question
           const pending = sessionData && sessionData.pendingTotalCost ? sessionData.pendingTotalCost : null;
           if (pending && pending.gelombang) {
             const parsed = (typeof parseGelombang === 'function') ? parseGelombang(pending.gelombang) : null;
             gelDet = parsed || pending.gelombang;
           } else {
-              const lastBot = (typeof getLastBotMessageFromSessionData === 'function') ? getLastBotMessageFromSessionData(sessionData) : null;
-              if (lastBot) {
-                const parsed = (typeof parseGelombang === 'function') ? parseGelombang(lastBot) : null;
-                if (parsed) gelDet = parsed;
-              }
+            const lastBot = (typeof getLastBotMessageFromSessionData === 'function') ? getLastBotMessageFromSessionData(sessionData) : null;
+            if (lastBot) {
+              const parsed = (typeof parseGelombang === 'function') ? parseGelombang(lastBot) : null;
+              if (parsed) gelDet = parsed;
+            }
           }
         }
       } catch (e) {
         // Non-fatal: continue without session fallbacks if something goes wrong
       }
+
+      const sessionProgram = activeProgramDebug && activeProgramDebug.sessionProgram ? String(activeProgramDebug.sessionProgram) : null;
+      const sessionRegistrationFlowProgram = (typeof sessionData !== 'undefined' && sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program) ? String(sessionData.registrationFlow.program) : null;
+      try {
+        console.log('[TRACE_COST_PROGRAM_SESSION]', {
+          chatId,
+          programHintDet,
+          gelDet,
+          sessionProgram,
+          sessionRegistrationFlowProgram,
+          pendingTotalCost: (typeof sessionData !== 'undefined' && sessionData && sessionData.pendingTotalCost) ? sessionData.pendingTotalCost : null
+        });
+      } catch (e) {}
+      try {
+        console.log('[TRACE_COST_PROGRAM_RAG]', {
+          chatId,
+          originalQuery,
+          effectiveQuestion,
+          divisionKey,
+          programHintDet,
+          gelDet,
+          providerIntentOnOriginal,
+          isCostIntent,
+          sessionProgram,
+          sessionRegistrationFlowProgram,
+          answerQuestion: opts && opts.answerQuestion ? String(opts.answerQuestion).trim() : null
+        });
+      } catch (e) {}
 
       // Previously this provider used a local bundled-index deterministic lookup
       // (`buildDeterministicMustPayTotalAnswerFromBundledIndex`) which could diverge
@@ -717,10 +905,56 @@ module.exports = function (provider) {
       // and live provider responses.
 
       if (!ragResult) {
-        ragResult = await ragQuery(effectiveQuestion, topK, merged);
+        // Early skip: when bundled index is available and this looks like a
+        // deterministic fee question (fast-fee), avoid calling ragQuery so
+        // upstream deterministic handlers can take precedence.
+        let shouldSkipRag = false;
+        try {
+          // Honor an explicit session-level skip flag if set earlier in the
+          // request processing pipeline.
+          if (sessionData && sessionData._skipRagForFastFee) {
+            shouldSkipRag = true;
+            try {
+              const outDir = path.join(__dirname, '..', '..', 'tmp');
+              if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+              const logPath = path.join(outDir, 'provider_traces.log');
+              fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_RAG_FOR_FAST_FEE', chatId, reason: 'session_flag' }) + '\n');
+            } catch (e) {}
+          }
+
+          const qForDetLocal = String(questionForDivision || question || '').trim();
+          const feeChoiceLocal = (typeof parseFeeDetailChoice === 'function') ? parseFeeDetailChoice(qForDetLocal) : null;
+          if (!shouldSkipRag && allowBundledIndexLocal && typeof allowFastFeeFor === 'function' && allowFastFeeFor(qForDetLocal, { feeChoice: !!(feeChoiceLocal === 'breakdown'), pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) })) {
+            shouldSkipRag = true;
+            try {
+              const outDir = path.join(__dirname, '..', '..', 'tmp');
+              if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+              const logPath = path.join(outDir, 'provider_traces.log');
+              fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_RAG_FOR_FAST_FEE', chatId, query: qForDetLocal }) + '\n');
+            } catch (e) {}
+          }
+        } catch (e) {}
+
+        if (!shouldSkipRag) {
+          try { console.log('[TRACE_PROVIDER_BEFORE_RAG]', { chatId, effectiveQuestion: String(effectiveQuestion || '').slice(0,200), topK, merged: { divisionKey: merged && merged.divisionKey, minScore: merged && merged.minScore } }); } catch (e) {}
+          try {
+            const outDir = path.join(__dirname, '..', '..', 'tmp');
+            if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+            const logPath = path.join(outDir, 'provider_traces.log');
+            fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_BEFORE_RAG', chatId, effectiveQuestion: String(effectiveQuestion || '').slice(0,200), topK }) + '\n');
+          } catch (e) {}
+          ragResult = await ragQuery(effectiveQuestion, topK, merged);
+        }
       }
     } catch (e) {
       logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] ragQueryWithEval deterministic pre-check failed');
+      try { console.log('[TRACE_PROVIDER_BEFORE_RAG]', { chatId, effectiveQuestion: String(effectiveQuestion || '').slice(0,200), topK, merged: { divisionKey: merged && merged.divisionKey, minScore: merged && merged.minScore } }); } catch (e) {}
+      try {
+        const outDir = path.join(__dirname, '..', '..', 'tmp');
+        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+        const logPath = path.join(outDir, 'provider_traces.log');
+        fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_BEFORE_RAG', chatId, effectiveQuestion: String(effectiveQuestion || '').slice(0,200), topK }) + '\n');
+      } catch (e) {}
       ragResult = await ragQuery(effectiveQuestion, topK, merged);
     }
 
@@ -744,6 +978,105 @@ module.exports = function (provider) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Cross-division RAG fallback failed');
+    }
+
+    try {
+      console.log('[TRACE_PROVIDER_AFTER_RAG]', {
+        chatId,
+        ragSummary: {
+          success: ragResult && ragResult.success ? true : false,
+          source: ragResult && ragResult.source ? ragResult.source : null,
+          contexts: Array.isArray(ragResult && ragResult.contexts) ? ragResult.contexts.length : 0,
+          answerPreview: String((ragResult && (ragResult.answer || (Array.isArray(ragResult && ragResult.contexts) && ragResult.contexts[0] && (ragResult.contexts[0].excerpt || ragResult.contexts[0].chunk)))) || '').slice(0,200)
+        }
+      });
+      try {
+        const outDir = path.join(__dirname, '..', '..', 'tmp');
+        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+        const logPath = path.join(outDir, 'provider_traces.log');
+        fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_AFTER_RAG', chatId, rag: { success: ragResult && ragResult.success, source: ragResult && ragResult.source, contexts: Array.isArray(ragResult && ragResult.contexts) ? ragResult.contexts.length : 0 } }) + '\n');
+      } catch (e) {}
+    } catch (e) {}
+
+    const queryEntities = effectiveQueryEntities;
+    const finalContextSources = Array.isArray(ragResult?.contexts)
+      ? Array.from(new Set(ragResult.contexts.map(c => c.filename || c.trainingId || c.id).filter(Boolean)))
+      : [];
+
+    const providerRagDebug = {
+      query: effectiveQuestion,
+      detectedIntent: detectIntent(effectiveQuestion),
+      programHint: queryEntities && queryEntities.program ? queryEntities.program : null,
+      queryEntities,
+      selectedChunkCount: Array.isArray(ragResult?.contexts) ? ragResult.contexts.length : 0,
+      selectedChunks: Array.isArray(ragResult?.contexts)
+        ? ragResult.contexts.slice(0, 8).map(c => ({ id: c.id, filename: c.filename, score: c.score, category: c.category }))
+        : [],
+      finalContextSources,
+      sourceFiles: finalContextSources,
+      ragScore: ragResult ? ragResult.score : null,
+      ragSource: ragResult ? ragResult.source : null,
+      ragSuccess: ragResult ? ragResult.success : null,
+    };
+
+    const detectedScholarship = extractScholarshipName(question) || extractScholarshipName(opts.answerQuestion || '');
+    const isDefinitionQuery = typeof originalQuery === 'string' && /\bapa\s+itu\b|\bapa\s+yang\s+dimaksud\b|\bdefinisi\b/i.test(String(originalQuery || effectiveQuestion));
+    const topRetrievedChunks = Array.isArray(ragResult?.contexts)
+      ? ragResult.contexts.slice(0, Math.min(5, ragResult.contexts.length)).map(c => {
+        const chunkProgram = c && c.chunk ? (typeof extractStructuredEntities === 'function' ? extractStructuredEntities(c.chunk).program : null) : null;
+        return {
+          id: c.id || null,
+          trainingId: c.trainingId || null,
+          filename: c.filename || null,
+          score: typeof c.score === 'number' ? c.score : null,
+          program: chunkProgram,
+          preview: String(c.chunk || c.text || '').trim().slice(0, 120)
+        };
+      })
+      : [];
+    const selectedChunk = topRetrievedChunks.length > 0 ? topRetrievedChunks[0] : null;
+    console.log('[TRACE_RAG_SCHOLARSHIP]', { detectedScholarship, topRetrievedChunks, selectedChunk });
+    try {
+      const ragIntent = (typeof detectIntent === 'function') ? detectIntent(String(ragResult && ragResult.answer || '')) : null;
+      console.log('[TRACE_INTENT_RAG]', { ragIntent, ragSource: ragResult && ragResult.source });
+    } catch (e) {}
+
+    if (isDefinitionQuery) {
+      try {
+        console.log('[TRACE_DEF_RAG_MATCH]', {
+          originalQuery,
+          effectiveQuestion,
+          detectedIntent: detectIntent(effectiveQuestion),
+          queryEntities,
+          ragSource: ragResult && ragResult.source,
+          ragScore: ragResult && ragResult.score,
+          selectedChunk,
+          topRetrievedChunks,
+          finalContextSources
+        });
+      } catch (e) {}
+    }
+
+    logger.info({ providerRagDebug }, '[Provider] RAG selection debug');
+    try {
+      const sessionProgram = activeProgramDebug && activeProgramDebug.sessionProgram ? String(activeProgramDebug.sessionProgram) : null;
+      console.log('[TRACE_COST_PROGRAM_RAG_FINAL]', {
+        chatId,
+        originalQuery,
+        effectiveQuestion,
+        programHintDet: (typeof programHintDet !== 'undefined' ? programHintDet : null),
+        sessionProgram,
+        selectedChunkCount: Array.isArray(ragResult?.contexts) ? ragResult.contexts.length : 0,
+        ragResultSource: ragResult ? ragResult.source : null,
+        ragResultSuccess: ragResult ? ragResult.success : null,
+        hasAnswer: !!(ragResult && ragResult.answer)
+      });
+    } catch (e) {}
+    if (process.env.RAG_DEBUG_LOGS === 'true') {
+      console.log('[Provider] RAG selection debug', JSON.stringify(providerRagDebug, null, 2));
+      console.log('[Provider] Program Hint:', providerRagDebug.programHint || '<none>');
+      console.log('[Provider] Final Context Sources:');
+      providerRagDebug.finalContextSources.forEach((src, idx) => console.log(`${idx + 1}. ${src}`));
     }
 
     // If the retrieved contexts contain an outbound image marker, attach it to the answer.
@@ -790,6 +1123,8 @@ module.exports = function (provider) {
             // Attempt to extract structured components from the RAG answer.
             let extracted = extractFeeBasicsFromSection(String(ragResult.answer || ''));
             const programHint = extractProgramHint(qForCheck) || extractProgramHint(opts && opts.answerQuestion ? opts.answerQuestion : question) || null;
+            // Whether the RAG source is already a canonical fee-structured response.
+            const isFeeRagSource = /rag-fee-(breakdown|structured)/i.test(String(ragResult.source || ''));
 
             // If extraction from RAG answer is incomplete or missing important parts (e.g. pendaftaran/DPP),
             // try to merge values from trainingData rows in the DB that mention the program.
@@ -1050,29 +1385,65 @@ module.exports = function (provider) {
                 // swallow logging errors
               }
 
-              const structured = buildFastFeeAnswer(
-                programHint || prog || '',
-                'breakdown',
-                feeBasics,
-                {
-                  wave: waveForFallback,
-                  discountTable: discountTableToUse,
-                  dppScholarTable: dppScholarTableToUse
+              // Prefer canonical feeStruct from RAG if available (ensures original PDF chunks used).
+              let structured = null;
+              if (ragResult && ragResult.feeStruct) {
+                const fs = ragResult.feeStruct;
+                const lines = [];
+                lines.push(`Program Studi: ${fs.program || (fs.programLabel || 'Tidak tersedia')}`);
+                lines.push('');
+                lines.push('Biaya Pendaftaran:');
+                lines.push(`- Biaya Pendaftaran: ${fs.registrationFee || '(tidak tercantum)'} `);
+                lines.push(`- Potongan Pendaftaran: ${fs.registrationDiscount || '(tidak tercantum)'} `);
+                if (fs.registrationFee && fs.registrationDiscount) {
+                  try {
+                    const num = (v)=>parseInt(String(v).replace(/[^0-9]/g,''),10)||0;
+                    const totalReg = num(fs.registrationFee) - num(fs.registrationDiscount);
+                    lines.push(`- Total Pendaftaran: Rp ${totalReg.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.')} `);
+                  } catch(e){ lines.push(`- Total Pendaftaran: (tidak terhitung)`); }
+                } else {
+                  lines.push(`- Total Pendaftaran: ${fs.totalPendaftaran || '(tidak tercantum)'} `);
                 }
-              );
-              if (structured) {
+                lines.push('');
+                lines.push('DPP:');
+                lines.push(`- DPP: ${fs.dpp || '(tidak tercantum)'} `);
+                lines.push('');
+                lines.push('Biaya Perlengkapan:');
+                lines.push(`- Jas Almamater: ${fs.uniformFee || fs.atribut1 || '(tidak tercantum)'} `);
+                lines.push(`- Topi: ${fs.capFee || '(tidak tercantum)'} `);
+                lines.push(`- Kaos: ${fs.shirtFee || fs.atribut2 || '(tidak tercantum)'} `);
+                lines.push(`- Tas: ${fs.bagFee || '(tidak tercantum)'} `);
+                lines.push(`- GMTI: ${fs.gmtiFee || '(tidak tercantum)'} `);
+                lines.push('');
+                lines.push(`Subtotal Awal Masuk: ${fs.subtotalAwalMasuk || fs.totalAwalMasuk || '(tidak tercantum)'} `);
+                lines.push('');
+                lines.push(`Potongan DPP: ${fs.dppDiscount || '(tidak tercantum)'} `);
+                lines.push('');
+                lines.push(`Total Biaya Masuk: ${fs.totalAwalMasuk ? fs.totalAwalMasuk : (fs.subtotalAwalMasuk ? fs.subtotalAwalMasuk : '(tidak tercantum)')}`);
+                lines.push('');
+                lines.push(`Biaya Pendidikan per Semester (UKT): ${fs.ukt || fs.semester || '(tidak tercantum)'} `);
+                try {
+                  const srcs = Array.isArray(fs.sourceChunks) ? fs.sourceChunks.map(s=>s && (s.sourceFile||s.filename)).filter(Boolean) : [];
+                  if (srcs.length) {
+                    lines.push('');
+                    lines.push('Sumber:');
+                    for (const s of srcs) lines.push(`- ${s}`);
+                  }
+                } catch(e){}
+                structured = lines.join('\n');
                 ragResult.answer = structured;
               } else {
-                // If we couldn't build a structured reply, append scholarships + final prompt.
+                // If we couldn't build a structured reply from RAG, append scholarships + final prompt.
                 const needsPostamble = !/Untuk meringankan biaya|Beasiswa KIP|Apakah Kakak ingin dijelaskan tentang\?/i.test(ragResult.answer);
-                if (needsPostamble) {
+                const shouldAppendFeeScholarshipPostamble = !isFeeRagSource && !isCostIntent;
+                if (needsPostamble && shouldAppendFeeScholarshipPostamble) {
                   const postamble = [
                     'Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:',
                     '* Beasiswa KIP',
                     '* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)',
                     '* Beasiswa Prestasi',
                     '* Beasiswa Yayasan',
-                    '* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global',
+                    'Silakan hubungi PMB untuk informasi sekolah yang mendapatkan potongan atau beasiswa khusus.',
                     '* Kuliah Sambil Kerja di Luar Negeri',
                     '',
                     'Apakah Kakak ingin dijelaskan tentang?',
@@ -1087,14 +1458,15 @@ module.exports = function (provider) {
             } else {
               // No structured numbers found — just append scholarships + prompt if missing.
               const needsPostamble = !/Untuk meringankan biaya|Beasiswa KIP|Apakah Kakak ingin dijelaskan tentang\?/i.test(ragResult.answer);
-              if (needsPostamble) {
+              const shouldAppendFeeScholarshipPostamble = !isFeeRagSource && !isCostIntent;
+              if (needsPostamble && shouldAppendFeeScholarshipPostamble) {
                 const postamble = [
                   'Untuk meringankan biaya, tersedia berbagai macam beasiswa yang bisa dimanfaatkan sesuai syarat dan ketentuan yang berlaku termasuk:',
                   '* Beasiswa KIP',
                   '* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)',
                   '* Beasiswa Prestasi',
                   '* Beasiswa Yayasan',
-                  '* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global',
+                    'Silakan hubungi PMB untuk informasi sekolah yang mendapatkan potongan atau beasiswa khusus.',
                   '* Kuliah Sambil Kerja di Luar Negeri',
                   '',
                   'Apakah Kakak ingin dijelaskan tentang?',
@@ -1535,13 +1907,53 @@ module.exports = function (provider) {
 
     // Central guard: allow fast fee answers only when caller explicitly requested
     // fee info or when we're in an active pending fee/menu flow.
+    // Restored behavior: prefer deterministic fast-path when the user clearly
+    // requests fee information or we're in a pending follow-up flow.
     function allowFastFeeFor(routeText, opts) {
-      const o = opts || {};
-      if (o.force) return true;
-      // feeChoice flag should not bypass explicit fee question check; only allow if actually asking about fees
-      if (o.feeChoice && isExplicitFeeQuestion(routeText)) return true;
-      if (o.pendingMenuCost || o.pendingFeeBreakdownOffer || o.pendingFeeDetail || o.pendingRegistrationCostOffer) return isExplicitFeeQuestion(routeText);
-      return isExplicitFeeQuestion(routeText);
+      const q = String(routeText || '').trim();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const feeChoice = !!o.feeChoice;
+      const pendingOffer = !!o.pendingFeeBreakdownOffer;
+
+      // Emit a quick trace for decision entry
+      try {
+        const outDir = path.join(__dirname, '..', '..', 'tmp');
+        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+        fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_FAST_FEE_CHECK', query: String(q).slice(0, 200), opts: { feeChoice, pendingOffer } }) + '\n');
+      } catch (e) {}
+
+      let isExplicit = false;
+      try { isExplicit = isExplicitFeeQuestion(q); } catch (e) { isExplicit = false; }
+
+      let hasProgram = false;
+      try {
+        hasProgram = !!(
+          (typeof extractSpecificProgramHint === 'function' && extractSpecificProgramHint(q)) ||
+          (typeof extractProgramHint === 'function' && extractProgramHint(q)) ||
+          (typeof extractDualDegreeHint === 'function' && extractDualDegreeHint(q)) ||
+          (typeof parseS1ProgramChoice === 'function' && parseS1ProgramChoice(q))
+        );
+      } catch (e) { hasProgram = false; }
+
+      // 1) Explicit fee questions should use fast-path.
+      if (isExplicit) {
+        return true;
+      }
+
+      // 2) If caller indicates a feeChoice (breakdown/semester/pendaftaran) and
+      //    the message contains a program hint or we are in a pending follow-up,
+      //    allow fast-path so follow-ups are deterministic.
+      if (feeChoice && (hasProgram || pendingOffer)) {
+        return true;
+      }
+
+      // 3) Short program-specific fee questions (e.g., "biaya HELP?") -> allow
+      if (feeChoice && hasProgram && q.length <= 80) {
+        return true;
+      }
+
+      // Otherwise skip fast-path and persist the reason
+      return false;
     }
 
     function logRouteDecision(query, detectedProgram, intent, isFeeQuestionFlag, selectedRoute) {
@@ -1595,6 +2007,19 @@ module.exports = function (provider) {
     return s;
   }
 
+  function titleCaseWords(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    return s
+      .toLowerCase()
+      .replace(/\b[a-z0-9]/g, (match) => match.toUpperCase())
+      .replace(/\bD3\b/gi, 'D3')
+      .replace(/\bS2\b/gi, 'S2')
+      .replace(/\bTI\b/gi, 'TI')
+      .replace(/\bSI\b/gi, 'SI')
+      .replace(/\bBD\b/gi, 'BD');
+  }
+
   function normalizeProgramKey(rawName) {
     return String(rawName || '')
       .toLowerCase()
@@ -1610,7 +2035,7 @@ module.exports = function (provider) {
     const t = s.toLowerCase();
 
     // Targeted canonicalization to prevent double-printing the same prodi.
-    if (/manajemen\s*informatika/.test(t)) return 'D3 Manajemen Informatika';
+    if (/manajemen\s*(?:informatika|informasi)/.test(t)) return 'D3 Manajemen Informatika';
     if (/pascasarjana|magister|\bs\s*2\b|\bs2\b/.test(t)) return 'S2 Sistem Informasi (SI)';
 
     // Keep common S1 program labels stable.
@@ -1685,8 +2110,31 @@ module.exports = function (provider) {
       lines.push('', 'Program lainnya:', ...otherLines);
     }
 
+    // Separate Dual Degree (national) vs International Class entries and
+    // present them in the required order: Double Degree -> International Class
     if (Array.isArray(dualDegreeLines) && dualDegreeLines.length) {
-      lines.push('', 'Program International / Dual Degree:', ...dualDegreeLines.map(d => `- ${d}`));
+      const doubleDegree = [];
+      const internationalClass = [];
+      for (const d of dualDegreeLines) {
+        const low = String(d || '').toLowerCase();
+        if (/national\s*class|dual\s*degree.*national|utb|universitas\s*teknologi\s*bandung/i.test(low)) {
+          doubleDegree.push(d);
+        } else if (/international\s*class|international|dnui|help\s+university|malaysia|china/i.test(low)) {
+          internationalClass.push(d);
+        } else if (/dual\s*degree/i.test(low)) {
+          // If ambiguous, prefer Double Degree grouping first
+          doubleDegree.push(d);
+        } else {
+          internationalClass.push(d);
+        }
+      }
+
+      if (doubleDegree.length) {
+        lines.push('', 'Double Degree:', ...doubleDegree.map(d => `- ${d}`));
+      }
+      if (internationalClass.length) {
+        lines.push('', 'International Class:', ...internationalClass.map(d => `- ${d}`));
+      }
     }
 
     if (footerLine) {
@@ -1775,14 +2223,17 @@ module.exports = function (provider) {
         { label: 'Bisnis Digital', re: /Bisnis\s*Digital/i, joinedNeedle: 'BISNISDIGITAL' },
         { label: 'Sistem Komputer', re: /Sistem\s*Komputer/i, joinedNeedle: 'SISTEMKOMPUTER' },
         { label: 'D3 Manajemen Informatika', re: /Manajemen\s*Informatika/i, joinedNeedle: 'MANAJEMENINFORMATIKA' },
-        { label: 'S2 Sistem Informasi (SI)', re: /Pascasarjana|Magister|\bS\s*2\b/i, joinedNeedle: 'PASCASARJANA' }
+        { label: 'S2 Sistem Informasi (SI)', re: /S2\s+Sistem\s+Informasi|Pascasarjana|Magister|Master/i, joinedNeedle: 'S2SISTEMINFORMASI' }
       ];
-      for (const k of known) {
-        if ((k.re && k.re.test(raw)) || (k.joinedNeedle && rawUpperJoined.includes(k.joinedNeedle))) {
-          found.add(k.label);
+      for (const item of known) {
+        if (item.re.test(raw) || rawUpperJoined.includes(item.joinedNeedle)) {
+          found.add(item.label);
         }
       }
       if (rawUpperJoined.includes('MAGISTER')) found.add('S2 Sistem Informasi (SI)');
+      
+      // DEBUG: Show what was found before filtering
+      console.log('DEBUG_EXTRACT_FOUND_BEFORE_FILTERING:', Array.from(found));
 
       const preferredOrder = [
         'S2 Sistem Informasi (SI)',
@@ -1798,13 +2249,18 @@ module.exports = function (provider) {
         .map(x => cleanProgramName(x))
         .filter(Boolean)
         .filter(x => x.length <= 80);
+      
+      console.log('DEBUG_ALL_AFTER_CLEAN_AND_FILTER:', all);
 
       const final = [];
       for (const pName of preferredOrder) {
         const hit = all.some(a => a.toLowerCase() === pName.toLowerCase()) ||
           (pName.includes('Manajemen Informatika') && all.some(a => /manajemen\s+informatika/i.test(a))) ||
           ((pName.includes('S2') || pName.includes('Pascasarjana')) && all.some(a => /pascasarjana|magister|\bs\s*2\b|\bs2\b/i.test(a)));
-        if (hit && !final.includes(pName)) final.push(pName);
+        if (hit && !final.includes(pName)) {
+          console.log(`DEBUG_PREFERRED_MATCH: "${pName}" hit=${hit}`);
+          final.push(pName);
+        }
       }
 
       // Add any other discovered program names (kept short) after the preferred list.
@@ -1904,30 +2360,56 @@ module.exports = function (provider) {
       return null;
     };
 
-    const pendaftaran = grab([
+    // Registration fee (biaya pendaftaran)
+    const registrationFee = grab([
       /\b1\s*\.\s*Pendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/i,
       /(?:^|[\r\n])\s*(?:Biaya\s+)?Pendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/im,
       /\bPendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/i
     ]);
 
+    // DPP (Dana Pendidikan Pokok)
     const dpp = grab([
-      /\b2\s*\.\s*(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i,
-      /(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*([0-9][0-9.]{0,20})/i
+      /\b2\s*\.\s*(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*[:–\-]?\s*(?:Rp\.?\s*)?([0-9][0-9.]{0,20})/i,
+      /(?:Dana\s*Pendidikan\s*Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?\s*[:–\-]?\s*(?:Rp\.?\s*)?([0-9][0-9.]{0,20})/i
     ]);
 
-    const atribut1 = grab([
+    // Uniform components parsing
+    // Try to parse Jas almamater & Topi separately, fallback to combined
+    const uniformFee = grab([
       /\b3\s*\.\s*Jas[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
+      /\bJas[^0-9]{0,80}(?:topi|cap|hat)[\s\S]{0,80}([0-9][0-9.]{0,20})/i,
+      /\bJas\s+Almamater\s+(?:dan|&)\s+Topi[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
       /\bJas[^0-9]{0,80}([0-9][0-9.]{0,20})/i
     ]);
 
-    const atribut2 = grab([
+    // Try to parse Topi separately (if Jas is separate, topi might be separate too)
+    const capFee = grab([
+      /\bTopi[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
+      /\bCap[^0-9]{0,80}([0-9][0-9.]{0,20})/i
+    ]) || null;
+
+    // Shirt/Kaos
+    const shirtFee = grab([
       /\b4\s*\.\s*Kaos[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
       /\bKaos[^0-9]{0,80}([0-9][0-9.]{0,20})/i
     ]);
 
-    const semester = grab([
-      /\b5\s*\.\s*(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i,
-      /(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*([0-9][0-9.]{0,20})/i
+    // GMTI (Gerakan Mahasiswa TI)
+    const gmtiFee = grab([
+      /\bGMTI[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
+      /\bGerakan\s+Mahasiswa\s+TI[^0-9]{0,80}([0-9][0-9.]{0,20})/i
+    ]) || null;
+
+    // Bag/Tas
+    const bagFee = grab([
+      /\bTas[^0-9]{0,80}([0-9][0-9.]{0,20})/i,
+      /\bBag[^0-9]{0,80}([0-9][0-9.]{0,20})/i
+    ]) || null;
+
+    // UKT (Biaya pendidikan per semester)
+    const ukt = grab([
+      /\b5\s*\.\s*(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*[:–\-]?\s*(?:Rp\.?\s*)?([0-9][0-9.]{0,20})/i,
+      /(?:Biaya\s*Pendidikan\s*Per\s*Semester|BiayaPendidikanPerSemester)\s*[:–\-]?\s*(?:Rp\.?\s*)?([0-9][0-9.]{0,20})/i
     ]);
 
     // Additional attribute: Pengalaman Industri / Biaya Magang / Praktikum
@@ -1940,14 +2422,37 @@ module.exports = function (provider) {
       /Praktikum[^0-9]{0,80}([0-9][0-9.]{0,20})/i
     ]);
 
-    // Sum available components for a more robust total (EXCLUDE atribut3)
-    const totalAwalMasuk = [pendaftaran, dpp, atribut1, atribut2]
+    // Backward compatibility: keep atribut1 and atribut2 for existing code
+    const atribut1 = uniformFee;
+    const atribut2 = shirtFee;
+
+    // Sum available components for a more robust total
+    // Include all uniform components: uniformFee, capFee, shirtFee, gmtiFee, bagFee
+    const subtotalAwalMasuk = [registrationFee, dpp, uniformFee, capFee, shirtFee, gmtiFee, bagFee]
       .filter((v) => typeof v === 'number' && Number.isFinite(v))
       .reduce((acc, v) => acc + v, 0) || null;
 
-    if (!pendaftaran && !dpp && !semester && !atribut1 && !atribut2) return null;
+    // Validate we have at least some data
+    if (!registrationFee && !dpp && !ukt && !uniformFee && !capFee && !shirtFee && !gmtiFee && !bagFee) return null;
+
     // Do not include atribut3 in the canonical returned object used for structured answers.
-    return { pendaftaran, dpp, atribut1, atribut2, semester, totalAwalMasuk };
+    return {
+      registrationFee,
+      dpp,
+      uniformFee,
+      capFee,
+      shirtFee,
+      gmtiFee,
+      bagFee,
+      ukt,
+      subtotalAwalMasuk,
+      // Backward compatibility
+      pendaftaran: registrationFee,
+      atribut1,
+      atribut2,
+      semester: ukt,
+      totalAwalMasuk: subtotalAwalMasuk
+    };
   }
 
   function extractS2FeeBasicsFromSection(sectionText) {
@@ -2106,28 +2611,30 @@ module.exports = function (provider) {
     };
 
     const pendaftaran = grab([
-      /\b1\s*\.\s*Pendaftaran\s*([0-9][0-9.]{0,20})/i,
-      /\bPendaftaran\s*([0-9][0-9.]{0,20})/i
+      /\b1\s*\.\s*Pendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/i,
+      /(?:^|[\r\n])\s*(?:Biaya\s+)?Pendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/im,
+      /\bPendaftaran\s*[:\-–]?\s*(?:Rp\.?\s*)?([0-9][0-9.,\s]{0,30})/i
     ], { min: 100_000, max: 50_000_000 });
 
     const dpp = grab([
-      /\b2\s*[\.\)]\s*(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?[^0-9]{0,200}([0-9][0-9.\s]{0,60})/i,
-      /(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)[^0-9]{0,200}([0-9][0-9.\s]{0,60})/i,
-      /Dana\s*Pendidikan[^0-9]{0,200}([0-9][0-9.\s]{0,60})/i
+      /\b2\s*[\.\)]\s*(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)\s*(?:\(\s*DPP\s*\))?[^0-9]{0,200}([0-9][0-9.,\s]{0,60})/i,
+      /(?:Dana[\s\S]*?Pendidikan[\s\S]*?Pokok|DanaPendidikanPokok)[^0-9]{0,200}([0-9][0-9.,\s]{0,60})/i,
+      /Dana\s*Pendidikan[^0-9]{0,200}([0-9][0-9.,\s]{0,60})/i
     ], { min: 100_000, max: 250_000_000 });
 
     const bahasa = grab([
-      new RegExp(`\\bBahasa\\s+${language === 'mandarin' ? 'Mandarin' : 'Inggris'}\\s*([0-9][0-9.]{0,20})`, 'i'),
-      /\bBahasa\s+(?:Inggris|Mandarin)\s*([0-9][0-9.]{0,20})/i
+      new RegExp(`\\bBahasa\\s+${language === 'mandarin' ? 'Mandarin' : 'Inggris'}\\s*([0-9][0-9.,\\s]{0,20})`, 'i'),
+      /\bBahasa\s+(?:Inggris|Mandarin)\s*([0-9][0-9.,\s]{0,20})/i
     ], { min: 100_000, max: 100_000_000 });
 
-    // HELP table uses "Biaya Pendidikan & Ujian/Subject" in the source.
-    // For user-facing output, we normalize it to "Biaya Pendidikan per semester".
+    // HELP/DNUI tables may use variants like "Biaya Pendidikan & Ujian/Subject",
+    // "Biaya Pendidikan / Ujian / Subject", or slightly different spacing/OCR
+    // artifacts. Normalize the field to "Biaya Pendidikan per semester".
     const biayaPendidikan = grabEarliest([
-      /\b4\s*\.\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/i,
-      /(?:^|\n)\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.]{0,20})/im,
-      /Biaya\s*Pendidikan\s*&\s*Ujian\/Subject[^0-9]{0,40}([0-9][0-9.]{0,20})/i,
-      /Biaya\s*Pendidikan[^0-9]{0,40}([0-9][0-9.]{0,20})/i
+      /\b4\s*\.\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.,\s]{0,20})/i,
+      /(?:^|\n)\s*Biaya\s*Pendidikan\s*Per\s*Semester\s*([0-9][0-9.,\s]{0,20})/im,
+      /Biaya\s*Pendidikan\s*(?:&|dan)?\s*(?:Ujian(?:\s*\/\s*Subject)?|Subject)[^0-9]{0,40}([0-9][0-9.,\s]{0,20})/i,
+      /Biaya\s*Pendidikan[^0-9]{0,40}([0-9][0-9.,\s]{0,20})/i
     ], { min: 100_000, max: 250_000_000 });
 
     const biayaPendidikanLabel = 'Biaya Pendidikan per semester';
@@ -2207,8 +2714,28 @@ module.exports = function (provider) {
       const helpSection = takeAround(helpMarker, 250000);
       const help = helpSection ? extractDualDegreeIntlFeeBasicsFromSection(helpSection, { language: 'inggris' }) : null;
 
-      cachedFeeBasics = (s1 || sk || d3 || s2 || utb || dnui || help)
-        ? { s1, sk, d3, s2, utb, dnui, help }
+      // If S1/SK specific tables are empty, merge useful fallback keys from
+      // other tables (D3, S2, UTB, DNUI, HELP) so S1/SK lookups can still
+      // find common keys like `pendaftaran`, `dpp`, or `semester`.
+      const mergeInto = (target, sources) => {
+        const out = (target && typeof target === 'object') ? Object.assign({}, target) : {};
+        for (const src of (sources || [])) {
+          if (!src || typeof src !== 'object') continue;
+          for (const [k, v] of Object.entries(src)) {
+            if ((v === undefined || v === null) || Object.prototype.hasOwnProperty.call(out, k)) continue;
+            out[k] = v;
+          }
+        }
+        return Object.keys(out).length ? out : null;
+      };
+
+      const fallbackSources = [d3, s2, utb, dnui, help];
+      // Only populate sk/s1 from fallbacks when they are missing or empty.
+      const finalSk = (sk && Object.keys(sk || {}).length > 0) ? sk : mergeInto(sk, fallbackSources);
+      const finalS1 = (s1 && Object.keys(s1 || {}).length > 0) ? s1 : mergeInto(s1, fallbackSources);
+
+      cachedFeeBasics = (finalS1 || finalSk || d3 || s2 || utb || dnui || help)
+        ? { s1: finalS1, sk: finalSk, d3, s2, utb, dnui, help }
         : null;
       cachedFeeBasicsMtimeMs = mtimeMs;
       return cachedFeeBasics;
@@ -2733,8 +3260,8 @@ module.exports = function (provider) {
     const semLabel = isDualDegreeProgram ? 'Biaya pendidikan per semester' : 'Biaya pendidikan per semester (UKT)';
     const headerPrefix = (discountKey === 's1' || discountKey === 'sk') ? 'Prodi' : 'Program';
     const headerButir = butirLabel === 'pendaftaran' ? 'pendaftaran' : `${butirLabel}`;
-    // Reformat output to show sections and include beasiswa list + final prompt
-    lines.push('Baik, kak. Terimakasih atas pertanyaannya.');
+    // Reformat output to match WA template requested by product team
+    lines.push(`Jadi Kakak ingin tahu biaya kuliah untuk Program Studi ${p}. Saya jelaskan sekarang ya.`);
     lines.push('');
     lines.push(`Untuk program studi ${p}, rincian biaya sebagai berikut:`);
     lines.push('');
@@ -2742,13 +3269,13 @@ module.exports = function (provider) {
     // Pendaftaran
     const pendaftaranAmt = table.pendaftaran || null;
     lines.push('Pendaftaran:');
-    if (pendaftaranAmt) lines.push(`* Biaya pendaftaran: ${formatRupiah(pendaftaranAmt)}`);
-    else lines.push(`* Biaya pendaftaran: (tidak tercantum)`);
-    lines.push(`* Potongan biaya pendaftaran (${waveLabel}): ${formatRupiah((typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) ? baseDiscount : 0)}`);
+    if (pendaftaranAmt) lines.push(`Biaya pendaftaran: ${formatRupiah(pendaftaranAmt)}`);
+    else lines.push(`Biaya pendaftaran: (tidak tercantum)`);
+    lines.push(`Potongan biaya pendaftaran: ${formatRupiah((typeof baseDiscount === 'number' && Number.isFinite(baseDiscount) && baseDiscount > 0) ? baseDiscount : 0)}`);
 
     if (pendaftaranAmt) {
       const pendaftaranTotal = (typeof baseDiscount === 'number' ? Math.max(0, pendaftaranAmt - baseDiscount) : pendaftaranAmt);
-      lines.push(`Total biaya pendaftaran (${waveLabel}): ${formatRupiah(pendaftaranTotal)}`);
+      lines.push(`Total biaya pendaftaran: ${formatRupiah(pendaftaranTotal)}`);
     }
 
     lines.push('');
@@ -2758,17 +3285,16 @@ module.exports = function (provider) {
     const dppAmt = table.dpp || null;
     const a1 = table.atribut1 || table.registrasi || null;
     const a2 = table.atribut2 || null;
-    if (dppAmt) lines.push(`* DPP: ${formatRupiah(dppAmt)}`);
-    if (a1) lines.push(`* Jas almamater dan topi: ${formatRupiah(a1)}`);
-    if (a2) lines.push(`* Kaos, tas, GMTI: ${formatRupiah(a2)}`);
+    if (a1) lines.push(`Jas almamater dan topi: ${formatRupiah(a1)}`);
+    if (a2) lines.push(`Kaos, tas, GMTI: ${formatRupiah(a2)}`);
 
     const subtotalAwal = ((dppAmt || 0) + (a1 || 0) + (a2 || 0));
     lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
 
-    lines.push(`* Potongan biaya DPP (${waveLabel}): ${formatRupiah((typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) ? dppScholar : 0)}`);
+    lines.push(`Potongan biaya DPP: ${formatRupiah((typeof dppScholar === 'number' && Number.isFinite(dppScholar) && dppScholar > 0) ? dppScholar : 0)}`);
 
     // Final total (butir 1–4 / awal masuk) after all applicable discounts.
-    lines.push(`Total awal masuk setelah potongan (${waveLabel}): ${formatRupiah(totalAfter)}`);
+    lines.push(`Total biaya awal masuk setelah potongan: ${formatRupiah(totalAfter)}`);
 
     // Biaya per semester
     if (table.semester || table.biayaPendidikan) {
@@ -2783,7 +3309,7 @@ module.exports = function (provider) {
     lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
     lines.push('* Beasiswa Prestasi');
     lines.push('* Beasiswa Yayasan');
-    lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+    lines.push('Silakan hubungi PMB untuk informasi sekolah yang mendapatkan potongan atau beasiswa khusus.');
     lines.push('* Kuliah Sambil Kerja di Luar Negeri');
 
     // Final prompt
@@ -2824,11 +3350,13 @@ module.exports = function (provider) {
     const showProgramLabel = options.showProgramLabel !== false;
 
     const p = program ? String(program) : '';
-    const isDualDegree = p ? (/(\bdual\s*degree\b)/i.test(p) || /\b(utb|dnui)\b/i.test(p) || /help\s+university/i.test(p)) : false;
-    const isS2 = p ? /\b(s2|pascasarjana|pasca\s*sarjana|magister|master)\b/i.test(p) : false;
-    const isD3 = p ? (/\b(d3|diploma)\b/i.test(p) || /manajemen\s+informatika/i.test(p)) : false;
-    const isS1Group = p ? /sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital/i.test(p) : false;
-    const isSk = p ? /sistem\s+komputer/i.test(p) : false;
+    const lowerP = String(p || '').trim();
+    const isDualDegree = lowerP ? /(\bdual\s*degree\b)/i.test(lowerP) || /\b(utb|dnui)\b/i.test(lowerP) || /help\s+university/i.test(lowerP) : false;
+    const isS2 = lowerP ? /\b(s2|pascasarjana|pasca\s*sarjana|magister|master)\b/i.test(lowerP) : false;
+    const isD3 = lowerP ? (/\b(d3|diploma)\b/i.test(lowerP) || /manajemen\s+informatika/i.test(lowerP)) : false;
+    // Accept both full names and common 2-letter abbreviations (SI/TI/BD) for S1 programs.
+    const isS1Group = lowerP ? /\b(?:sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|si|ti|bd)\b/i.test(lowerP) : false;
+    const isSk = lowerP ? /\b(?:sistem\s+komputer|sk)\b/i.test(lowerP) : false;
 
     const isUtb = isDualDegree && /\bUTB\b/i.test(p);
     const isDnui = isDualDegree && /\bDNUI\b/i.test(p);
@@ -2843,16 +3371,51 @@ module.exports = function (provider) {
     const tableDualIntl = (isDnui ? feeBasics.dnui : (isHelp ? feeBasics.help : null));
 
     const getUniform = (key) => {
-      const s1v = feeBasics && feeBasics.s1 ? feeBasics.s1[key] : null;
-      const skv = feeBasics && feeBasics.sk ? feeBasics.sk[key] : null;
-      if (s1v && skv) return s1v === skv ? s1v : null;
-      return s1v || skv || null;
+      // Support common alias: semester -> ukt
+      const altKey = (key === 'semester') ? 'ukt' : null;
+      const s1tbl = feeBasics && feeBasics.s1 ? feeBasics.s1 : null;
+      const sktbl = feeBasics && feeBasics.sk ? feeBasics.sk : null;
+      const s1v = s1tbl ? (Object.prototype.hasOwnProperty.call(s1tbl, key) ? s1tbl[key] : (altKey && Object.prototype.hasOwnProperty.call(s1tbl, altKey) ? s1tbl[altKey] : null)) : null;
+      const skv = sktbl ? (Object.prototype.hasOwnProperty.call(sktbl, key) ? sktbl[key] : (altKey && Object.prototype.hasOwnProperty.call(sktbl, altKey) ? sktbl[altKey] : null)) : null;
+      if (s1v !== undefined && s1v !== null) return s1v;
+      if (skv !== undefined && skv !== null) return skv;
+      return null;
     };
 
     const pick = (key) => {
-      const fromTable = tableS1Like && Object.prototype.hasOwnProperty.call(tableS1Like, key) ? tableS1Like[key] : null;
-      if (fromTable) return fromTable;
-      return getUniform(key);
+      // primary: exact match on the most-likely table (S1/SK/UTB)
+      if (tableS1Like && Object.prototype.hasOwnProperty.call(tableS1Like, key)) {
+        const v = tableS1Like[key];
+        if (v !== undefined && v !== null && v !== '') return v;
+      }
+
+      // Accept some common aliases (semester -> ukt)
+      if (key === 'semester' && tableS1Like && Object.prototype.hasOwnProperty.call(tableS1Like, 'ukt')) {
+        const v = tableS1Like['ukt'];
+        if (v !== undefined && v !== null && v !== '') return v;
+      }
+
+      // uniform value across S1/SK (or fallbacks within those tables)
+      const uniformVal = getUniform(key);
+      if (uniformVal !== undefined && uniformVal !== null && uniformVal !== '') return uniformVal;
+
+      // fallbacks (preserve priority): tableS2 -> tableD3 -> tableDualIntl
+      if (tableS2 && Object.prototype.hasOwnProperty.call(tableS2, key)) {
+        const v = tableS2[key];
+        if (v !== undefined && v !== null && v !== '') return v;
+      }
+
+      if (tableD3 && Object.prototype.hasOwnProperty.call(tableD3, key)) {
+        const v = tableD3[key];
+        if (v !== undefined && v !== null && v !== '') return v;
+      }
+
+      if (tableDualIntl && Object.prototype.hasOwnProperty.call(tableDualIntl, key)) {
+        const v = tableDualIntl[key];
+        if (v !== undefined && v !== null && v !== '') return v;
+      }
+
+      return null;
     };
 
     const lines = [];
@@ -2864,7 +3427,7 @@ module.exports = function (provider) {
       lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
       lines.push('* Beasiswa Prestasi');
       lines.push('* Beasiswa Yayasan');
-      lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+  lines.push('* Beasiswa khusus untuk alumni — silakan hubungi PMB untuk detail');
       lines.push('* Kuliah Sambil Kerja di Luar Negeri');
 
       lines.push('');
@@ -2883,21 +3446,189 @@ module.exports = function (provider) {
 
     if (choice === 'pendaftaran') {
       const amt = (tableDualIntl && tableDualIntl.pendaftaran) || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || pick('pendaftaran');
-      if (!amt) return null;
+      if (!amt) {
+        try {
+          const programNormalized = String(p || '').trim().toLowerCase();
+          const counts = {
+            s1: feeBasics && feeBasics.s1 ? Object.keys(feeBasics.s1).length : 0,
+            sk: feeBasics && feeBasics.sk ? Object.keys(feeBasics.sk).length : 0,
+            d3: feeBasics && feeBasics.d3 ? Object.keys(feeBasics.d3).length : 0,
+            s2: feeBasics && feeBasics.s2 ? Object.keys(feeBasics.s2).length : 0,
+            utb: feeBasics && feeBasics.utb ? Object.keys(feeBasics.utb).length : 0,
+            dnui: feeBasics && feeBasics.dnui ? Object.keys(feeBasics.dnui).length : 0,
+            help: feeBasics && feeBasics.help ? Object.keys(feeBasics.help).length : 0
+          };
+          const totalMatched = Object.values(counts).reduce((a, b) => a + b, 0);
+
+          const tablePreviews = {};
+          for (const k of Object.keys(counts)) {
+            const tbl = feeBasics && feeBasics[k];
+            if (tbl && typeof tbl === 'object') {
+              tablePreviews[k] = Object.entries(tbl).slice(0, 5).map(([kk, vv]) => ({ key: kk, value: (typeof vv === 'string' ? vv : (typeof vv === 'number' ? vv : JSON.stringify(vv).slice(0, 200))) }));
+            } else tablePreviews[k] = [];
+          }
+
+          const programMatches = [];
+          if (programNormalized) {
+            for (const cat of ['s1', 'sk', 'd3', 's2', 'utb', 'dnui', 'help']) {
+              const tbl = feeBasics && feeBasics[cat];
+              if (!tbl || typeof tbl !== 'object') continue;
+              for (const [kk, vv] of Object.entries(tbl)) {
+                try {
+                  const hay = `${kk} ${typeof vv === 'string' ? vv : JSON.stringify(vv)}`.toLowerCase();
+                  if (hay.indexOf(programNormalized) >= 0) {
+                    programMatches.push({ category: cat, key: kk, value: (typeof vv === 'string' ? vv : (typeof vv === 'number' ? vv : JSON.stringify(vv).slice(0, 200))) });
+                    if (programMatches.length >= 5) break;
+                  }
+                } catch (e) {}
+              }
+              if (programMatches.length >= 5) break;
+            }
+          }
+
+          try {
+            const out = {
+              program: p,
+              programNormalized,
+              choice,
+              matchedRowsSummary: counts,
+              totalMatchedRows: totalMatched,
+              feeBasicsKeys: feeBasics && typeof feeBasics === 'object' ? Object.keys(feeBasics) : null,
+              tablePreviews,
+              programMatches,
+              resultExists: false,
+              resultPreview: null,
+              reason: 'missing pendaftaran amount'
+            };
+            console.log('[FAST_FEE_DEBUG]', JSON.stringify(out, null, 2).slice(0, 4000));
+          } catch (e) {}
+        } catch (e) {}
+        return null;
+      }
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       else lines.push(`Biaya pendaftaran: ${formatRupiah(amt)} (dibayar saat daftar).`);
       appendFeeBreakdownOfferYesNo();
     } else if (choice === 'dpp') {
       const amt = (tableDualIntl && tableDualIntl.dpp) || pick('dpp');
-      if (!amt) return null;
+      if (!amt) {
+        try {
+          const programNormalized = String(p || '').trim().toLowerCase();
+          const counts = {
+            s1: feeBasics && feeBasics.s1 ? Object.keys(feeBasics.s1).length : 0,
+            sk: feeBasics && feeBasics.sk ? Object.keys(feeBasics.sk).length : 0,
+            d3: feeBasics && feeBasics.d3 ? Object.keys(feeBasics.d3).length : 0,
+            s2: feeBasics && feeBasics.s2 ? Object.keys(feeBasics.s2).length : 0,
+            utb: feeBasics && feeBasics.utb ? Object.keys(feeBasics.utb).length : 0,
+            dnui: feeBasics && feeBasics.dnui ? Object.keys(feeBasics.dnui).length : 0,
+            help: feeBasics && feeBasics.help ? Object.keys(feeBasics.help).length : 0
+          };
+          const totalMatched = Object.values(counts).reduce((a, b) => a + b, 0);
+          const tablePreviews = {};
+          for (const k of Object.keys(counts)) {
+            const tbl = feeBasics && feeBasics[k];
+            if (tbl && typeof tbl === 'object') {
+              tablePreviews[k] = Object.entries(tbl).slice(0, 5).map(([kk, vv]) => ({ key: kk, value: (typeof vv === 'string' ? vv : (typeof vv === 'number' ? vv : JSON.stringify(vv).slice(0, 200))) }));
+            } else tablePreviews[k] = [];
+          }
+          const programMatches = [];
+          if (programNormalized) {
+            for (const cat of ['s1', 'sk', 'd3', 's2', 'utb', 'dnui', 'help']) {
+              const tbl = feeBasics && feeBasics[cat];
+              if (!tbl || typeof tbl !== 'object') continue;
+              for (const [kk, vv] of Object.entries(tbl)) {
+                try {
+                  const hay = `${kk} ${typeof vv === 'string' ? vv : JSON.stringify(vv)}`.toLowerCase();
+                  if (hay.indexOf(programNormalized) >= 0) {
+                    programMatches.push({ category: cat, key: kk, value: (typeof vv === 'string' ? vv : (typeof vv === 'number' ? vv : JSON.stringify(vv).slice(0, 200))) });
+                    if (programMatches.length >= 5) break;
+                  }
+                } catch (e) {}
+              }
+              if (programMatches.length >= 5) break;
+            }
+          }
+          try {
+            const out = {
+              program: p,
+              programNormalized,
+              choice,
+              matchedRowsSummary: counts,
+              totalMatchedRows: totalMatched,
+              feeBasicsKeys: feeBasics && typeof feeBasics === 'object' ? Object.keys(feeBasics) : null,
+              tablePreviews,
+              programMatches,
+              resultExists: false,
+              resultPreview: null,
+              reason: 'missing dpp amount'
+            };
+            console.log('[FAST_FEE_DEBUG]', JSON.stringify(out, null, 2).slice(0, 4000));
+          } catch (e) {}
+        } catch (e) {}
+        return null;
+      }
       if (showProgramLabel && p && tableS1Like) lines.push(`Untuk Prodi ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       else if (showProgramLabel && p) lines.push(`Untuk ${p}, Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       else lines.push(`Dana Pendidikan Pokok (DPP): ${formatRupiah(amt)}.`);
       appendFeePostamble();
     } else if (choice === 'semester') {
       const amt = (tableDualIntl && tableDualIntl.biayaPendidikan) || pick('semester') || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester);
-      if (!amt) return null;
+      if (!amt) {
+        try {
+          const programNormalized = String(p || '').trim().toLowerCase();
+          const counts = {
+            s1: feeBasics && feeBasics.s1 ? Object.keys(feeBasics.s1).length : 0,
+            sk: feeBasics && feeBasics.sk ? Object.keys(feeBasics.sk).length : 0,
+            d3: feeBasics && feeBasics.d3 ? Object.keys(feeBasics.d3).length : 0,
+            s2: feeBasics && feeBasics.s2 ? Object.keys(feeBasics.s2).length : 0,
+            utb: feeBasics && feeBasics.utb ? Object.keys(feeBasics.utb).length : 0,
+            dnui: feeBasics && feeBasics.dnui ? Object.keys(feeBasics.dnui).length : 0,
+            help: feeBasics && feeBasics.help ? Object.keys(feeBasics.help).length : 0
+          };
+          const totalMatched = Object.values(counts).reduce((a, b) => a + b, 0);
+          const tablePreviews = {};
+          for (const k of Object.keys(counts)) {
+            const tbl = feeBasics && feeBasics[k];
+            if (tbl && typeof tbl === 'object') {
+              tablePreviews[k] = Object.entries(tbl).slice(0, 5).map(([kk, vv]) => ({ key: kk, value: (typeof vv === 'string' ? vv : (typeof vv === 'number' ? vv : JSON.stringify(vv).slice(0, 200))) }));
+            } else tablePreviews[k] = [];
+          }
+          const programMatches = [];
+          if (programNormalized) {
+            for (const cat of ['s1', 'sk', 'd3', 's2', 'utb', 'dnui', 'help']) {
+              const tbl = feeBasics && feeBasics[cat];
+              if (!tbl || typeof tbl !== 'object') continue;
+              for (const [kk, vv] of Object.entries(tbl)) {
+                try {
+                  const hay = `${kk} ${typeof vv === 'string' ? vv : JSON.stringify(vv)}`.toLowerCase();
+                  if (hay.indexOf(programNormalized) >= 0) {
+                    programMatches.push({ category: cat, key: kk, value: (typeof vv === 'string' ? vv : (typeof vv === 'number' ? vv : JSON.stringify(vv).slice(0, 200))) });
+                    if (programMatches.length >= 5) break;
+                  }
+                } catch (e) {}
+              }
+              if (programMatches.length >= 5) break;
+            }
+          }
+          try {
+            const out = {
+              program: p,
+              programNormalized,
+              choice,
+              matchedRowsSummary: counts,
+              totalMatchedRows: totalMatched,
+              feeBasicsKeys: feeBasics && typeof feeBasics === 'object' ? Object.keys(feeBasics) : null,
+              tablePreviews,
+              programMatches,
+              resultExists: false,
+              resultPreview: null,
+              reason: 'missing semester amount'
+            };
+            console.log('[FAST_FEE_DEBUG]', JSON.stringify(out, null, 2).slice(0, 4000));
+          } catch (e) {}
+        } catch (e) {}
+        return null;
+      }
       const label = tableDualIntl && tableDualIntl.biayaPendidikanLabel
         ? tableDualIntl.biayaPendidikanLabel
         : (isDualDegree ? 'Biaya pendidikan per semester' : 'Biaya pendidikan per semester (UKT)');
@@ -2906,7 +3637,10 @@ module.exports = function (provider) {
       else lines.push(`${label}: ${formatRupiah(amt)}.`);
       appendFeePostamble();
     } else if (choice === 'breakdown') {
-      if (!p) return null;
+      if (!p) {
+        try { console.log('[FAST_FEE_DEBUG]', { program: p, choice, matchedRows: (feeBasics && typeof feeBasics === 'object') ? Object.keys(feeBasics).length : 0, resultExists: false, resultPreview: null, reason: 'missing program for breakdown' }); } catch (e) {}
+        return null;
+      }
 
       // Determine discountKey similar to other flows so we can show wave-specific potongan if caller provided `opts.wave`.
       let discountKey = null;
@@ -2955,86 +3689,120 @@ module.exports = function (provider) {
         (tableS2 && (tableS2.pendaftaran || tableS2.semester || tableS2.lunas2Tahun)) ||
         (tableD3 && (tableD3.pendaftaran || tableD3.registrasi || tableD3.semester)) ||
         (tableDualIntl && (tableDualIntl.pendaftaran || tableDualIntl.dpp || tableDualIntl.bahasa || tableDualIntl.biayaPendidikan));
-      if (!hasAny) return null;
+      if (!hasAny) {
+        try {
+          const programNormalized = String(p || '').trim().toLowerCase();
+          const programTable = programTable || null;
+          const tableKeys = {};
+          for (const k of ['s1', 'sk', 'd3', 's2', 'utb', 'dnui', 'help']) {
+            const t = feeBasics && feeBasics[k];
+            tableKeys[k] = t && typeof t === 'object' ? Object.keys(t).slice(0, 10) : [];
+          }
+          console.log('[FAST_FEE_DEBUG]', { program: p, programNormalized, choice, feeBasicsKeys: feeBasics && typeof feeBasics === 'object' ? Object.keys(feeBasics) : null, tableKeys, reason: 'no usable fee fields (hasAny=false)' });
+        } catch (e) {}
+        return null;
+      }
 
       lines.push('Baik, kak. Terimakasih atas pertanyaannya.');
       lines.push('');
       lines.push(`Untuk program studi ${p}, rincian biaya sebagai berikut:`);
       lines.push('');
 
-      // Pendaftaran section
-      const pendaftaranAmt = (tableS1Like && tableS1Like.pendaftaran) || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || (tableDualIntl && tableDualIntl.pendaftaran) || null;
-      lines.push('Pendaftaran:');
-      if (pendaftaranAmt) {
-        lines.push(`* Biaya pendaftaran: ${formatRupiah(pendaftaranAmt)}`);
+      // 1. BIAYA PENDAFTARAN SECTION
+      const registrationFee = (tableS1Like && tableS1Like.registrationFee) || (tableS1Like && tableS1Like.pendaftaran) || (tableS2 && tableS2.pendaftaran) || (tableD3 && tableD3.pendaftaran) || (tableDualIntl && tableDualIntl.pendaftaran) || null;
+      lines.push('Biaya Pendaftaran:');
+      if (registrationFee) {
+        lines.push(`- Biaya Pendaftaran: ${formatRupiah(registrationFee)}`);
       } else {
-        lines.push(`* Biaya pendaftaran: (tidak tercantum)`);
-      }
-      let pendaftaranDiscount = 0;
-      const pendaftaranWave = waveOpt ? findWaveKey(waveOpt, discountTable) : null;
-      if (discountTable && discountTable.byWave && pendaftaranWave) {
-        const raw = discountTable.byWave[pendaftaranWave];
-        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) pendaftaranDiscount = raw;
-      }
-      // Always show potongan line for consistent template.
-      lines.push(`* Potongan biaya pendaftaran${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(pendaftaranDiscount)}`);
-      if (pendaftaranAmt) {
-        const pendaftaranTotal = Math.max(0, pendaftaranAmt - pendaftaranDiscount);
-        lines.push(`Total biaya pendaftaran${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(pendaftaranTotal)}`);
+        lines.push(`- Biaya Pendaftaran: (tidak tercantum)`);
       }
 
+      let registrationDiscount = 0;
+      const registrationWave = waveOpt ? findWaveKey(waveOpt, discountTable) : null;
+      if (discountTable && discountTable.byWave && registrationWave) {
+        const raw = discountTable.byWave[registrationWave];
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) registrationDiscount = raw;
+      }
+      lines.push(`- Potongan Pendaftaran${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(registrationDiscount)}`);
+
+      let registrationTotal = 0;
+      if (registrationFee) {
+        registrationTotal = Math.max(0, registrationFee - registrationDiscount);
+        lines.push(`- Total Pendaftaran${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(registrationTotal)}`);
+      }
       lines.push('');
 
-      // Biaya awal masuk section
-      lines.push(`Biaya awal masuk untuk Prodi ${p}:`);
+      // 2. DPP SECTION
       const dppAmt = (tableS1Like && tableS1Like.dpp) || (tableDualIntl && tableDualIntl.dpp) || (tableD3 && tableD3.dpp) || null;
-      const attr1 = (tableS1Like && tableS1Like.atribut1) || (tableD3 && tableD3.registrasi) || null;
-      const attr2 = (tableS1Like && tableS1Like.atribut2) || null;
-      if (dppAmt) lines.push(`* DPP: ${formatRupiah(dppAmt)}`);
-      if (attr1) {
-        const label1 = (tableD3 && tableD3.registrasi) ? 'Jas almamater dan topi' : 'Jas almamater dan topi';
-        lines.push(`* ${label1}: ${formatRupiah(attr1)}`);
+      lines.push('DPP:');
+      if (dppAmt) {
+        lines.push(`- DPP: ${formatRupiah(dppAmt)}`);
+      } else {
+        lines.push(`- DPP: (tidak tercantum)`);
       }
-      if (attr2) lines.push(`* Kaos, tas, GMTI: ${formatRupiah(attr2)}`);
-      // Include pendaftaran in the subtotal so "total awal masuk" consistently
-      // represents butir 1-4. Then apply both pendaftaran and DPP scholarships
-      // (when available) to compute the final total.
-      const subtotalAwal = ((pendaftaranAmt || 0) + (dppAmt || 0) + (attr1 || 0) + (attr2 || 0));
-      lines.push(`Subtotal biaya awal masuk: ${formatRupiah(subtotalAwal)}`);
+      lines.push('');
 
+      // 3. BIAYA PERLENGKAPAN SECTION
+      const uniformFee = (tableS1Like && tableS1Like.uniformFee) || (tableS1Like && tableS1Like.atribut1) || (tableD3 && tableD3.registrasi) || null;
+      const capFee = (tableS1Like && tableS1Like.capFee) || null;
+      const shirtFee = (tableS1Like && tableS1Like.shirtFee) || (tableS1Like && tableS1Like.atribut2) || null;
+      const gmtiFee = (tableS1Like && tableS1Like.gmtiFee) || null;
+      const bagFee = (tableS1Like && tableS1Like.bagFee) || null;
+
+      const hasUniformComponents = uniformFee || capFee || shirtFee || gmtiFee || bagFee;
+      if (hasUniformComponents) {
+        lines.push('Biaya Perlengkapan:');
+        if (uniformFee) lines.push(`- Jas Almamater & Topi: ${formatRupiah(uniformFee)}`);
+        if (capFee && capFee !== uniformFee) lines.push(`- Topi: ${formatRupiah(capFee)}`);
+        if (shirtFee) lines.push(`- Kaos: ${formatRupiah(shirtFee)}`);
+        if (gmtiFee) lines.push(`- GMTI: ${formatRupiah(gmtiFee)}`);
+        if (bagFee) lines.push(`- Tas: ${formatRupiah(bagFee)}`);
+        lines.push('');
+      }
+
+      // 4. SUBTOTAL AWAL MASUK SECTION
+      const subtotalAwalMasuk = ((registrationFee || 0) + (dppAmt || 0) + (uniformFee || 0) + (capFee || 0) + (shirtFee || 0) + (gmtiFee || 0) + (bagFee || 0));
+      lines.push(`Subtotal Awal Masuk: ${formatRupiah(subtotalAwalMasuk)}`);
+      lines.push('');
+
+      // 5. POTONGAN DPP SECTION
       let dppDiscount = 0;
       const dppWave = waveOpt ? findWaveKey(waveOpt, dppScholarTable) : null;
       if (dppScholarTable && dppScholarTable.byWave && dppWave) {
         const raw = dppScholarTable.byWave[dppWave];
         if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) dppDiscount = raw;
       }
-      // Always show potongan line for consistent template.
-      lines.push(`* Potongan biaya DPP${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(dppDiscount)}`);
+      lines.push(`Potongan DPP${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(dppDiscount)}`);
+      lines.push('');
 
-      // Apply both pendaftaran discount and dpp scholarship to the subtotal.
-      let totalAfterInit = subtotalAwal;
-      if (typeof pendaftaranDiscount === 'number' && Number.isFinite(pendaftaranDiscount) && pendaftaranDiscount > 0) {
-        totalAfterInit = Math.max(0, totalAfterInit - pendaftaranDiscount);
+      // 6. TOTAL BIAYA MASUK SECTION
+      let totalBiayaMasuk = subtotalAwalMasuk;
+      if (typeof registrationDiscount === 'number' && Number.isFinite(registrationDiscount) && registrationDiscount > 0) {
+        totalBiayaMasuk = Math.max(0, totalBiayaMasuk - registrationDiscount);
       }
       if (typeof dppDiscount === 'number' && Number.isFinite(dppDiscount) && dppDiscount > 0) {
-        totalAfterInit = Math.max(0, totalAfterInit - dppDiscount);
+        totalBiayaMasuk = Math.max(0, totalBiayaMasuk - dppDiscount);
       }
-      lines.push(`Total biaya awal masuk setelah potongan${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(totalAfterInit)}`);
+      lines.push(`Total Biaya Masuk${waveLabel ? ` (${waveLabel})` : ''}: ${formatRupiah(totalBiayaMasuk)}`);
+      lines.push('');
 
-      // Biaya per semester
-      const semAmt = (tableS1Like && tableS1Like.semester) || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan) || null;
-      if (semAmt) {
-        const semLabel = (tableDualIntl || isDualDegree)
-          ? 'Biaya pendidikan per semester'
-          : 'Biaya pendidikan per semester (UKT)';
-        lines.push('', `${semLabel}: ${formatRupiah(semAmt)}`);
+      // 7. UKT SECTION
+      const ukt = (tableS1Like && tableS1Like.ukt) || (tableS1Like && tableS1Like.semester) || (tableS2 && tableS2.semester) || (tableD3 && tableD3.semester) || (tableDualIntl && tableDualIntl.biayaPendidikan) || null;
+      if (ukt) {
+        const uktLabel = (tableDualIntl || isDualDegree)
+          ? 'Biaya Pendidikan per Semester'
+          : 'Biaya Pendidikan per Semester (UKT)';
+        lines.push(`${uktLabel}: ${formatRupiah(ukt)}`);
+        lines.push('');
       }
 
       appendFeePostamble();
     } else if (choice === 'cicilan') {
       // Keep this on RAG because cicilan rules can be longer/varied.
+      try { console.log('[FAST_FEE_DEBUG]', { program: p, choice, matchedRows: (feeBasics && typeof feeBasics === 'object') ? Object.keys(feeBasics).length : 0, resultExists: false, resultPreview: null, reason: 'cicilan kept for RAG' }); } catch (e) {}
       return null;
     } else {
+      try { console.log('[FAST_FEE_DEBUG]', { program: p, choice, matchedRows: (feeBasics && typeof feeBasics === 'object') ? Object.keys(feeBasics).length : 0, resultExists: false, resultPreview: null, reason: 'unknown choice' }); } catch (e) {}
       return null;
     }
 
@@ -3277,6 +4045,17 @@ module.exports = function (provider) {
         const faxMatch = /\bFax\s*\(?\s*([0-9]{3,4})\s*\)?\s*([0-9]{3,})/i.exec(flat);
         const fax = faxMatch ? `(${faxMatch[1]}) ${faxMatch[2]}` : '';
 
+        try {
+          console.log('[LOCATION_SECTION_DEBUG]', {
+            section: name,
+            flatSample: (flat || '').slice(0, 400),
+            addressMatch: addressMatch ? addressMatch[0] : null,
+            phoneMatch: phoneMatch && phoneMatch[1] ? phoneMatch[1] : null,
+            hotlineMatch: hotlineMatch && hotlineMatch[1] ? hotlineMatch[1] : null,
+            faxMatch: faxMatch ? `${faxMatch[1]} ${faxMatch[2]}` : null
+          });
+        } catch (e) {}
+
         if (!address && !phone && !hotline && !fax) return null;
         return { address, phone, fax, hotline };
       };
@@ -3290,6 +4069,9 @@ module.exports = function (provider) {
       const websiteMatch = /\bwww\.stikom-bali\.ac\.id\b/i.exec(region);
       const website = websiteMatch ? 'www.stikom-bali.ac.id' : '';
 
+      const locations = (denpasar || jimbaran || abiansemal) ? [denpasar, jimbaran, abiansemal].filter(Boolean) : [];
+      const rows = region && typeof region === 'string' ? (region.match(/Kampus/gi) || []) : [];
+      try { console.log('[LOCATION_DEBUG]', { bundledRows: rows.length, locationsFound: locations.length, sampleLocation: locations[0] }); } catch (e) {}
       cachedCampusLocations = (denpasar || jimbaran || abiansemal || email || website)
         ? { denpasar, jimbaran, abiansemal, email, website }
         : null;
@@ -4236,7 +5018,8 @@ module.exports = function (provider) {
       'selamat sore', 'sore',
       'selamat malam', 'malam',
       'selamat malem', 'malem',
-      'assalamualaikum', 'salam'
+      'assalamualaikum', 'salam',
+      'apa kabar', 'kabar apa', 'gimana kabar'
     ];
 
     if (greetings.includes(t)) return true;
@@ -4477,6 +5260,7 @@ module.exports = function (provider) {
       .toLowerCase();
 
     const isIslamic = /\bassalamualaikum\b/.test(t) || /\bassalamu\s+alaikum\b/.test(t);
+    const isApaKabar = /\b(apa\s+kabar|kabar\s+apa|gimana\s+kabar)\b/.test(t);
     const normalized = normalizeGreetingText(text);
     const extraGreetings = getWelcomeGreetingAliases();
     const aliasMatch = extraGreetings && extraGreetings.length ? extraGreetings.includes(normalized) : false;
@@ -4491,14 +5275,13 @@ module.exports = function (provider) {
     }
 
     let opening;
-    if (isIslamic) opening = "Wa'alaikumsalam, kak.";
-    else if (time && hasHaloWord) opening = `Halo, kak. Selamat ${time}.`;
+    if (isIslamic) opening = "Wa'alaikumsalam kak.";
+    else if (isApaKabar) opening = 'Alhamdulillah baik-baik saja.';
+    else if (time && hasHaloWord) opening = `Halo kak. Selamat ${time}.`;
     else if (time) opening = `Selamat ${time}, kak.`;
-    else opening = 'Halo, kak.';
+    else opening = 'Halo kak.';
 
-    // Invite to ask a question to avoid falling into RAG/fallback on plain greetings.
-    const prompt = 'Kalau kakak mau, silakan tanya apa yang ingin diketahui atau pilih menu.';
-    return `${opening}\n\n${prompt}`;
+    return opening;
   }
 
   function fillWelcomeMessagePlaceholders(welcomeText, userText) {
@@ -5292,26 +6075,60 @@ module.exports = function (provider) {
     return `Rekomendasi pertanyaan berikutnya:\n${q1}\n${q2}\n${q3}`;
   }
 
-  function decorateBotAnswerText(rawAnswerText, inboundUserText) {
+  function normalizeHumanizerIntent(intent) {
+    const key = String(intent || '').trim().toLowerCase();
+    const intentMap = {
+      cost: 'biaya',
+      scholarship: 'beasiswa',
+      registration: 'pendaftaran',
+      registration_fee: 'pendaftaran',
+      tuition: 'biaya',
+      jadwal: 'jadwal_pendaftaran',
+      schedule: 'jadwal_pendaftaran',
+      program_definition: 'program_definition',
+      program_studi: 'program_studi',
+      international_double_degree: 'international_double_degree',
+      lokasi: 'lokasi',
+      akreditasi: 'akreditasi',
+      prospek_kerja: 'prospek_kerja',
+      perbandingan_prodi: 'perbandingan_prodi',
+      general: 'general'
+    };
+    return intentMap[key] || key || 'general';
+  }
+
+  function decorateBotAnswerText(rawAnswerText, inboundUserText, options = {}) {
     let out = String(rawAnswerText || '').trim();
     if (!out) return out;
 
     // Avoid decorating strict menu/selection prompts; these rely on precise replies.
-    if (/(^|\n)\s*Balas\s*:\s*/i.test(out) || /\b(pilih|ketik)\s+angka\b/i.test(out)) {
-      return out;
-    }
+    const isStrictPrompt = /^\r?\n*\s*(?:Balas\s*:\s*.+|(?:Pilih|Ketik)\s+angka\b.*)$/i.test(out);
+    if (isStrictPrompt) return out;
 
     // Remove legacy intro that duplicates the requested template.
     out = out.replace(/^(?:Baik,?\s*kak\.?\s*)?(?:Terima\s*kasih|Terimakasih)\s+atas\s+pertanyaan(?:an)?(nya)?\.?\s*\n+/i, '');
+    out = stripKamuInginTahuHeader(out);
 
-    // Append recommended follow-up questions unless the answer already contains them.
-    const alreadyHasFollowups =
-      /Rekomendasi\s+pertanyaan\s+berikutnya\s*:/i.test(out) ||
-      /Fasilitas\s+yang\s+ada\s+di\s+ITB\s+STIKOM\s+Bali/i.test(out) ||
-      /Apakah\s+Kakak\s+ingin\s+dijelaskan\s+tentang\?/i.test(out);
+    // Do not append recommended follow-up questions automatically.
+    // Preserve any follow-up prompts already present in the raw answer text.
 
-    const suffix = alreadyHasFollowups ? '' : `\n\n${buildRecommendedFollowupQuestions(inboundUserText)}`;
-    return `${out}${suffix}`.trim();
+    try {
+      // Use new humanizer if explicitly requested
+      if (options.useHumanizer) {
+        return buildHumanizedWhatsappReply({
+          mainAnswer: out,
+          userQuery: inboundUserText,
+          intent: normalizeHumanizerIntent(options.intent),
+          context: options.context || {}
+        });
+      }
+      
+      // Default: use original decorator
+      return decorateBotAnswerTextCore(out, inboundUserText);
+    } catch (e) {
+      console.error('Error decorating bot answer:', e);
+      return out;
+    }
   }
 
   function isAcknowledgementOnly(text) {
@@ -5333,6 +6150,96 @@ module.exports = function (provider) {
     return false;
   }
 
+  /**
+   * Determine if we should use the new humanizer for this response
+   * Humanizer should be used for:
+   * - Knowledge-based Q&A responses (program info, fees, requirements, etc.)
+   * - Intent-driven conversations (not strict menus or system prompts)
+   * 
+   * Should NOT be used for:
+   * - Strict menu selections
+   * - System prompts requiring exact replies
+   * - Form/field collection
+   * - Error states
+   */
+  function shouldUseHumanizer(messageText, userQuery) {
+    if (!messageText || !userQuery) return false;
+    
+    const text = String(messageText || '').trim();
+    const query = String(userQuery || '').trim();
+    
+    // Skip humanizer for strict prompts
+    const isStrictPrompt = /^\s*(?:Balas\s*:\s*|Pilih\s+angka\b|Ketik\s+angka\b|Silakan\s+ketik|Silakan\s+pilih)/i.test(text);
+    if (isStrictPrompt) return false;
+    
+    // Skip for error states or apologies
+    if (/^\s*(?:Maaf|Sorry|Mohon maaf|tidak dapat menemukan)/i.test(text)) return false;
+    
+    // Skip for very short responses (likely menu items, confirmations)
+    if (text.length < 30) return false;
+    
+    // Skip if already formatted with old system labels (to avoid re-formatting)
+    const alreadyHasOldFormat = /(?:^|\n)Topik:/i.test(text) && /(?:^|\n)Kesimpulan:/i.test(text);
+    if (alreadyHasOldFormat) return false;
+    
+    // Skip if it looks like a greeting response only
+    if (/^(Halo|Hallo|Hai|Hi|Assalamualaikum|Selamat pagi|Selamat siang|Selamat sore|Selamat malam)/i.test(text) && text.length < 200) {
+      return false;
+    }
+    
+    // Use humanizer for knowledge-base responses
+    const isKnowledgeResponse = /\b(program|studi|biaya|beasiswa|jadwal|pendaftaran|akreditasi|prospek|lokasi|kurikulum|mata kuliah|dpp|ukt|gelombang|semester|cicilan|fee|berbisnis|digital|informatika|sistem komputer)/i.test(text + query);
+    
+    return isKnowledgeResponse;
+  }
+
+  /**
+   * Detect intent from response text and user query
+   * Uses the detectIntentFromAnswer function from whatsappFormatter
+   */
+  function detectResponseIntent(messageText, userQuery, incomingIntent = null, incomingConfidence = 0) {
+    try {
+      const { detectIntentFromAnswer, mapProviderIntentToFormatter } = require('../utils/whatsappFormatter');
+      const candidateIntent = detectIntentFromAnswer(String(messageText || ''), String(userQuery || ''));
+      const mappedIncomingIntent = mapProviderIntentToFormatter(incomingIntent);
+      const finalIntent = (() => {
+        if (incomingIntent && incomingConfidence >= 0.80) {
+          if (candidateIntent && candidateIntent !== mappedIncomingIntent) {
+            console.log('[TRACE_INTENT_OVERRIDE]', {
+              action: 'preserved',
+              incomingIntent,
+              mappedIncomingIntent,
+              incomingConfidence,
+              candidateIntent,
+              userQuery: String(userQuery || ''),
+              preview: String(messageText || '').slice(0, 240)
+            });
+          }
+          return mappedIncomingIntent || 'general';
+        }
+
+        if (candidateIntent && candidateIntent !== mappedIncomingIntent && candidateIntent !== 'general') {
+          console.log('[TRACE_INTENT_OVERRIDE]', {
+            action: 'overridden',
+            incomingIntent,
+            mappedIncomingIntent,
+            incomingConfidence,
+            candidateIntent,
+            userQuery: String(userQuery || ''),
+            preview: String(messageText || '').slice(0, 240)
+          });
+          return candidateIntent;
+        }
+
+        return mappedIncomingIntent || candidateIntent || 'general';
+      })();
+
+      return finalIntent || 'general';
+    } catch (e) {
+      return incomingIntent || 'general';
+    }
+  }
+
   function parseDegreeChoice(text) {
     const t = String(text || '').toLowerCase();
     if (!t.trim()) return null;
@@ -5348,6 +6255,17 @@ module.exports = function (provider) {
     if (/\b(teknologi\s+informasi|\bti\b)\b/i.test(t)) return 'Teknologi Informasi';
     if (/\b(bisnis\s+digital|\bbd\b)\b/i.test(t)) return 'Bisnis Digital';
     if (/\b(sistem\s+komputer|sistemkomputer|\bsk\b)\b/i.test(t)) return 'Sistem Komputer';
+    return null;
+  }
+
+  // Minimal helper to extract scholarship keyword from user query
+  function extractScholarshipName(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t) return null;
+    if (/\bkip\b/i.test(t) || /beasiswa\s+kip/i.test(t)) return 'KIP';
+    if (/\b1k1s\b/i.test(t) || /satu\s+keluarga\s+satu\s+sarjana/i.test(t)) return '1K1S';
+    if (/prestasi/i.test(t)) return 'Prestasi';
+    if (/yayasan/i.test(t)) return 'Yayasan';
     return null;
   }
 
@@ -5449,7 +6367,43 @@ module.exports = function (provider) {
 
   async function answerTotalCostForS1Program(chatId, program, userText) {
     const programLabel = String(program || '').trim();
-    if (!programLabel) return null;
+    const latestExplicitProgram = extractSpecificProgramHint(String(userText || '')) || extractProgramHint(String(userText || '')) || null;
+    const explicitProgram = latestExplicitProgram;
+    const finalProgram = explicitProgram || programLabel;
+    if (!finalProgram) return null;
+
+    const detectedProgram = detectProgram(userText) || finalProgram;
+    const lookupProgram = programLabel;
+    const programHint = explicitProgram || finalProgram;
+
+    // Resolve single active program (precedence: explicit in text, persisted explicit, session fallback)
+    const { activeProgram, source: activeProgramSource, explicitInText, persistedExplicit, sessionProgram: sessionProgramFromGet } = getActiveProgram({ chatId, userText, sessionData });
+    // Additional session-derived program fields for tracing (non-replaced reads kept for context)
+    const sessionProgramRaw = (typeof sessionData !== 'undefined' && sessionData && sessionData.program) ? String(sessionData.program) : null;
+    const registrationFlowProgram = (typeof sessionData !== 'undefined' && sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program) ? String(sessionData.registrationFlow.program) : null;
+
+    console.log('[TRACE_COST_PROGRAM_INPUT]', {
+      chatId,
+      detectedProgram,
+      lookupProgram,
+      finalProgram,
+      explicitProgram,
+      latestExplicitProgram,
+      programHint,
+      activeProgram,
+      activeProgramSource,
+      registrationFlowProgram,
+      userText: String(userText || '').trim()
+    });
+
+    console.log('[TRACE_COST_PROGRAM_SESSION]', {
+      chatId,
+      persistedExplicit,
+      sessionProgramRaw,
+      registrationFlowProgram,
+      pendingTotalCost: sessionData && sessionData.pendingTotalCost ? sessionData.pendingTotalCost : null,
+      sessionDataKeys: sessionData ? Object.keys(sessionData) : null
+    });
 
     // Try RAG first (best chance to compute from official components/totals).
     if (isRagEnabled()) {
@@ -5460,7 +6414,7 @@ module.exports = function (provider) {
       if (activeCount > 0 || allowBundledIndex) {
         const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
         const q =
-          `Program Studi: ${programLabel}\n` +
+          `Program Studi: ${finalProgram}\n` +
           `User meminta perhitungan total pembayaran untuk mendaftar/biaya awal masuk.\n` +
           `Tugas:\n` +
           `1) Jika dokumen mencantumkan TOTAL (mis. total biaya awal masuk/total pembayaran), sebutkan totalnya.\n` +
@@ -5468,20 +6422,97 @@ module.exports = function (provider) {
           `3) Jika total bergantung skenario (gelombang/potongan, pengakuan SKS, cuti, tesis, atau pilihan pembayaran/cicilan), ajukan maksimal 1 pertanyaan klarifikasi untuk menentukan skenario.\n\n` +
           `Pertanyaan user: ${String(userText || '').trim()}`;
 
+        console.log('[TRACE_COST_QUERY_PROGRAM]', { expectedProgram: finalProgram, detectedProgram, lookupProgram, finalProgram });
+        try { console.log('[TRACE_COST_QUERY_ENTITIES]', (typeof extractStructuredEntities === 'function') ? extractStructuredEntities(q) : null); } catch (e) {}
+          try {
+          console.log('[TRACE_COST_PROGRAM_RAG]', {
+            chatId,
+            programForRag: finalProgram,
+            programHint,
+            latestExplicitProgram,
+            detectedProgram,
+            lookupProgram,
+            finalProgram,
+            registrationFlowProgram,
+            sessionProgram
+          });
+        } catch (e) {}
         const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
+        console.log('[TRACE_FEE_RAG_RESULT]', {
+          program: programLabel,
+          detectedProgram,
+          lookupProgram,
+          finalProgram,
+          ragSource: ragResult ? ragResult.source : null,
+          ragScore: ragResult ? ragResult.score : null,
+          ragSuccess: ragResult ? ragResult.success : null,
+          answerSnippet: ragResult && ragResult.answer ? String(ragResult.answer).trim().slice(0, 140) : null
+        });
+
+        let selectedProgram = null;
+        try {
+          const candidates = Array.isArray(ragResult?.contexts) ? ragResult.contexts : [];
+          const topCandidates = candidates.map(c => ({ id: c.id || null, score: c.score || null, program: (c.chunk ? (typeof extractStructuredEntities === 'function' ? extractStructuredEntities(c.chunk).program : null) : null), source: c.filename || c.trainingId || null }));
+          console.log('[TRACE_COST_TOP_CANDIDATES]', { topCandidates });
+          const selected = topCandidates.length > 0 ? topCandidates[0] : null;
+          selectedProgram = selected ? selected.program : null;
+          console.log('[TRACE_COST_SELECTED_CHUNK]', { selectedChunk: selected });
+          console.log('[TRACE_COST_SELECTED_PROGRAM]', { selectedProgram });
+          console.log('[TRACE_COST_EXPECTED_PROGRAM]', { expectedProgram: programLabel });
+        } catch (e) {}
+        console.log('[TRACE_COST_PROGRAM_FINAL]', {
+          chatId,
+          detectedProgram,
+          lookupProgram,
+          selectedProgram,
+          latestExplicitProgram,
+          programHint,
+          sessionProgram,
+          sessionLatestExplicit,
+          sessionProgramRaw,
+          registrationFlowProgram,
+          finalProgramUsedForCost: finalProgram,
+          ragResultSource: ragResult ? ragResult.source : null,
+          ragResultSuccess: ragResult ? ragResult.success : null
+        });
         if (ragResult && ragResult.success && ragResult.answer) {
+          console.log('[TRACE_COST_BODY_PROGRAM]', {
+            chatId,
+            detectedProgram,
+            explicitProgram,
+            finalProgram,
+            selectedProgram,
+            ragProgram: finalProgram,
+            latestExplicitProgram,
+            sessionProgram,
+            registrationFlowProgram,
+            answerPreview: String(ragResult.answer || '').slice(0, 140)
+          });
           return ragResult.answer;
         }
       }
     }
 
-    // Fallback: ask minimal clarifying info.
-    return (
-      `Baik, untuk S1 Program Studi ${programLabel}.` +
+    const fallback =
+      `Baik, untuk S1 Program Studi ${finalProgram}.` +
       `\nAgar saya bisa hitungkan totalnya dengan tepat, kakak daftar skenario yang mana?` +
       `\n- Gelombang berapa (Khusus/I/II/III/IV)?` +
-      `\n- Ada pengakuan SKS / cuti / rencana sampai tesis (semester 5+) atau jalur reguler biasa?`
-    );
+      `\n- Ada pengakuan SKS / cuti / rencana sampai tesis (semester 5+) atau jalur reguler biasa?`;
+
+    console.log('[TRACE_COST_BODY_PROGRAM]', {
+      chatId,
+      detectedProgram,
+      explicitProgram,
+      finalProgram,
+      selectedProgram: null,
+      ragProgram: finalProgram,
+      latestExplicitProgram,
+      sessionProgram,
+      registrationFlowProgram,
+      answerPreview: String(fallback).slice(0, 140)
+    });
+
+    return fallback;
   }
 
   function lastBotAskedDegreeChoice(lastBotText) {
@@ -5586,6 +6617,9 @@ module.exports = function (provider) {
     const t = String(text || '').toLowerCase();
     if (!t.trim()) return null;
 
+    // Accept both 'manajemen informatika' and common user phrasing 'manajemen informasi'
+    if (/manajemen\s+informasi|manajemen\s+informatika/i.test(t)) return 'Manajemen Informatika';
+
     if (/teknologi\s+informasi/i.test(t)) return 'Teknologi Informasi';
     if (/sistem\s+informasi/i.test(t)) return 'Sistem Informasi';
     if (/bisnis\s+digital/i.test(t)) return 'Bisnis Digital';
@@ -5639,6 +6673,25 @@ module.exports = function (provider) {
 
   function canonicalizeProgram(rawName) {
     return cleanProgramName(canonicalizeProgramLabel(rawName));
+  }
+
+  /**
+   * Resolve a single active program using precedence:
+   * 1. explicit program mentioned in current user text
+   * 2. previously persisted explicit program (session.latestExplicitProgram)
+   * 3. session lastProgramHint fallback
+   * Returns { activeProgram, source, explicitInText, persistedExplicit, sessionProgram }
+   */
+  function getActiveProgram({ chatId, userText, sessionData } = {}) {
+    const text = String(userText || '').trim();
+    const explicitInText = extractSpecificProgramHint(text) || extractProgramHint(text) || null;
+    const persistedExplicit = (sessionData && sessionData.latestExplicitProgram) ? String(sessionData.latestExplicitProgram) : null;
+    const sessionProgram = (sessionData && sessionData.lastProgramHint) ? String(sessionData.lastProgramHint) : null;
+
+    if (explicitInText) return { activeProgram: String(explicitInText), source: 'explicit_in_text', explicitInText: String(explicitInText), persistedExplicit, sessionProgram };
+    if (persistedExplicit) return { activeProgram: String(persistedExplicit), source: 'latest_explicit_program', explicitInText: null, persistedExplicit: String(persistedExplicit), sessionProgram };
+    if (sessionProgram) return { activeProgram: String(sessionProgram), source: 'session_lastProgramHint', explicitInText: null, persistedExplicit: null, sessionProgram: String(sessionProgram) };
+    return { activeProgram: null, source: null, explicitInText: null, persistedExplicit: null, sessionProgram: null };
   }
 
   function extractNonS1ProgramHint(text) {
@@ -5908,6 +6961,38 @@ module.exports = function (provider) {
         PROVIDER_DB_TIMEOUT_MS,
         `${label} timed out`
       );
+      // After appending an inbound user message, persist a lightweight composer hint
+      // so Composer tests can deterministically restore reasoning context.
+      if (direction === 'user') {
+        try {
+          const sessionLookup = await withTimeout(
+            prisma.session.findUnique({ where: { chatId } }),
+            PROVIDER_DB_TIMEOUT_MS,
+            'Session lookup before persisting hint failed'
+          );
+          const prevData = (sessionLookup && sessionLookup.data) ? sessionLookup.data : {};
+          const hasPending = prevData && (prevData.pendingRagCandidate || prevData.pendingRuleReply || prevData.pendingWebCandidate || prevData.pendingSemanticSuggestion);
+          const msgStr = String(message || '').trim();
+          const nowIso = new Date().toISOString();
+          // Always persist the last inbound user text so composer can deterministically
+          // recover the original user query even if the chat log contains bot replies.
+          const newBase = Object.assign({}, prevData || {}, { composerInputText: msgStr, composerInputAt: nowIso });
+
+          const shortLen = parseInt(process.env.CONTEXT_FOLLOWUP_MAX_LEN || '80', 10);
+          const isShort = msgStr.length <= (Number.isFinite(shortLen) ? shortLen : 80);
+          const isQuestionLike = /\?\s*$/.test(msgStr) || /\b(berapa|biaya|beasiswa|kalau|gimana|apa|kapan|dimana|di\s+mana)\b/i.test(msgStr);
+
+          // Only add a pendingRagCandidate when heuristic suggests a short question-like follow-up
+          if (!hasPending && isShort && isQuestionLike) {
+            newBase.pendingRagCandidate = { answer: msgStr, meta: null, source: 'provider_hint', ts: nowIso };
+          }
+
+          const currentState = (sessionLookup && sessionLookup.state) ? sessionLookup.state : 'root';
+          await safeSessionUpsert(chatId, newBase, currentState);
+        } catch (e) {
+          logger.warn({ err: e && e.message ? e.message : String(e), chatId }, '[Provider] Failed to persist composer hint after append');
+        }
+      }
       return true;
     } catch (err) {
       logger.warn(
@@ -6091,6 +7176,9 @@ module.exports = function (provider) {
     }
 
     try {
+      try {
+        console.log('=== FINAL WA MESSAGE ===', { chatId, preview: String(outboundText || '').slice(0,400) });
+      } catch (e) {}
       await provider.sendMessage(chatId, outboundText);
     } catch (err) {
       logger.error({ err }, '[ProviderRoute] sendBotMessage failed');
@@ -6156,7 +7244,7 @@ module.exports = function (provider) {
         await provider.sendImage(chatId, outboundUrl, outboundCaption, { forceMediaSend: true });
       } else {
         // Provider doesn't support images; fallback to sending URL as text
-        const fallbackText = [outboundCaption, outboundUrl].filter(Boolean).join('\n');
+        const fallbackText = sanitizeWhatsappText([outboundCaption, outboundUrl].filter(Boolean).join('\n'));
         await provider.sendMessage(chatId, fallbackText);
       }
     } catch (err) {
@@ -6213,10 +7301,28 @@ module.exports = function (provider) {
   });
 
   router.post('/webhook', providerWebhookAuth, async (req, res) => {
+    console.log('WA_RUNTIME_ACTIVE');
     const chatId = req.body.chatId;
     let text = req.body.text;
+    text = String(text || '').trim();
+    const incomingIntent = detectIntent(text);
+    // Heuristic confidence and routing override for career guidance keywords
+    const careerKeywords = /\b(coding|ngoding|programmer|software engineer|software\s+engineer|data analyst|ai engineer|ai\s+engineer|cyber security|cybersecurity)\b/i;
+    let intentConfidence = 0.7;
+    if (incomingIntent === 'COST') intentConfidence = 0.95;
+    if (incomingIntent === 'SCHOLARSHIP') intentConfidence = 0.85;
+    if (incomingIntent === 'ACADEMIC_PROGRAM') intentConfidence = 0.75;
+    const routedIntent = (careerKeywords.test(text) ? 'CAREER_GUIDANCE' : incomingIntent);
+    console.log('[TRACE_INTENT_1] incomingIntent', incomingIntent, { text, programHint: (typeof extractProgramHint === 'function' ? extractProgramHint(text) : null) });
+    console.log('[TRACE_INTENT_DETAILED]', { detectedIntent: incomingIntent, confidence: intentConfidence, routedIntent });
+    const effectiveIntent = routedIntent;
+    const isAcademicProgramQuery = effectiveIntent === 'ACADEMIC_PROGRAM';
+    const academicProgramNotFoundAnswer = 'Maaf, saya belum menemukan informasi yang relevan mengenai pertanyaan tersebut pada data yang tersedia.';
+    const shouldBlockAcademicProgramWebFallback = (ragResult) =>
+      isAcademicProgramQuery && ragResult && ['rag-no-relevant-academic-context', 'rag-program-mismatch', 'rag-low-coverage'].includes(ragResult.source);
+
     try {
-      logger.info({ detectIntent: (typeof detectIntent === 'function' ? detectIntent(text) : null), programHint: (typeof extractProgramHint === 'function' ? extractProgramHint(text) : null) }, '[Provider DEBUG] incoming intent/programHint');
+      logger.info({ detectIntent: incomingIntent, programHint: (typeof extractProgramHint === 'function' ? extractProgramHint(text) : null) }, '[Provider DEBUG] incoming intent/programHint');
     } catch (e) {}
     // Prefer stable WhatsApp message ids when present.
     const messageIdRaw = req.body.whatsappMessageId || req.body.messageId || req.body.id || null;
@@ -6251,7 +7357,7 @@ module.exports = function (provider) {
     };
     const inboundTs = parseInboundTsMs(inboundTsRaw);
 
-    console.log('[ProviderRoute] POST /provider/webhook received', { chatId, text, messageId, inboundTs });
+    console.log('[TRACE_INCOMING]', { chatId, text, messageId, inboundTs });
     if (!chatId || typeof text === 'undefined') return res.status(400).send({ error: 'chatId and text required' });
 
     if (messageId && hasSeenInboundId(messageId)) {
@@ -6272,7 +7378,9 @@ module.exports = function (provider) {
         const key = `${chatId}|${inboundTs}|${norm}`;
         if (hasSeenInboundKey(key)) {
           console.log('[ProviderRoute] Duplicate inbound ignored via key cache', { chatId });
-          return res.send({ ok: true, deduped: true, reason: 'key_cache' });
+            try { console.log('[TRACE_PROVIDER_SKIP_REASON]', { chatId, reason: 'key_cache' });
+              try { const outDir = path.join(__dirname, '..', '..', 'tmp'); if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true }); fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_REASON', chatId, reason: 'key_cache' }) + '\n'); } catch (e) {} } catch (e) {}
+            return res.send({ ok: true, deduped: true, reason: 'key_cache' });
         }
         // Reserve immediately (before any awaits) to prevent races.
         rememberInboundKey(key);
@@ -6281,12 +7389,14 @@ module.exports = function (provider) {
       // Case A: upstream provides a timestamp -> treat exact (chatId+norm+inboundTs) as idempotent.
       if (inboundTs && prev && prev.norm === norm && prev.inboundTs && prev.inboundTs === inboundTs) {
         console.log('[ProviderRoute] Duplicate inbound text ignored via inboundTs (no messageId)', { chatId });
+        try { console.log('[TRACE_PROVIDER_SKIP_REASON]', { chatId, reason: 'text_ts' }); try { const outDir = path.join(__dirname, '..', '..', 'tmp'); if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true }); fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_REASON', chatId, reason: 'text_ts' }) + '\n'); } catch (e) {} } catch (e) {}
         return res.send({ ok: true, deduped: true, reason: 'text_ts' });
       }
 
       // Case B: no timestamp -> best-effort window on arrival time.
       if (!inboundTs && prev && prev.norm === norm && (nowMs - prev.ts) <= INBOUND_TEXT_WINDOW_MS) {
         console.log('[ProviderRoute] Duplicate inbound text ignored (no messageId)', { chatId, windowMs: INBOUND_TEXT_WINDOW_MS });
+        try { console.log('[TRACE_PROVIDER_SKIP_REASON]', { chatId, reason: 'text_window', windowMs: INBOUND_TEXT_WINDOW_MS, norm }); try { const outDir = path.join(__dirname, '..', '..', 'tmp'); if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true }); fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_REASON', chatId, reason: 'text_window', windowMs: INBOUND_TEXT_WINDOW_MS }) + '\n'); } catch (e) {} } catch (e) {}
         return res.send({ ok: true, deduped: true, reason: 'text_window' });
       }
 
@@ -6303,6 +7413,7 @@ module.exports = function (provider) {
       const lastTs = lastInboundTsByChat.get(chatId);
       if (lastTs && inboundTs < (lastTs - STALE_TOLERANCE_MS)) {
         console.log('[ProviderRoute] Stale inbound event ignored', { chatId, inboundTs, lastTs });
+        try { console.log('[TRACE_PROVIDER_SKIP_REASON]', { chatId, reason: 'stale_ts', inboundTs, lastTs }); try { const outDir = path.join(__dirname, '..', '..', 'tmp'); if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true }); fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_REASON', chatId, reason: 'stale_ts', inboundTs, lastTs }) + '\n'); } catch (e) {} } catch (e) {}
         return res.send({ ok: true, deduped: true, reason: 'stale_ts' });
       }
       // Reserve immediately to reduce races
@@ -6419,8 +7530,99 @@ module.exports = function (provider) {
       }
 
       const shouldDecorate = !isJestOrTestEnv() || String(process.env.FORCE_REPLY_DECORATION_TEST || '').toLowerCase() === 'true';
-      const decorated = shouldDecorate ? decorateBotAnswerText(messageText, text) : String(messageText || '');
-      await sendBotMessageOriginal(toChatId, decorated);
+      const alreadyFormatted = /(?:^|\n)Topik:/i.test(String(messageText || '')) && /(?:^|\n)Kesimpulan:/i.test(String(messageText || ''));
+      let decorated = String(messageText || '');
+      try {
+        const responseIntent = detectResponseIntent(messageText, text);
+        console.log('[TRACE_INTENT_2] outgoingResponseIntent', responseIntent, { userQuery: text, messagePreview: String(messageText || '').slice(0, 240) });
+      } catch (e) {}
+      if (shouldDecorate && !alreadyFormatted) {
+        try {
+          console.log('[TRACE_RAW_RAG_ANSWER]', { chatId: toChatId, preview: String(messageText || '').slice(0,240) });
+          console.log('=== BEFORE DECORATE ===', { chatId: toChatId, preview: String(messageText || '').slice(0,240) });
+          try { console.log('=== FULL_BEFORE_DECORATE ===\n' + String(messageText || '')); } catch (e) {}
+          try {
+            const outDir = path.join(__dirname, '..', '..', 'tmp');
+            if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+            const logPath = path.join(outDir, 'final_wa_outputs.log');
+            fs.appendFileSync(logPath, `=== BEFORE DECORATE === ${new Date().toISOString()} ${toChatId}\n` + String(messageText || '') + '\n\n');
+          } catch (e) {}
+        } catch (e) {}
+        try {
+          // Determine if we should use the new humanizer
+          const useHumanizer = shouldUseHumanizer(messageText, text);
+          const decoratorOptions = {};
+          
+          if (useHumanizer) {
+            const intent = detectResponseIntent(messageText, text, incomingIntent, intentConfidence);
+            decoratorOptions.useHumanizer = true;
+            decoratorOptions.intent = intent;
+            console.log('[Humanizer] Using new humanizer for intent:', intent);
+            console.log('[TRACE_HUMANIZER_INTENT]', { intent, chatId: toChatId, userQuery: text, preview: String(messageText || '').slice(0,240) });
+          }
+          
+          decorated = decorateBotAnswerText(messageText, text, decoratorOptions);
+        } catch (e) {
+          decorated = String(messageText || '');
+        }
+        try {
+          console.log('=== AFTER DECORATE ===', { chatId: toChatId, preview: String(decorated || '').slice(0,240) });
+        } catch (e) {}
+      }
+      // Final cleanup to ensure no legacy separators or emoji-headers remain
+      try {
+        const finalCleanup = (src) => {
+          if (!src || typeof src !== 'string') return src;
+          let out = String(src);
+          // Remove lines that are only separators like '---', '--', '- --', '----' or variants
+          out = out.replace(/^\s*[-—–]{2,}\s*$/gm, '');
+          out = out.replace(/^\s*-\s*-+\s*$/gm, '');
+          out = out.replace(/^\s*-\s*--\s*$/gm, '');
+          // Remove lines that only contain dashes/spaces
+          out = out.replace(/^\s*[-\s]{2,}\s*$/gm, '');
+          // Remove specific opening lines or emoji-first lines
+          out = out.replace(/^\s*💡.*$/gm, '');
+          out = out.replace(/^\s*Mari kita bahas.*$/gim, '');
+          out = out.replace(/^\s*Ini informasi mengenai.*$/gim, '');
+          // Collapse excessive blank lines
+          out = out.replace(/\n{3,}/g, '\n\n');
+          return out.trim();
+        };
+
+        const cleaned = finalCleanup(decorated);
+        try {
+          const finalIntent = detectResponseIntent(cleaned, text, incomingIntent, intentConfidence);
+          console.log('[TRACE_FINAL_WA_INTENT]', { finalIntent, chatId: toChatId, preview: String(cleaned || '').slice(0,300) });
+          console.log('FINAL_WA_OUTPUT_V2', { chatId: toChatId, preview: String(cleaned || '').slice(0,300) });
+          try { console.log('=== FULL_FINAL_WA_MESSAGE ===\n' + String(cleaned || '')); } catch (e) {}
+          try {
+            const outDir = path.join(__dirname, '..', '..', 'tmp');
+            if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+            const logPath = path.join(outDir, 'final_wa_outputs.log');
+            fs.appendFileSync(logPath, `=== FINAL WA MESSAGE === ${new Date().toISOString()} ${toChatId}\n` + String(cleaned || '') + '\n\n');
+          } catch (e) {}
+          try {
+            const finalText = String(cleaned || '');
+            const headers = finalText.split(/\r?\n/).map(l => String(l || '').trim()).filter(Boolean);
+            const headerMatch = headers.length > 0 ? headers[0].match(/(?:.*?Program Studi)\s+(.+)$/i) : null;
+            const headerProgram = headerMatch ? String(headerMatch[1]).trim().replace(/[\.:]$/,'') : null;
+            const allMatches = Array.from(finalText.matchAll(/(?:.*?Program Studi)\s+(.+?)(?=[\.\n]|$)/ig));
+            const bodyProgram = allMatches.length > 1 ? String(allMatches[1][1]).trim().replace(/[\.:]$/,'') : (allMatches.length === 1 ? String(allMatches[0][1]).trim().replace(/[\.:]$/,'') : null);
+            console.log('[TRACE_COST_RESPONSE]', {
+              headerProgram,
+              bodyProgram,
+              finalProgram: headerProgram || bodyProgram || null,
+              preview: String(finalText || '').slice(0, 240)
+            });
+          } catch (e) {
+            console.log('[TRACE_COST_RESPONSE_ERROR]', { err: e && e.message ? e.message : String(e), preview: String(cleaned || '').slice(0, 240) });
+          }
+        } catch (e) {}
+        await sendBotMessageOriginal(toChatId, cleaned);
+      } catch (e) {
+        // Fallback: send original decorated content if cleanup fails
+        await sendBotMessageOriginal(toChatId, decorated);
+      }
       if (!outboundSent) {
         outboundSent = true;
         clearReplyDeadline();
@@ -6432,6 +7634,14 @@ module.exports = function (provider) {
     try {
 
     // Log incoming user message into session history
+    try {
+      const outDir = path.join(__dirname, '..', '..', 'tmp');
+      if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+      try {
+        const beforeSession = await prisma.session.findUnique({ where: { chatId } }).catch(() => null);
+        fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_SESSION_BEFORE', chatId, session: (beforeSession && beforeSession.data) ? beforeSession.data : null }) + '\n');
+      } catch (e) {}
+    } catch (e) {}
     await appendChatMessageBestEffort(chatId, 'user', text, { label: 'append inbound user message' });
 
     // Reload session AFTER appending chat log so Session.data is up-to-date.
@@ -6442,9 +7652,33 @@ module.exports = function (provider) {
       'Session lookup timed out'
     );
     let sessionData = (session && session.data) ? session.data : {};
+    // Early optimization: mark session to skip RAG when the incoming text clearly
+    // requests fee info and bundled index is available. This prevents scattered
+    // RAG calls (many callsites) from running before deterministic fast-paths.
+    try {
+      const routeTextEarly = String(text || '').trim();
+      const inferredChoiceEarly = (typeof parseFeeDetailChoice === 'function') ? parseFeeDetailChoice(routeTextEarly) : null;
+      const allowFastEarly = HAS_BUNDLED_RAG_INDEX && (typeof allowFastFeeFor === 'function') && allowFastFeeFor(routeTextEarly, { feeChoice: !!(inferredChoiceEarly === 'breakdown'), pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+      if (allowFastEarly) {
+        sessionData._skipRagForFastFee = true;
+        try {
+          const outDir = path.join(__dirname, '..', '..', 'tmp');
+          if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+          const logPath = path.join(outDir, 'provider_traces.log');
+          fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_SESSION_SKIP_RAG_FOR_FAST_FEE', chatId, routeTextEarly }) + '\n');
+        } catch (e) {}
+      }
+    } catch (e) {}
     try {
       if (sessionData && sessionData.pendingFeeDetail) {
-        console.log('[DEBUG] inbound_pendingFeeDetail', { chatId, text: String(text || '').slice(0,200), pendingFeeDetail: sessionData.pendingFeeDetail, lastProgramHint: sessionData.lastProgramHint });
+        const activeProgramDebug = getActiveProgram({ chatId, userText: String(text || ''), sessionData });
+        console.log('[DEBUG] inbound_pendingFeeDetail', {
+          chatId,
+          text: String(text || '').slice(0,200),
+          pendingFeeDetail: sessionData.pendingFeeDetail,
+          programHint: activeProgramDebug.activeProgram,
+          sessionProgram: activeProgramDebug.sessionProgram
+        });
       }
     } catch (e) {
       /* ignore debug logging errors */
@@ -6572,12 +7806,14 @@ module.exports = function (provider) {
           }
         } catch (err) {}
         try {
-          if (String(sessionData.lastProgramHint || '') !== String(explicitProgramHint)) {
+          const sessionProgramBefore = getActiveProgram({ chatId, userText: String(text || ''), sessionData }).sessionProgram || '';
+          if (String(sessionProgramBefore) !== String(explicitProgramHint)) {
             sessionData.lastProgramHint = explicitProgramHint;
           }
         } catch (err) {}
         const prev = sessionData || {};
-        if (String(prev.lastProgramHint || '') === String(explicitProgramHint)) {
+        const sessionProgram = getActiveProgram({ chatId, userText: String(text || ''), sessionData }).sessionProgram || '';
+        if (String(sessionProgram) === String(explicitProgramHint)) {
           // IMPORTANT: Avoid persisting ephemeral pending flags (esp pendingMenuCost) in this
           // early "program hint" upsert. Those flags are often cleared later in the same
           // request, and persisting them here can make subsequent upserts include stale pending data.
@@ -6679,10 +7915,13 @@ module.exports = function (provider) {
         );
       }
 
+      try { console.log('[TRACE_PROVIDER_SKIP_REASON]', { chatId, reason: 'human_mode', status: (existingChat && existingChat.status) ? existingChat.status : null }); try { const outDir = path.join(__dirname, '..', '..', 'tmp'); if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true }); fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_REASON', chatId, reason: 'human_mode', status: (existingChat && existingChat.status) ? existingChat.status : null }) + '\n'); } catch (e) {} } catch (e) {}
       return res.send({ ok: true, info: 'In human mode' });
     }
 
     // BOT mode confirmed: optionally send intro once per session.
+    // Local guard: track if we sent intro in THIS request to avoid duplicate welcome.
+    let introSentNow = false;
     // Must run BEFORE reply deadline starts, so timeout/progress messages never appear before the intro.
     const introText = String(BOT_INTRO_MESSAGE || '').trim();
     if (introText) {
@@ -6724,7 +7963,9 @@ module.exports = function (provider) {
             logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to persist intro flag');
           }
 
-          await sendBotMessageOriginal(chatId, introText);
+            await sendBotMessageOriginal(chatId, introText);
+            // Mark local flag so later welcome logic in this request knows intro was sent.
+            introSentNow = true;
         }
       } catch (e) {
         logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Intro send failed');
@@ -6895,24 +8136,23 @@ module.exports = function (provider) {
     };
 
     const buildUnifiedResponse = (data, ragAnswer, mode) => {
-      const pembuka = "Baik, kak. Terimakasih atas pertanyaannya.\n\n";
       if (mode === 'full') {
         const fullAnswer = buildDeterministicMustPayTotalAnswerFromBundledIndex(data);
-        return pembuka + (fullAnswer || ragAnswer);
+        return fullAnswer || ragAnswer;
       } else if (mode === 'partial') {
-        const partialAnswer = buildPartialMustPayAnswer(data);
-        return pembuka + partialAnswer;
-      } else if (mode === 'text' || mode === 'rule') {
-        return pembuka + ragAnswer;
-      } else if (mode === 'fallback') {
-        return pembuka + ragAnswer;
+        return buildPartialMustPayAnswer(data);
+      } else if (mode === 'text' || mode === 'rule' || mode === 'fallback') {
+        return ragAnswer;
       }
-      return pembuka + ragAnswer;
+      return ragAnswer;
     };
 
     const decideRuleVsRagAnswer = async () => {
       if (!ruleAnswerCandidates.length) return null;
       if (!isRagEnabled() || !(hasActiveTrainingData || allowIndexFallbackNoDb)) {
+        if (isAcademicProgramQuery) {
+          return { winner: 'rag', ragResult: { answer: academicProgramNotFoundAnswer, source: 'academic_program_no_data' } };
+        }
         const ruleCandidate = selectBestRuleCandidate();
         if (ruleCandidate) {
           return { winner: 'rule', candidate: ruleCandidate, answer: buildUnifiedResponse(null, ruleCandidate.answer, 'rule') };
@@ -6928,15 +8168,80 @@ module.exports = function (provider) {
       // the deterministic rule over calling RAG to save costs and ensure
       // deterministic responses for well-covered cases (keywords, menus).
       const RULE_AUTOSHORTCUT_THRESHOLD = parseFloat(process.env.RULE_AUTOSHORTCUT_THRESHOLD || '0.65');
-      if (ruleCandidate && typeof ruleCandidate.confidence === 'number' && ruleCandidate.confidence >= RULE_AUTOSHORTCUT_THRESHOLD) {
+      if (!isAcademicProgramQuery && ruleCandidate && typeof ruleCandidate.confidence === 'number' && ruleCandidate.confidence >= RULE_AUTOSHORTCUT_THRESHOLD) {
         return { winner: 'rule', candidate: ruleCandidate, answer: buildUnifiedResponse(null, ruleCandidate.answer, 'rule') };
       }
 
       try {
-        ragResult = await ragQueryWithEval(chatId, String(text || '').trim(), topK, {
-          answerQuestion: String(text || '').trim(),
-          strict: true
-        });
+        // If this looks like an explicit fee question and the bundled index
+        // is available, prefer to skip RAG here so later deterministic
+        // fee handlers (fast-paths) can run and produce stable answers.
+        let skipRagForFastFee = false;
+        try {
+          const routeTextMaybe = String(text || '').trim();
+          const inferredChoice = (typeof parseFeeDetailChoice === 'function') ? parseFeeDetailChoice(routeTextMaybe) : null;
+          const allowFast = (typeof allowFastFeeFor === 'function') && (typeof allowBundledIndex !== 'undefined') && allowBundledIndex && allowFastFeeFor(routeTextMaybe, { feeChoice: !!(inferredChoice === 'breakdown'), pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+          if (allowFast) {
+            skipRagForFastFee = true;
+            try {
+              const outDir = path.join(__dirname, '..', '..', 'tmp');
+              if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+              fs.appendFileSync(path.join(outDir, 'provider_traces.log'), JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_SKIP_RAG_FOR_FAST_FEE', chatId, query: routeTextMaybe }) + '\n');
+            } catch (e) {}
+          }
+        } catch (e) {}
+
+        // Multi-intent support: if the user query contains multiple asks,
+        // split into clauses and run RAG per clause, then aggregate.
+        if (!skipRagForFastFee) {
+          const clauses = splitIntoIntents(String(text || '').trim());
+          if (clauses.length > 1 && isRagEnabled()) {
+            const answers = [];
+            for (const c of clauses) {
+              try {
+                const sub = String(c || '').trim();
+                if (!sub) continue;
+                // For program-list-only questions, prefer deterministic fast-path
+                  if (isProgramListQuestion(sub)) {
+                  // reuse existing deterministic program list builder
+                  const footer = 'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
+                  let programs = null;
+                  let dualDegreeLines = null;
+                  if (allowBundledIndex) {
+                    programs = extractProgramListFromBundledIndex();
+                    dualDegreeLines = extractDualDegreeListFromBundledIndex();
+                  }
+                  let msg = '';
+                  if (programs && programs.length) msg = buildProgramListMessage(programs, footer, dualDegreeLines);
+                  try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: null, hasBundleData: !!(programs && programs.length), hasDualDegreeLines: !!dualDegreeLines, routeText: sub }); } catch(e) {}
+                  if (!msg) msg = 'Kakak mau info lebih detail untuk prodi yang mana?';
+                  answers.push(msg);
+                  continue;
+                }
+
+                const r = await ragQueryWithEval(chatId, sub, topK, { answerQuestion: sub, strict: true });
+                if (r && r.success && r.answer) {
+                  answers.push(String(r.answer).trim());
+                } else {
+                  // If RAG couldn't find data, show the prescribed fallback
+                  answers.push('Informasi untuk bagian tersebut belum tersedia pada basis data saat ini.');
+                }
+              } catch (e) {
+                logger.warn({ err: e && e.message ? e.message : String(e), clause: c }, '[Provider] per-clause RAG failed');
+                answers.push('Informasi untuk bagian tersebut belum tersedia pada basis data saat ini.');
+              }
+            }
+
+            // Aggregate answers into a single blob separated by double newlines so
+            // downstream decoration/formatter can produce a unified final message.
+            ragResult = { success: true, answer: answers.filter(Boolean).join('\n\n') };
+          } else {
+            ragResult = await ragQueryWithEval(chatId, String(text || '').trim(), topK, {
+              answerQuestion: String(text || '').trim(),
+              strict: true
+            });
+          }
+        }
       } catch (e) {
         logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] rule-vs-rag decision RAG failed');
       }
@@ -6963,6 +8268,14 @@ module.exports = function (provider) {
         }
 
         ragResult.contexts = filteredContexts;
+      }
+
+      if (isAcademicProgramQuery) {
+        if (ragResult && ragResult.success && ragResult.answer && ragScore >= minRagScore) {
+          const textAnswer = buildUnifiedResponse(null, ragResult.answer, 'text');
+          return { winner: 'rag', ragResult: { ...ragResult, answer: textAnswer } };
+        }
+        return { winner: 'rag', ragResult: { ...ragResult, answer: academicProgramNotFoundAnswer, source: 'academic_program_no_data' } };
       }
 
       if (ragResult && ragResult.success && ragResult.answer && ragScore >= minRagScore) {
@@ -7201,6 +8514,18 @@ module.exports = function (provider) {
       // treat it as restarting the session and re-show welcome. Do not hijack
       // messages like "halo mau tanya biaya".
       if (isGreetingRestart) {
+        // If we already sent the BOT intro in this request, avoid sending
+        // the combined greeting+welcome to prevent duplicate messages.
+        if (introSentNow) {
+          // Still upsert Chat.lastSeenAt so next message isn't treated as first-time.
+          await prisma.chat.upsert({
+            where: { chatId },
+            create: { chatId, lastSeenAt: now },
+            update: { lastSeenAt: now }
+          });
+
+          return res.send({ ok: true, source: 'intro_only' });
+        }
         // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
         try {
           const currentState = session ? session.state : 'root';
@@ -7240,19 +8565,7 @@ module.exports = function (provider) {
           if (String(welcomeToSend).trim() === 'WELCOME_MENU') {
             combinedMessage = welcomeToSend;
           } else {
-            // Fill placeholder "..." in welcome message with greeting time
-            const filledWelcome = fillWelcomeMessagePlaceholders(welcomeToSend, text);
-
-            // Check if welcome already starts with a greeting (to avoid duplication)
-            const welcomeStartsWithGreeting = /^(Halo|Selamat\s+(pagi|siang|sore|malam)|Wa'alaikumsalam)/i.test(filledWelcome);
-
-            if (welcomeStartsWithGreeting) {
-              // Welcome already has greeting, use it as-is
-              combinedMessage = filledWelcome;
-            } else {
-              // Welcome doesn't have greeting, prepend the greeting reply
-              combinedMessage = greetingReply + '\n\n' + filledWelcome;
-            }
+            combinedMessage = fillWelcomeMessagePlaceholders(welcomeToSend, text);
           }
         } else {
           combinedMessage = greetingReply;
@@ -7277,6 +8590,12 @@ module.exports = function (provider) {
       // First-time/threshold welcome: send welcome first, then continue processing the same message
       // so the user receives 2 separate messages (welcome + answer).
       if (needWelcome && !welcomeAlreadySent) {
+        // If intro was just sent, skip sending the welcome message to avoid duplication.
+        if (introSentNow) {
+          // skip sending welcome but continue processing so user receives normal reply
+        } else {
+          
+        }
         // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
         try {
           const currentState = session ? session.state : 'root';
@@ -7301,7 +8620,11 @@ module.exports = function (provider) {
           logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
         }
 
-        await sendBotMessage(chatId, welcomeToSend);
+        if (!introSentNow) {
+          await sendBotMessage(chatId, welcomeToSend);
+        } else {
+          // Intro already sent earlier in this request; skip welcome to avoid duplicate greeting.
+        }
       }
     }
 
@@ -7460,7 +8783,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           lines.push('* Beasiswa 1K1S (Satu Keluarga Satu Sarjana)');
           lines.push('* Beasiswa Prestasi');
           lines.push('* Beasiswa Yayasan');
-          lines.push('* Beasiswa Khusus Siswa SMKTI Bali Global dan SMK Pandawa Bali Global');
+          lines.push('* Beasiswa khusus untuk alumni — silakan hubungi PMB untuk detail');
           lines.push('* Kuliah Sambil Kerja di Luar Negeri');
           lines.push('');
           lines.push('Kakak mau penjelasan beasiswa yang mana? Balas nama beasiswa atau angka.');
@@ -7556,10 +8879,42 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           if (isRagEnabled()) {
             if (hasActiveTrainingData || allowIndexFallbackNoDb) {
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
+              // Early allow-fast evaluation to prevent unnecessary RAG
+              try {
+                const allowFastEarlyLocal = HAS_BUNDLED_RAG_INDEX && (typeof allowFastFeeFor === 'function') && allowFastFeeFor(anchored, { feeChoice: false, pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+                try {
+                  const outDir = path.join(__dirname, '..', '..', 'tmp');
+                  if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+                  const lp = path.join(outDir, 'provider_traces.log');
+                  fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_EARLY', chatId, query: String(anchored).slice(0,200) }) + '\n');
+                  fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_EARLY_RESULT', chatId, allowFastEarly: !!allowFastEarlyLocal }) + '\n');
+                } catch (e) {}
+                if (allowFastEarlyLocal) sessionData._skipRagForFastFee = true;
+              } catch (e) {}
+
               const ragResult = await ragQueryWithEval(chatId, anchored, topK, { conversationContext: ctx.transcript || '', answerQuestion: answerQ });
               if (ragResult && ragResult.success && ragResult.answer) {
-                await sendBotMessage(chatId, ragResult.answer);
-                return res.send({ ok: true, source: 'followup_discount_gelombang', ragUsed: true });
+                // Persist RAG answer candidate as a hint for Composer; do NOT send directly.
+                try {
+                  const currentState_local = session ? session.state : 'root';
+                  const prev_local = sessionData || {};
+                  const newData_local = {
+                    ...prev_local,
+                    pendingRagCandidate: {
+                      answer: String(ragResult.answer || '').trim(),
+                      meta: ragResult.meta || null,
+                      source: ragResult.source || null,
+                      contexts: Array.isArray(ragResult.contexts) ? ragResult.contexts.slice(0,6).map(c => ({ id: c.id || null, score: c.score || null })) : null,
+                      ts: new Date().toISOString()
+                    }
+                  };
+                  await safeSessionUpsert({ where: { chatId }, create: { chatId, state: currentState_local, data: newData_local }, update: { state: currentState_local, data: newData_local } });
+                  sessionData = newData_local;
+                  logger.info({ chatId }, '[Provider] persisted pendingRagCandidate for Composer (discount_gelombang)');
+                } catch (e) {
+                  logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to persist pendingRagCandidate');
+                }
+                return res.send({ ok: true, source: 'pending_rag_candidate', ragUsed: true });
               }
             }
           }
@@ -7763,7 +9118,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         if (discounts && discounts.byWave && Object.keys(discounts.byWave).length > 0) {
           const order = ['Khusus', 'I', 'II', 'III', 'IV'];
           const lines = [
-            'Ada, kak. Untuk alumni SMK TI (Bali Global) / SMK Pandawa Bali Global, ada tambahan potongan terkait biaya pendaftaran.',
+            'Silakan hubungi PMB untuk informasi apakah alumni sekolah Anda mendapatkan potongan pendaftaran.',
             '',
             'Potongan biaya pendaftaran per gelombang:'
           ];
@@ -7780,8 +9135,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
           lines.push(
             '',
-            'Kalau kakak sebutkan prodi yang dituju (SI/TI/BD/SK) dan gelombangnya, saya bisa hitungkan total biaya awal masuknya juga.'
-          );
+            'Silakan hubungi PMB atau sebutkan prodi dan gelombang supaya saya coba hitung total biaya awal masuk.'
+          )
 
           await sendBotMessage(chatId, lines.join('\n').trim());
           return res.send({ ok: true, source: 'alumni_smk_discount_fast' });
@@ -7815,9 +9170,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         if (pendingFresh || lastBotAsks) {
+          const activeProgramDebug = getActiveProgram({ chatId, userText: String(text || ''), sessionData });
           const program =
             (pending && pending.program ? String(pending.program) : null) ||
-            (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+            activeProgramDebug.activeProgram ||
             null;
 
           const lines = [];
@@ -7869,7 +9225,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const costText = await findLastBotCostBreakdownText(chatId, sessionData);
           const analysis = costText ? analyzeCostBullets(costText) : null;
           if (analysis && analysis.base && analysis.base.items && analysis.base.items.length === 4) {
-            const ctxProgram = extractProgramHint(costText) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+            const { activeProgram: activeFromCostContext } = getActiveProgram({ chatId, userText: costText, sessionData });
+            const ctxProgram = extractProgramHint(costText) || activeFromCostContext || null;
 
             // If we also have a discount-per-gelombang table, ask gelombang first
             // so we can apply the correct discount (per tests).
@@ -7943,7 +9300,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         const programInText = extractSpecificProgramHint(trimmedIntent) || extractProgramHint(trimmedIntent);
-        const programSession = sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null;
+        const { activeProgram: programSession } = getActiveProgram({ chatId, userText: trimmedIntent, sessionData });
         const program = programInText || programSession || null;
         const gelFromText = parseGelombang(trimmedIntent);
 
@@ -8109,7 +9466,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               currentProgramHint ||
               (pending && pending.program ? String(pending.program) : null) ||
               (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program ? String(sessionData.registrationFlow.program) : null) ||
-              (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+              getActiveProgram({ chatId, userText: trimmedFeeEarly || '', sessionData }).activeProgram ||
               extractProgramHint(breakdown.text) ||
               null;
 
@@ -8157,7 +9514,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               const program =
                 (pending && pending.program ? String(pending.program) : null) ||
                 (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.program ? String(sessionData.registrationFlow.program) : null) ||
-                (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+                getActiveProgram({ chatId, userText: String(text || ''), sessionData }).activeProgram ||
                 null;
               const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
               const q =
@@ -8251,7 +9608,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         const costText = await findLastBotCostBreakdownText(chatId, sessionData);
         const analysis = costText ? analyzeCostBullets(costText) : null;
         if (analysis && analysis.base && analysis.base.items && analysis.base.items.length === 4) {
-          const ctxProgram = extractProgramHint(costText) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+          const { activeProgram: activeFromCostContext } = getActiveProgram({ chatId, userText: costText, sessionData });
+          const ctxProgram = extractProgramHint(costText) || activeFromCostContext || null;
 
           // If there are explicit pendaftaran discounts by gelombang in recent history,
           // we should ask which gelombang to apply before computing the final payable total.
@@ -8386,7 +9744,55 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             if (program) {
               const currentState = session ? session.state : 'root';
 
-              // Clear pending and remember the program hint for future cost follow-ups.
+              // Persist lastProgramHint but keep pendingMenuCost intact for fast-path gating.
+              try {
+                const preservedData = { ...(sessionData || {}), lastProgramHint: program };
+                // Do not persist ephemeral pending flags (keep pendingMenuCost only in-memory)
+                if (Object.prototype.hasOwnProperty.call(preservedData, 'pendingMenuCost')) delete preservedData.pendingMenuCost;
+                await prisma.session.upsert({
+                  where: { chatId },
+                  create: { chatId, state: currentState, data: preservedData },
+                  update: { state: currentState, data: preservedData }
+                });
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint');
+              }
+
+              // Requirement update: "biaya pendidikan" = biaya per semester (UKT) per prodi.
+              // Prefer deterministic fast-path from bundled index (to avoid slow RAG and avoid showing other components).
+              try {
+                if (allowBundledIndex) {
+                  const feeBasics = extractFeeBasicsFromBundledIndex();
+                  const routeText = String((typeof trimmed !== 'undefined' && trimmed) ? trimmed : (typeof text !== 'undefined' ? text : '')).trim();
+                  // Use the original pending flag to decide fast-path eligibility
+                  const allowFast = allowFastFeeFor(routeText, { pendingFeeBreakdownOffer: !!pending, feeChoice: true });
+                  logRouteDecision(routeText, program, (typeof detectIntent === 'function' ? detectIntent(routeText) : null), isExplicitFeeQuestion(routeText), allowFast ? 'fee_fast' : 'skip_fee_fast');
+                  const fast = allowFast ? buildFastFeeAnswer(program, 'semester', feeBasics) : null;
+                  if (fast) {
+                    await sendBotMessage(chatId, fast);
+
+                    // Clear pendingMenuCost now that we've answered the follow-up deterministically.
+                    try {
+                      const clearedData = { ...(sessionData || {}), lastProgramHint: program };
+                      delete clearedData.pendingMenuCost;
+                      delete sessionData.pendingMenuCost;
+                      await prisma.session.upsert({
+                        where: { chatId },
+                        create: { chatId, state: currentState, data: clearedData },
+                        update: { state: currentState, data: clearedData }
+                      });
+                    } catch (e) {
+                      logger.warn({ err: e.message }, '[Provider] Failed to clear pendingMenuCost after fast answer');
+                    }
+
+                    return res.send({ ok: true, source: 'pending_menu_cost_answer', program, fast: true, choice: 'semester' });
+                  }
+                }
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] pendingMenuCost fast fee path failed');
+              }
+
+              // Before falling back to RAG, clear the pendingMenuCost so follow-ups aren't hijacked.
               try {
                 const clearedData = { ...(sessionData || {}), lastProgramHint: program };
                 delete clearedData.pendingMenuCost;
@@ -8397,25 +9803,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   update: { state: currentState, data: clearedData }
                 });
               } catch (e) {
-                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingMenuCost');
-              }
-
-              // Requirement update: "biaya pendidikan" = biaya per semester (UKT) per prodi.
-              // Prefer deterministic fast-path from bundled index (to avoid slow RAG and avoid showing other components).
-              try {
-                if (allowBundledIndex) {
-                  const feeBasics = extractFeeBasicsFromBundledIndex();
-                  const routeText = String((typeof trimmed !== 'undefined' && trimmed) ? trimmed : (typeof text !== 'undefined' ? text : '')).trim();
-                  const allowFast = allowFastFeeFor(routeText, { pendingMenuCost: !!(sessionData && sessionData.pendingMenuCost) });
-                  logRouteDecision(routeText, program, (typeof detectIntent === 'function' ? detectIntent(routeText) : null), isExplicitFeeQuestion(routeText), allowFast ? 'fee_fast' : 'skip_fee_fast');
-                  const fast = allowFast ? buildFastFeeAnswer(program, 'semester', feeBasics) : null;
-                  if (fast) {
-                    await sendBotMessage(chatId, fast);
-                    return res.send({ ok: true, source: 'pending_menu_cost_answer', program, fast: true, choice: 'semester' });
-                  }
-                }
-              } catch (e) {
-                logger.warn({ err: e.message }, '[Provider] pendingMenuCost fast fee path failed');
+                logger.warn({ err: e.message }, '[Provider] Failed to clear pendingMenuCost (pre-RAG)');
               }
 
               // Fallback: narrow RAG question (semester only).
@@ -8771,6 +10159,8 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           breakdownPromptOk = true;
         }
 
+        // (removed temporary TRACE_YA_* logs)
+
         if (!breakdownPromptOk) {
           try {
             const currentState = session ? session.state : 'root';
@@ -8797,6 +10187,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             parseS1ProgramChoice(trimmed) ||
             (pending && pending.program ? String(pending.program) : null) ||
             null;
+          // (removed temporary TRACE_YA_PROGRAM log)
 
           if (isShortNegation(trimmed)) {
             try {
@@ -8874,6 +10265,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   const allowFast = allowFastFeeFor(routeText, { pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), feeChoice: !!feeChoice });
                   logRouteDecision(routeText, programHint, (typeof detectIntent === 'function' ? detectIntent(routeText) : null), isExplicitFeeQuestion(routeText), allowFast ? 'fee_fast' : 'skip_fee_fast');
                   const fast = allowFast ? buildFastFeeAnswer(programHint, 'breakdown', feeBasics) : null;
+                  try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFast, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText }); } catch(e) {}
                   if (fast) {
                     await sendBotMessage(chatId, fast);
                     try {
@@ -8934,6 +10326,15 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
           } else {
             await sendBotMessage(chatId, 'Kalau kakak mau rincian biaya lengkap, balas: YA. Kalau tidak, balas: TIDAK.');
+            try {
+              const currentState = session ? session.state : 'root';
+              const prevData = sessionData || {};
+              const newData = { ...prevData, pendingFeeBreakdownOffer: { ts: new Date().toISOString(), program: (pending && pending.program) ? pending.program : null } };
+              await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+              sessionData.pendingFeeBreakdownOffer = newData.pendingFeeBreakdownOffer;
+            } catch (e) {
+              logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (reprompt)');
+            }
             return res.send({ ok: true, source: 'fee_breakdown_offer_reprompt' });
           }
         }
@@ -9627,7 +11028,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           // This menu is frequently used and the core content is stable.
           if (effectiveSelection === 2) {
             let answer = null;
-            try {
+              try {
               if (allowBundledIndex) {
                 const programs = extractProgramListFromBundledIndex();
                 if (programs && programs.length) {
@@ -9635,6 +11036,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                   const footer =
                     'Kalau kakak mau, sebutkan prodi + gelombang (jika relevan), nanti saya bantu jelaskan rincian biaya/jadwal yang tertulis.';
                   const msg = buildProgramListMessage(programs, footer, dualDegreeLines);
+                  try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: null, hasPrograms: !!(programs && programs.length), hasDualDegreeLines: !!dualDegreeLines }); } catch(e) {}
                   // Some indices may not include the core S1 list; avoid sending an incomplete menu answer.
                   const hasCoreS1 = msg && /(Sistem\s+Informasi|Teknologi\s+Informasi|Bisnis\s+Digital|Sistem\s+Komputer)/i.test(msg);
                   if (msg && hasCoreS1 && !/\(tidak\s+terdeteksi\)/i.test(msg)) answer = msg;
@@ -10006,7 +11408,43 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       ) {
         const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
         const q = `Program Studi: ${programInText}\n${String(text || '').trim()}`;
-        const ragResult = await ragQuery(q, topK, { answerQuestion: q, minScore: 0 });
+
+        // Try deterministic fast-path first (do not call ragQuery directly)
+            try {
+              const inferredChoice = (typeof parseFeeDetailChoice === 'function') ? parseFeeDetailChoice(String(text || '').trim()) : null;
+              const allowFast = HAS_BUNDLED_RAG_INDEX && (typeof allowFastFeeFor === 'function') && allowFastFeeFor(q, { feeChoice: !!(inferredChoice === 'breakdown'), pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+              if (allowFast && allowBundledIndex) {
+                sessionData._skipRagForFastFee = true;
+                try {
+                  const outDir = path.join(__dirname, '..', '..', 'tmp');
+                  if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+                  const logPath = path.join(outDir, 'provider_traces.log');
+                  fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_SESSION_SKIP_RAG_FOR_FAST_FEE', chatId, routeText: String(q).slice(0,200) }) + '\n');
+                } catch (e) {}
+
+                try {
+                  const feeBasics = extractFeeBasicsFromBundledIndex();
+                  const choice = inferredChoice || 'semester';
+                  const fast = buildFastFeeAnswer(programInText, (choice === 'breakdown') ? 'breakdown' : choice, feeBasics);
+                  try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFast, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText: q }); } catch(e) {}
+                  if (fast) {
+                    await sendBotMessage(chatId, String(fast || '').trim());
+                    try {
+                      const currentState = session ? session.state : 'root';
+                      const prevData = sessionData || {};
+                      const newData = { ...prevData, lastProgramHint: String(programInText) };
+                      await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                    } catch (e) { logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint (choose_program fast)'); }
+                    return res.send({ ok: true, source: 'choose_program_specific_fast', program: String(programInText) });
+                  }
+                } catch (e) {
+                  logger.warn({ err: e.message }, '[Provider] choose_program fast path failed');
+                }
+              }
+            } catch (e) {}
+
+        // Fall back to retrieval but prefer ragQueryWithEval (so wrapper can evaluate guards)
+        const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q, minScore: 0 });
         if (ragResult && ragResult.success && ragResult.answer) {
           await sendBotMessage(chatId, String(ragResult.answer || '').trim());
           try {
@@ -10106,7 +11544,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               const breakdown = findLastInitialEntryCostBreakdownFromSessionData(sessionData);
               if (breakdown && breakdown.computed) {
                 const base = breakdown.computed;
-                const currentProgramHint = programInText || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) || null;
+                const currentProgramHint = programInText || getActiveProgram({ chatId, userText: String(text || ''), sessionData }).activeProgram || null;
                 const program = currentProgramHint || extractProgramHint(breakdown.text) || null;
 
                 const gelLabelLocal = gelLabel || (gelFromText ? (formatGelombangLabel(gelFromText) || `Gelombang ${gelFromText}`) : null);
@@ -10173,8 +11611,22 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         }
 
-        // Try anchored RAG using lastProgramHint if available
-        const programHint = sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null;
+        // If the current request explicitly mentions a program, prefer anchored RAG
+        // with that program before falling back to any stale session hint.
+        if (programInTextQuick && isRagEnabled()) {
+          try {
+            const ragAns = await answerTotalCostForS1Program(chatId, programInTextQuick, trimmedTotalReq);
+            if (ragAns) {
+              await sendBotMessage(chatId, ragAns);
+              return res.send({ ok: true, source: 'fee_breakdown_offer_answer_rag', program: programInTextQuick });
+            }
+          } catch (e) {
+            logger.warn({ err: e.message }, '[Provider] Anchored RAG for total with explicit program failed');
+          }
+        }
+
+        // Try anchored RAG using resolved active program (explicit in text > persisted explicit > session fallback)
+        const { activeProgram: programHint } = getActiveProgram({ chatId, userText: trimmedTotalReq, sessionData });
         if (programHint && isRagEnabled()) {
           try {
             const ragAns = await answerTotalCostForS1Program(chatId, programHint, trimmedTotalReq);
@@ -10230,7 +11682,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       // Example: after choosing TI, user can reply: "biaya" / "alur" / "kontak".
       if (sessionData && sessionData.registrationFlow && sessionData.registrationFlow.stage === 'done') {
         const flow = sessionData.registrationFlow;
-        const program = flow && flow.program ? String(flow.program) : (sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+        const program = flow && flow.program ? String(flow.program) : getActiveProgram({ chatId, userText: String(trimmed || ''), sessionData }).activeProgram || null;
         const pendingOffer = sessionData && sessionData.pendingRegistrationCostOffer ? sessionData.pendingRegistrationCostOffer : null;
         const pendingOfferTs = pendingOffer && pendingOffer.ts ? new Date(pendingOffer.ts) : null;
         const pendingOfferFresh = pendingOfferTs && !Number.isNaN(pendingOfferTs.getTime())
@@ -10263,6 +11715,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const allowFastEarly = allowFastFeeFor(routeTextEarly, { feeChoice: true, pendingFeeDetail: !!(sessionData && sessionData.pendingFeeDetail) });
             logRouteDecision(routeTextEarly, programFast, (typeof detectIntent === 'function' ? detectIntent(routeTextEarly) : null), isExplicitFeeQuestion(routeTextEarly), allowFastEarly ? 'fee_fast' : 'skip_fee_fast');
             const fastEarly = allowFastEarly ? buildFastFeeAnswer(programFast, effectiveChoiceEarly, feeBasicsEarly, { showProgramLabel }) : null;
+            try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFastEarly, hasBundleData: !!feeBasicsEarly, fastAnswerFound: !!fastEarly, routeText: routeTextEarly }); } catch(e) {}
             // internal debug removed
             if (fastEarly) {
               try {
@@ -10293,6 +11746,15 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
               const fallbackText = 'Biaya pendaftaran: (tidak tercantum)\n\nMau sekalian saya jelaskan rincian biaya pendidikan lengkap (pendaftaran, DPP, biaya per semester, dan komponen awal masuk)?\nBalas: YA atau TIDAK.';
               await sendBotMessage(chatId, fallbackText);
+              try {
+                const currentState = session ? session.state : 'root';
+                const prevData = sessionData || {};
+                const newData = { ...prevData, pendingFeeBreakdownOffer: { ts: new Date().toISOString(), program: programFast || null } };
+                await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                sessionData.pendingFeeBreakdownOffer = newData.pendingFeeBreakdownOffer;
+              } catch (e) {
+                logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (registration_followup_fee_detail_fast)');
+              }
               return res.send({ ok: true, source: 'registration_followup_fee_detail_fast', choice: 'pendaftaran', degree: 'S1', program: programFast || null });
             }
           }
@@ -10526,6 +11988,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 const allowFastReg = allowFastFeeFor(routeTextReg, { feeChoice: !!feeChoice, pendingFeeDetail: !!(sessionData && sessionData.pendingFeeDetail) });
                 logRouteDecision(routeTextReg, programFast, (typeof detectIntent === 'function' ? detectIntent(routeTextReg) : null), isExplicitFeeQuestion(routeTextReg), allowFastReg ? 'fee_fast' : 'skip_fee_fast');
                 const fast = allowFastReg ? buildFastFeeAnswer(programFast, effectiveChoice, feeBasics, { showProgramLabel }) : null;
+                try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFastReg, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText: routeTextReg }); } catch(e) {}
                 if (fast) {
                   const shouldOfferFeeBreakdown = false;
 
@@ -10816,6 +12279,21 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               if (hasActiveTrainingData || allowIndexFallbackNoDb) {
                 const topK = parseInt(process.env.RAG_TOP_K || '6', 10);
                 const q = `Program Studi: ${program}\nJelaskan rincian biaya pendidikan untuk S1 (pendaftaran, DPP, biaya per semester, dan komponen awal masuk) serta skema cicilan/pembayaran yang tertulis di dokumen.`;
+
+                // Early allow-fast evaluation to avoid unnecessary RAG calls
+                try {
+                  const feeChoiceLocal = (typeof parseFeeDetailChoice === 'function') ? parseFeeDetailChoice(String(q || '').trim()) : null;
+                  const allowFastEarlyLocal = HAS_BUNDLED_RAG_INDEX && (typeof allowFastFeeFor === 'function') && allowFastFeeFor(q, { feeChoice: !!(feeChoiceLocal === 'breakdown'), pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+                  try {
+                    const outDir = path.join(__dirname, '..', '..', 'tmp');
+                    if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+                    const lp = path.join(outDir, 'provider_traces.log');
+                    fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_EARLY', chatId, query: String(q).slice(0,200) }) + '\n');
+                    fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_EARLY_RESULT', chatId, allowFastEarly: !!allowFastEarlyLocal }) + '\n');
+                  } catch (e) {}
+                  if (allowFastEarlyLocal) sessionData._skipRagForFastFee = true;
+                } catch (e) {}
+
                 const ragResult = await ragQueryWithEval(chatId, q, topK, { answerQuestion: q });
                 if (ragResult && ragResult.success && ragResult.answer) answer = ragResult.answer;
               }
@@ -11219,11 +12697,35 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
         }
 
         // Otherwise, treat as closing.
-        await sendBotMessage(chatId, 'Siap, kak. Terima kasih ya. Kalau ada pertanyaan lain, silakan chat lagi kapan saja.');
+        const ackMessage = 'Siap, kak. Terima kasih ya. Kalau ada pertanyaan lain, silakan chat lagi kapan saja.';
+        await sendBotMessage(chatId, ackMessage);
+        try {
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = {
+            ...prevData,
+            pendingRuleReply: { text: String(ackMessage).trim(), type: 'ack_only', ts: new Date().toISOString() }
+          };
+          await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+        } catch (e) {
+          logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to persist pendingRuleReply (ack_only)');
+        }
         return res.send({ ok: true, source: 'ack_only' });
       } catch (e) {
         // If context lookup fails, be safe and just acknowledge.
-        await sendBotMessage(chatId, 'Siap, kak. Terima kasih ya. Kalau ada pertanyaan lain, silakan chat lagi kapan saja.');
+        const ackMessage = 'Siap, kak. Terima kasih ya. Kalau ada pertanyaan lain, silakan chat lagi kapan saja.';
+        await sendBotMessage(chatId, ackMessage);
+        try {
+          const currentState = session ? session.state : 'root';
+          const prevData = sessionData || {};
+          const newData = {
+            ...prevData,
+            pendingRuleReply: { text: String(ackMessage).trim(), type: 'ack_only', ts: new Date().toISOString() }
+          };
+          await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+        } catch (e2) {
+          logger.warn({ err: e2 && e2.message ? e2.message : String(e2) }, '[Provider] Failed to persist pendingRuleReply (ack_only)');
+        }
         return res.send({ ok: true, source: 'ack_only' });
       }
     }
@@ -11425,7 +12927,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       try {
         const mentionsDiscountOrWave = /(potongan|diskon|beasiswa|gelombang|khusus|sisipan)/i.test(trimmedFee);
         const programFromText = extractSpecificProgramHint(trimmedFee);
-        const programFromSession = (sessionData && sessionData.lastProgramHint) ? String(sessionData.lastProgramHint) : null;
+        const { activeProgram: programFromSession } = getActiveProgram({ chatId, userText: trimmedFee, sessionData });
         const programFast = programFromText || programFromSession;
         const showProgramLabel = !!programFromText;
 
@@ -11468,12 +12970,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
         if (feeChoice === 'breakdown' && programFromText && allowBundledIndex && !isExplicitTotalish) {
           const gel = parseGelombang(trimmedFee);
-          if (gel) {
+            if (gel) {
             const feeBasics = extractFeeBasicsFromBundledIndex();
             const routeTextGel = String(trimmedFee || text || '').trim();
             const allowFastGel = allowFastFeeFor(routeTextGel, { feeChoice: !!feeChoice });
             logRouteDecision(routeTextGel, programFromText, (typeof detectIntent === 'function' ? detectIntent(routeTextGel) : null), isExplicitFeeQuestion(routeTextGel), allowFastGel ? 'fee_fast' : 'skip_fee_fast');
             const fast = allowFastGel ? buildFastFeeAnswer(programFromText, 'breakdown', feeBasics, { showProgramLabel: true, wave: gel }) : null;
+            try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFastGel, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText: routeTextGel }); } catch(e) {}
             if (fast) {
               await sendBotMessage(chatId, String(fast || '').trim());
               try {
@@ -11499,6 +13002,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           const allowFastMain = allowFastFeeFor(routeTextFast, { feeChoice: !!feeChoice, pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
           logRouteDecision(routeTextFast, programFast, (typeof detectIntent === 'function' ? detectIntent(routeTextFast) : null), isExplicitFeeQuestion(routeTextFast), allowFastMain ? 'fee_fast' : 'skip_fee_fast');
           const fast = allowFastMain ? buildFastFeeAnswer(programFast, feeChoice, feeBasics, { showProgramLabel }) : null;
+          try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFastMain, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText: routeTextFast }); } catch(e) {}
           if (fast) {
             const shouldOfferFeeBreakdown = feeChoice !== 'breakdown';
 
@@ -11509,7 +13013,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               try {
                 const currentState = session ? session.state : 'root';
                 const prevData = sessionData || {};
-                if (String(prevData.lastProgramHint || '') !== String(programFromText)) {
+                if (String(getActiveProgram({ chatId, userText: String(trimmedFee || ''), sessionData: prevData }).activeProgram || '') !== String(programFromText)) {
                   const newData = { ...prevData, lastProgramHint: programFromText };
                   await prisma.session.upsert({
                     where: { chatId },
@@ -11527,6 +13031,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               String(maybeAppendCostDetailOffer(trimmedFee, fast) || '').trim() +
               (shouldOfferFeeBreakdown ? buildFeeBreakdownOfferPrompt(offerProgramLabel) : '');
             await sendBotMessage(chatId, out.trim());
+
+            // Do not persist DNUI pendingFeeBreakdownOffer here.
+            // Persistence should only occur when the outbound message
+            // explicitly contains the standardized breakdown-offer phrasing.
             if (feeChoice === 'breakdown') {
               try {
                 const currentState = session ? session.state : 'root';
@@ -11565,7 +13073,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           extractDualDegreeHint(trimmedFeeEarly) ||
           parseS1ProgramChoice(trimmedFeeEarly) ||
           extractProgramHint(trimmedFeeEarly) ||
-          (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null) ||
+          (getActiveProgram({ chatId, userText: trimmedFeeEarly, sessionData }).activeProgram || null) ||
           null;
 
         const gel = parseGelombang(trimmedFeeEarly);
@@ -11797,7 +13305,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
     // Keyword replies (exact / starts_with / contains / regex)
     // Use to short-circuit before RAG/AI to save credits.
-    if (!envFlag('DISABLE_KEYWORD_RULES', false)) {
+    if (!isAcademicProgramQuery && !envFlag('DISABLE_KEYWORD_RULES', false)) {
       const keywordReply = await findReplyByRules(text);
       if (keywordReply) {
         addRuleCandidate({ source: 'keyword_rules', answer: keywordReply, confidence: 0.65 });
@@ -11809,6 +13317,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     if (allowBundledIndex && isCampusLocationQuestion(text)) {
       const loc = extractCampusLocationsFromBundledIndex();
       const msg = buildCampusLocationsMessage(loc);
+      try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: null, hasBundleData: !!loc, fastAnswerFound: !!msg, routeText: String(text || '').trim() }); } catch(e) {}
       if (msg) {
         addRuleCandidate({ source: 'campus_location_fast', answer: msg, confidence: 0.75 });
       }
@@ -11830,7 +13339,11 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
       let msg = '';
       if (programs && programs.length) {
+        console.log('PROGRAM_OVERVIEW_PROGRAMS_RAW');
+        console.log(JSON.stringify(programs, null, 2));
         msg = buildProgramListMessage(programs, footer, dualDegreeLines);
+        console.log('PROGRAM_OVERVIEW_MESSAGE');
+        console.log(msg);
       }
 
       const hasCoreS1 = msg && /(Sistem\s*Informasi|Teknologi\s*Informasi|Bisnis\s*Digital|Sistem\s*Komputer)/i.test(msg);
@@ -11843,7 +13356,11 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           'Sistem Komputer (SK)'
         ];
         const merged = (programs && programs.length) ? [...core, ...programs] : core;
+        console.log('PROGRAM_OVERVIEW_PROGRAMS_RAW');
+        console.log(JSON.stringify(merged, null, 2));
         msg = buildProgramListMessage(merged, footer, dualDegreeLines);
+        console.log('PROGRAM_OVERVIEW_MESSAGE');
+        console.log(msg);
       }
 
       addRuleCandidate({
@@ -12244,11 +13761,24 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 // If user explicitly asked for rincian lengkap, prefer deterministic fee table first.
                 try {
                   if (inferred === 'breakdown' && allowBundledIndex) {
-                    const feeBasics = extractFeeBasicsFromBundledIndex();
-                    const routeTextPick = String(pendingQuestion || text || '').trim();
-                    const allowFastPick = allowFastFeeFor(routeTextPick, { feeChoice: inferred === 'breakdown' });
-                    logRouteDecision(routeTextPick, programPick, (typeof detectIntent === 'function' ? detectIntent(routeTextPick) : null), isExplicitFeeQuestion(routeTextPick), allowFastPick ? 'fee_fast' : 'skip_fee_fast');
-                    const fast = allowFastPick ? buildFastFeeAnswer(programPick, 'breakdown', feeBasics) : null;
+                      const feeBasics = extractFeeBasicsFromBundledIndex();
+                      const routeTextPick = String(pendingQuestion || text || '').trim();
+                      // Trace inputs to allowFastFeeFor for debugging why it may return false
+                      try {
+                        const outDir = path.join(__dirname, '..', '..', 'tmp');
+                        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+                        const lp = path.join(outDir, 'provider_traces.log');
+                        fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_INPUT', chatId, routeText: String(routeTextPick).slice(0,200), pendingQuestion: String(pendingQuestion).slice(0,200), pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), pendingFeeDetail: !!(sessionData && sessionData.pendingFeeDetail), pendingMenuCost: !!(sessionData && sessionData.pendingMenuCost), lastProgramHint: (sessionData && sessionData.lastProgramHint) || null }) + '\n');
+                      } catch (e) {}
+                      const allowFastPick = allowFastFeeFor(routeTextPick, { feeChoice: inferred === 'breakdown' });
+                      try {
+                        const outDir = path.join(__dirname, '..', '..', 'tmp');
+                        const lp = path.join(outDir, 'provider_traces.log');
+                        fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_RESULT', chatId, allowFast: !!allowFastPick }) + '\n');
+                      } catch (e) {}
+                      logRouteDecision(routeTextPick, programPick, (typeof detectIntent === 'function' ? detectIntent(routeTextPick) : null), isExplicitFeeQuestion(routeTextPick), allowFastPick ? 'fee_fast' : 'skip_fee_fast');
+                      const fast = allowFastPick ? buildFastFeeAnswer(programPick, 'breakdown', feeBasics) : null;
+                      try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFastPick, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText: routeTextPick }); } catch(e) {}
                     if (fast) {
                       await sendBotMessage(chatId, fast);
                       try {
@@ -12293,6 +13823,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                     const allowFastPick = allowFastFeeFor(routeTextPick, { feeChoice: choice === 'breakdown' });
                     logRouteDecision(routeTextPick, programPick, (typeof detectIntent === 'function' ? detectIntent(routeTextPick) : null), isExplicitFeeQuestion(routeTextPick), allowFastPick ? 'fee_fast' : 'skip_fee_fast');
                     const fast = allowFastPick ? buildFastFeeAnswer(programPick, choice, feeBasics) : null;
+                    try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFastPick, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText: routeTextPick }); } catch(e) {}
                     if (fast) {
                       const out = String(fast || '').trim() + offerSuffix;
                       await sendBotMessage(chatId, out.trim());
@@ -12417,7 +13948,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               !isShortNegation(trimmed) &&
               !looksLikeProgramSpecificQuestion(trimmed);
 
-            if (!ragOptions && pendingFresh && shortActivityOnly) {
+            if (!isAcademicProgramQuery && !ragOptions && pendingFresh && shortActivityOnly) {
               const activity = trimmed;
               const explicitQ = `Hobi/aktivitas: ${activity}\nPertanyaan: jurusan/prodi apa yang paling cocok (BD/SI/TI/SK)?`;
               ragQuestion = explicitQ;
@@ -12427,11 +13958,11 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             logger.warn({ err: e.message }, '[Provider] Hobby follow-up rewrite failed');
           }
 
-          if (isUltraShort && isShortComputeRequest(trimmed)) {
+            if (isUltraShort && isShortComputeRequest(trimmed)) {
             const ctx = await getConversationContext(chatId, text, sessionData);
             const computed = computeInitialEntryTotalFromLastBot(ctx.lastBot);
             if (computed && computed.items && computed.items.length >= 3) {
-              const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+              const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || getActiveProgram({ chatId, userText: (ctx && ctx.lastUser) ? ctx.lastUser : (ctx && ctx.lastBot) ? ctx.lastBot : '', sessionData }).activeProgram || null;
               const header = program
                 ? `Baik, saya hitungkan total biaya awal masuk (butir 1–4) untuk ${program}:`
                 : 'Baik, saya hitungkan total biaya awal masuk (butir 1–4):';
@@ -12447,7 +13978,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
 
             // If we couldn't compute deterministically, fall back to anchored follow-up retrieval.
-            const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+            const program = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || getActiveProgram({ chatId, userText: (ctx && ctx.lastUser) ? ctx.lastUser : (ctx && ctx.lastBot) ? ctx.lastBot : '', sessionData }).activeProgram || null;
             const pending = extractPendingExplainIntentFromLastBot(ctx.lastBot);
             const answerQ = pending || (ctx.lastUser ? `Tolong hitungkan total berdasarkan rincian berikut: ${ctx.lastUser}` : 'Tolong hitungkan total sesuai pembahasan sebelumnya.');
             const anchored = program ? `Program Studi: ${program}\n${answerQ}` : answerQ;
@@ -12499,17 +14030,29 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             const currentUserMessage = String(text || '');
 
             const programFromContext = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser);
-            const programFromSession =
-              !programFromContext && shouldUseSessionProgramHintForFollowup(ctx) && sessionData && sessionData.lastProgramHint
-                ? String(sessionData.lastProgramHint)
-                : null;
+            const programFromSession = !programFromContext && shouldUseSessionProgramHintForFollowup(ctx)
+              ? getActiveProgram({ chatId, userText: currentUserMessage || '', sessionData }).activeProgram
+              : null;
             const program = programFromContext || programFromSession;
             const anchored = program ? `Program Studi: ${program}\n${answerQ}` : answerQ;
 
+              // (removed temporary TRACE_YA_ULTRA log)
+
+            // Non-destructive diagnostic: evaluate allowFast + fastCandidate for this follow-up
+            try {
+              const feeBasicsDiag = allowBundledIndex ? extractFeeBasicsFromBundledIndex() : null;
+              const routeTextFollowDiag = String(text || '').trim();
+              const allowFastFollowDiag = allowBundledIndex ? allowFastFeeFor(routeTextFollowDiag, { pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), feeChoice: true }) : false;
+              const fastCandidateDiag = (allowFastFollowDiag && feeBasicsDiag && program) ? buildFastFeeAnswer(program, 'breakdown', feeBasicsDiag) : null;
+              // (removed temporary TRACE_YA_ULTRA_FAST log)
+            } catch (e) {}
+
             // Try deterministic bundled-index fast answer for cost breakdown follow-ups.
             // Keep this STRICT: do not hijack cicilan/skema pembayaran questions.
-            // CRITICAL: Check CURRENT USER MESSAGE, not pending question, for fee intent
-            const pendingLooksLikeBreakdown = pending && /(?:rincian\s+biaya|biaya\s+pendidikan|DPP|per\s+semester|registrasi|atribut|perlengkapan)/i.test(currentUserMessage);
+            // Prefer intent extracted from the last bot (pending/answerQ) when available
+            // so ack-only replies (e.g., "YA") after an explicit offer still match.
+            const breakdownRegex = /(?:rincian\s+biaya|biaya\s+pendidikan|DPP|per\s+semester|registrasi|atribut|perlengkapan)/i;
+            const pendingLooksLikeBreakdown = pending && breakdownRegex.test(pending || answerQ || currentUserMessage);
             const pendingLooksLikeInstallment = pending && /(?:cicil|cicilan|skema\s+pembayaran|pembayaran\s*(?:per\s+komponen|bertahap))/i.test(currentUserMessage);
 
             // If the bot offered a breakdown but didn't specify the program, don't auto-pick from session.
@@ -12543,9 +14086,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 console.log('[DEBUG] followup fast fee', { pending: String(pending).slice(0, 120), program, allowBundledIndex });
                 const feeBasics = extractFeeBasicsFromBundledIndex();
                 const routeTextFollow = String(text || '').trim();
-                const allowFastFollow = allowFastFeeFor(routeTextFollow, { pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), feeChoice: true });
+                // Evaluate allowFast on both the literal user reply and the anchored (program+pending) query
+                const allowFastFollowRoute = allowBundledIndex ? allowFastFeeFor(routeTextFollow, { pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), feeChoice: true }) : false;
+                const allowFastFollowAnchored = allowBundledIndex ? allowFastFeeFor(anchored, { pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer), feeChoice: true }) : false;
+                // Compute candidate if anchored would allow fast answer (for diagnostics only)
+                let fastCandidateAnchored = null;
+                try {
+                  fastCandidateAnchored = (allowFastFollowAnchored && feeBasics && program) ? buildFastFeeAnswer(program, 'breakdown', feeBasics) : null;
+                } catch (e) { fastCandidateAnchored = null; }
+                // (removed temporary TRACE_YA_ULTRA_VARS and DNUI_TRACE logs)
+                const allowFastFollow = allowFastFollowRoute || allowFastFollowAnchored;
                 logRouteDecision(routeTextFollow, program, (typeof detectIntent === 'function' ? detectIntent(routeTextFollow) : null), isExplicitFeeQuestion(routeTextFollow), allowFastFollow ? 'fee_fast' : 'skip_fee_fast');
                 const fast = allowFastFollow ? buildFastFeeAnswer(program, 'breakdown', feeBasics) : null;
+                try { console.log('[FAST_AUDIT]', { chatId, allowBundledIndex: !!allowBundledIndex, allowFast: !!allowFastFollow, hasBundleData: !!feeBasics, fastAnswerFound: !!fast, routeText: routeTextFollow, allowFastFollowAnchored: !!allowFastFollowAnchored }); } catch(e) {}
                 if (fast) {
                   await sendBotMessage(chatId, fast);
                   try {
@@ -12584,7 +14137,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             }
           } else if (isUltraShort && looksLikeWaveOnlyFollowup(trimmed)) {
             const ctx = await getConversationContext(chatId, text, sessionData);
-            const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+            const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || getActiveProgram({ chatId, userText: (ctx && ctx.lastUser) ? ctx.lastUser : (ctx && ctx.lastBot) ? ctx.lastBot : '', sessionData }).activeProgram || null;
             const gel = parseGelombang(trimmed);
             const inferred = inferWaveIntentFromLastBot(ctx.lastBot);
 
@@ -12615,7 +14168,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           } else if (isLikelyFollowupQuestion(trimmed)) {
             const ctx = await getConversationContext(chatId, text, sessionData);
             const hasTranscript = !!(ctx && ctx.transcript);
-            const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null);
+            const programHint = extractProgramHint(ctx.lastBot) || extractProgramHint(ctx.lastUser) || getActiveProgram({ chatId, userText: (ctx && ctx.lastUser) ? ctx.lastUser : (ctx && ctx.lastBot) ? ctx.lastBot : '', sessionData }).activeProgram || null;
 
             const explicitCurrentQuestionMatch = /\bPertanyaan user saat ini:\s*(.+)$/i.exec(trimmed);
             const normalizedTrimmed = explicitCurrentQuestionMatch ? String(explicitCurrentQuestionMatch[1]).trim() : trimmed;
@@ -12661,7 +14214,9 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               ragQuestion = normalizedTrimmed;
             }
 
-            if (programHint && (referential || looksLikeCostFollowup) && !/^Program Studi:/i.test(ragQuestion)) {
+            // RELAXED: Add program hint to ALL academic follow-ups, not just referential/cost ones.
+            // This ensures that generic follow-up questions like "Bagaimana prospek kerjanya?" retain program context.
+            if (programHint && !/^Program Studi:/i.test(ragQuestion)) {
               ragQuestion = `Program Studi: ${programHint}\n${ragQuestion}`;
             }
 
@@ -12755,7 +14310,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
             try {
               const currentState = session ? session.state : 'root';
               const prevData = sessionData || {};
-              if (String(prevData.lastProgramHint || '') !== String(programFromText)) {
+              if (String(getActiveProgram({ chatId, userText: String(text || ''), sessionData: prevData }).activeProgram || '') !== String(programFromText)) {
                 const newData = { ...prevData, lastProgramHint: programFromText };
                 await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
               }
@@ -12763,7 +14318,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint (pre-fast_fee)');
             }
           }
-          const programFromSession = (sessionData && sessionData.lastProgramHint) ? String(sessionData.lastProgramHint) : null;
+          const programFromSession = getActiveProgram({ chatId, userText: String(text || ''), sessionData }).activeProgram || null;
           const programFast = programFromText || programFromSession;
           const showProgramLabel = !!programFromText;
 
@@ -12781,21 +14336,17 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
               // Persist a short-lived pending flag so the next reply (YA/TIDAK)
               // can be interpreted as accepting the breakdown offer.
               if (shouldOfferFeeBreakdown) {
-                try {
-                  const currentState = session ? session.state : 'root';
-                  const prevData = sessionData || {};
-                  const newData = { ...prevData };
-                  // Only store/offer a specific prodi if the user explicitly mentioned it.
-                  // Otherwise, keep offer program null so the bot asks for prodi on "YA".
-                  if (programFromText) newData.lastProgramHint = programFromText;
-                  newData.pendingFeeBreakdownOffer = { ts: new Date().toISOString(), program: programFromText || null };
-                  await prisma.session.upsert({
-                    where: { chatId },
-                    create: { chatId, state: currentState, data: newData },
-                    update: { state: currentState, data: newData }
-                  });
-                } catch (e) {
-                  logger.warn({ err: e.message }, '[Provider] Failed to persist pendingFeeBreakdownOffer (fast_fee)');
+                // Intentionally do not persist pendingFeeBreakdownOffer for fast-fee offers (DNUI).
+                // Follow-ups are handled via last-bot prompt detection and pendingFollowupChoice.
+                if (programFromText) {
+                  try {
+                    const currentState = session ? session.state : 'root';
+                    const prevData = sessionData || {};
+                    const newData = { ...prevData, lastProgramHint: programFromText };
+                    await prisma.session.upsert({ where: { chatId }, create: { chatId, state: currentState, data: newData }, update: { state: currentState, data: newData } });
+                  } catch (e) {
+                    logger.warn({ err: e.message }, '[Provider] Failed to persist lastProgramHint (fast_fee_no_pending)');
+                  }
                 }
               }
 
@@ -12805,7 +14356,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
                 try {
                   const currentState = session ? session.state : 'root';
                   const prevData = sessionData || {};
-                  if (String(prevData.lastProgramHint || '') !== String(programFromText)) {
+                  if (String(getActiveProgram({ chatId, userText: String(text || ''), sessionData: prevData }).activeProgram || '') !== String(programFromText)) {
                     const newData = { ...prevData, lastProgramHint: programFromText };
                     await prisma.session.upsert({
                       where: { chatId },
@@ -12843,6 +14394,19 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           logger.warn({ err: e.message }, '[Provider] Fast fee path failed');
         }
 
+        // Early allow-fast evaluation for ragQuestion to avoid retrieval when possible
+        try {
+          const allowFastEarlyLocal = HAS_BUNDLED_RAG_INDEX && (typeof allowFastFeeFor === 'function') && allowFastFeeFor(ragQuestion, { feeChoice: false, pendingFeeBreakdownOffer: !!(sessionData && sessionData.pendingFeeBreakdownOffer) });
+          try {
+            const outDir = path.join(__dirname, '..', '..', 'tmp');
+            if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+            const lp = path.join(outDir, 'provider_traces.log');
+            fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_EARLY', chatId, query: String(ragQuestion).slice(0,200) }) + '\n');
+            fs.appendFileSync(lp, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_ALLOW_FAST_EARLY_RESULT', chatId, allowFastEarly: !!allowFastEarlyLocal }) + '\n');
+          } catch (e) {}
+          if (allowFastEarlyLocal) sessionData._skipRagForFastFee = true;
+        } catch (e) {}
+
         const ragResult = await ragQueryWithEval(chatId, ragQuestion, topK, ragOptions);
         try {
           const detectedProgram = detectProgram(text);
@@ -12861,6 +14425,10 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           // If RAG returns a clear "info not in data" / mismatched answer, try non-AI website excerpt fallback.
           // This improves coverage for in-scope questions that exist on the official STIKOM website.
           try {
+            if (shouldBlockAcademicProgramWebFallback(ragResult)) {
+              await sendBotMessage(chatId, academicProgramNotFoundAnswer);
+              return res.send({ ok: true, source: 'academic_program_no_data' });
+            }
             const enableWeb = String(process.env.ENABLE_WEB_SEARCH_FALLBACK || 'false').toLowerCase() === 'true';
             const inScope = !isOutOfScopeNonStikomQuestion(text, sessionData);
             if (enableWeb && inScope && looksLikeMissingInfoOrMismatchAnswer(text, ragResult.answer)) {
@@ -12959,7 +14527,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
           try {
             const hinted = inferSingleProgramHint(ragResult.answer) || inferSingleProgramHint(ragQuestion) || extractProgramHint(ragQuestion);
             if (hinted) {
-              const prev = sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : null;
+              const prev = getActiveProgram({ chatId, userText: ragQuestion || text || '', sessionData }).activeProgram || null;
               if (!prev || prev !== hinted) {
                 const currentState = session ? session.state : 'root';
                 const newData = { ...(sessionData || {}), lastProgramHint: hinted };
@@ -13206,3 +14774,6 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
 
   return router;
 };
+
+module.exports.stripKamuInginTahuHeader = stripKamuInginTahuHeader;
+

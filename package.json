@@ -38,6 +38,7 @@
   "dependencies": {
     "@prisma/client": "^5.22.0",
     "@upstash/redis": "^1.36.2",
+    "@whiskeysockets/baileys": "^7.0.0-rc13",
     "adm-zip": "^0.5.10",
     "axios": "^1.13.6",
     "bcrypt": "^6.0.0",

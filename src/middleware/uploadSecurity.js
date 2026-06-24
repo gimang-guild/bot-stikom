@@ -220,8 +220,12 @@ function handleUploadResponse(req, res, next) {
   }
 
   // Return file info (tanpa path yang bisa leak info)
+  const originalname = (typeof req.file.originalname === 'string' && req.file.originalname.trim())
+    ? req.file.originalname
+    : path.basename(req.file.path || req.file.filename || 'uploaded-file');
+
   req.uploadInfo = {
-    originalname: req.file.originalname,
+    originalname,
     filename: req.file.filename,
     size: req.file.size,
     mimetype: req.file.mimetype,

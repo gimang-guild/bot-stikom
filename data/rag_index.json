@@ -31,8 +31,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/international_program.md"
-    },
-    "program": "II"
+    }
   },
   {
     "id": "international_program-3",
@@ -49,8 +48,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/international_program.md"
-    },
-    "program": "II"
+    }
   },
   {
     "id": "program_studi-4",
@@ -69,8 +67,7 @@
         "program_detail"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-5",
@@ -89,8 +86,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-6",
@@ -109,8 +105,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-7",
@@ -129,8 +124,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-8",
@@ -149,8 +143,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-9",
@@ -169,8 +162,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-10",
@@ -189,8 +181,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-11",
@@ -209,8 +200,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_bisnis_digital.md"
-    },
-    "program": "BD"
+    }
   },
   {
     "id": "program_studi-12",
@@ -229,8 +219,7 @@
         "program_detail"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-13",
@@ -249,8 +238,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-14",
@@ -269,8 +257,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-15",
@@ -289,8 +276,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-16",
@@ -309,8 +295,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-17",
@@ -329,8 +314,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-18",
@@ -349,8 +333,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-19",
@@ -369,8 +352,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_informasi.md"
-    },
-    "program": "SI"
+    }
   },
   {
     "id": "program_studi-20",
@@ -389,8 +371,7 @@
         "program_detail"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-21",
@@ -409,8 +390,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-22",
@@ -429,8 +409,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-23",
@@ -449,8 +428,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-24",
@@ -469,8 +447,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-25",
@@ -489,8 +466,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-26",
@@ -509,8 +485,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-27",
@@ -529,8 +504,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_sistem_komputer.md"
-    },
-    "program": "SK"
+    }
   },
   {
     "id": "program_studi-28",
@@ -549,8 +523,7 @@
         "program_detail"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "program_studi-29",
@@ -569,8 +542,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "program_studi-30",
@@ -589,8 +561,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "program_studi-31",
@@ -609,8 +580,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "program_studi-32",
@@ -629,8 +599,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "program_studi-33",
@@ -649,8 +618,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "program_studi-34",
@@ -669,8 +637,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "program_studi-35",
@@ -689,8 +656,7 @@
         "career"
       ],
       "source": "docs/retrieval/knowledge_domains/program_studi_teknologi_informasi.md"
-    },
-    "program": "TI"
+    }
   },
   {
     "id": "scholarship-36",
@@ -707,8 +673,7 @@
         "curriculum"
       ],
       "source": "docs/retrieval/knowledge_domains/scholarship.md"
-    },
-    "program": "SS"
+    }
   },
   {
     "id": "tuition_fee-37",
@@ -725,8 +690,7 @@
         "program_detail"
       ],
       "source": "docs/retrieval/knowledge_domains/tuition_fee.md"
-    },
-    "program": "DETA"
+    }
   },
   {
     "id": "tuition_fee-38",
@@ -743,8 +707,7 @@
         "program_detail"
       ],
       "source": "docs/retrieval/knowledge_domains/tuition_fee.md"
-    },
-    "program": "DETA"
+    }
   },
   {
     "id": "exchange_program-39",
@@ -761,7 +724,6 @@
         "program_detail"
       ],
       "source": "docs/retrieval/knowledge_domains/exchange_program.md"
-    },
-    "program": "DETA"
+    }
   }
 ]

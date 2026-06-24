@@ -31,8 +31,9 @@ function normalizeMojibakePunctuationForWhatsapp(input) {
   }
 
   // Cleanup: collapse some common spacing artifacts (keep conservative).
-  text = text.replace(/\s+\n/g, '\n');
-  text = text.replace(/\n\s+/g, '\n');
+  // Use [ \t] instead of \s to avoid matching newlines; preserve intentional blank lines.
+  text = text.replace(/[ \t]+\n/g, '\n');
+  text = text.replace(/\n[ \t]+/g, '\n');
   text = text.replace(/[ \t]{2,}/g, ' ');
 
   return text;
@@ -359,6 +360,20 @@ function sanitizeWhatsappText(input) {
   // Common example: "Mau saya bantu cek juga ...".
   text = text.replace(/\n(?!\n)(Mau\s+saya\s+bantu\b)/gi, '\n\n$1');
 
+  // Ensure there is a blank line AFTER a section header when it's immediately followed by a list.
+  // Example: "S1 (Sarjana):\n- Sistem Informasi" -> "S1 (Sarjana):\n\n- Sistem Informasi"
+  text = text.replace(/(^|\n)([A-Za-zÀ-ÿ0-9][^\n]{0,80}:)\n(?=\s*-\s)/g, '$1$2\n\n');
+
+  // Final safeguard: if a header line (ending with ':') is immediately followed by a list
+  // without an empty line, insert one. This is conservative and idempotent.
+  text = text.replace(/(^|\n)([^\n]+:\n)(?!\n)(\s*-\s)/g, '$1$2\n$3');
+
+  // Collapse excessive blank lines (3 or more) into exactly two for readability.
+  text = text.replace(/\n{3,}/g, '\n\n');
+
+  // DEBUG: inspect intermediate text state (remove after triage)
+  // (debug log removed)
+
   // Remove trailing spaces again and collapse multiple blank lines at edges.
   text = text
     .split('\n')
@@ -374,5 +389,6 @@ function sanitizeWhatsappText(input) {
 }
 
 module.exports = {
-  sanitizeWhatsappText
+  sanitizeWhatsappText,
+  normalizeMojibakePunctuationForWhatsapp
 };

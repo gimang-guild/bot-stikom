@@ -1,4 +1,4 @@
-const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeWaveLabel, tryStructuredExactCostAnswer } = require('../src/engine/ragEngine');
+const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeWaveLabel, tryStructuredExactCostAnswer, extractAcademicIntent, extractStructuredEntities, filterRelevantChunks, validateAcademicProgramContexts } = require('../src/engine/ragEngine');
 const fs = require('fs');
 const path = require('path');
 
@@ -59,11 +59,145 @@ describe('ragEngine helpers', () => {
     expect(validation.valid).toBe(true);
   });
 
-  test('normalizeProgramLabel derives canonical alias from full program name', () => {
+  test('validateNumericGrounding accepts official documents via sourceFile when filename is missing', () => {
+    const { validateNumericGrounding } = require('../src/engine/ragEngine');
+    const validation = validateNumericGrounding('Rp 1.500.000', [
+      {
+        chunk: 'Biaya pendaftaran: Rp 1.500.000',
+        sourceFile: 'RINCIAN_BIAYA.pdf',
+        ocrQualityScore: 0.95
+      }
+    ]);
+    expect(validation.valid).toBe(true);
+  });
+
+  test('validateNumericGrounding accepts explicit numeric evidence from a single chunk without OCR quality metadata', () => {
+    const { validateNumericGrounding } = require('../src/engine/ragEngine');
+    const validation = validateNumericGrounding('Rp 1.500.000', [
+      {
+        chunk: 'Program Studi Teknologi Informasi TA 2025/2026 Gelombang 2C\nPendaftaran: Rp 1.500.000\nDana Pendidikan Pokok (DPP): Rp 11.000.000',
+        filename: 'ti_gelombang_2c.pdf'
+      }
+    ]);
+    expect(validation.valid).toBe(true);
+  });
+
+  test('normalizeProgramLabel derives canonical alias from full program name and program abbreviation in context', () => {
     expect(normalizeProgramLabel('Teknologi Rekayasa Perangkat Lunak')).toBe('TRPL');
     expect(normalizeProgramLabel('Program Studi Sistem Informasi')).toBe('SI');
     expect(normalizeProgramLabel('program studi informasi')).toBe('SI');
     expect(normalizeProgramLabel('Program Studi Penyelenggara RPL')).toBe('RPL');
+    expect(normalizeProgramLabel('TI belajar apa saja')).toBe('TI');
+    expect(normalizeProgramLabel('SI belajar apa saja')).toBe('SI');
+    expect(normalizeProgramLabel('MI belajar apa saja')).toBe('MI');
+    expect(normalizeProgramLabel('SK belajar apa saja')).toBe('SK');
+    expect(normalizeProgramLabel('BD belajar apa saja')).toBe('BD');
+    expect(normalizeProgramLabel('apa itu s.kom')).toBe('SK');
+    expect(normalizeProgramLabel('apa itu s.k.')).toBe('SK');
+    expect(normalizeProgramLabel('Program Studi: Teknologi Informasi dan pengakuan SKS')).toBe('TI');
+    expect(normalizeProgramLabel('pengakuan SKS')).toBeNull();
+  });
+
+  test('extractStructuredEntities preserves TI when the prompt contains pengakuan SKS', () => {
+    const prompt = `Program Studi: Teknologi Informasi\nUser meminta perhitungan total pembayaran untuk mendaftar/biaya awal masuk.\nTugas:\n1) Jika dokumen mencantumkan TOTAL (mis. total biaya awal masuk/total pembayaran), sebutkan totalnya.\n2) Jika tidak ada total, jumlahkan komponen yang tertulis (contoh: biaya pendaftaran + DPP + biaya semester awal/komponen awal masuk) dan tampilkan perhitungannya.\n3) Jika total bergantung skenario (gelombang/potongan, pengakuan SKS, cuti, tesis, atau pilihan pembayaran/cicilan), ajukan maksimal 1 pertanyaan klarifikasi untuk menentukan skenario.\n\nPertanyaan user: Berapa biaya masuk TI?`;
+    const entities = extractStructuredEntities(prompt);
+    expect(entities.program).toBe('TI');
+    expect(entities.programLabel).toBe('TEKNOLOGI_INFORMASI');
+  });
+
+  test('extractStructuredEntities recognizes program abbreviations and canonical program labels', () => {
+    const entities = extractStructuredEntities('TI belajar apa saja');
+    expect(entities.program).toBe('TI');
+    expect(entities.programLabel).toBe('TEKNOLOGI_INFORMASI');
+  });
+
+  test('extractStructuredEntities recognizes S.Kom program alias for Sistem Komputer', () => {
+    let entities = extractStructuredEntities('apa itu s.kom');
+    expect(entities.program).toBe('SK');
+    expect(entities.programLabel).toBe('SISTEM_KOMPUTER');
+    entities = extractStructuredEntities('apa itu s.k.');
+    expect(entities.program).toBe('SK');
+    expect(entities.programLabel).toBe('SISTEM_KOMPUTER');
+  });
+
+  test('extractAcademicIntent recognizes academic program sub-intents', () => {
+    expect(extractAcademicIntent('Apa itu Teknologi Informasi?')).toBe('DEFINISI_PRODI');
+    expect(extractAcademicIntent('TI belajar apa saja?')).toBe('MATA_KULIAH');
+    expect(extractAcademicIntent('Apa yang dipelajari di TI?')).toBe('MATA_KULIAH');
+    expect(extractAcademicIntent('Materi perkuliahan BD apa?')).toBe('MATA_KULIAH');
+    expect(extractAcademicIntent('Bagaimana prospek kerja TI?')).toBe('PROSPEK_KERJA');
+    expect(extractAcademicIntent('Berapa biaya prodi TI?')).toBe('BIAYA');
+    expect(extractAcademicIntent('Akreditasi BD bagaimana?')).toBe('AKREDITASI');
+  });
+
+  test('regression: fee intent wins when prodi and gelombang present', () => {
+    expect(extractAcademicIntent('Berapa biaya prodi TI gelombang 3A?')).toBe('BIAYA');
+    expect(extractAcademicIntent('Berapa biaya prodi Sistem Informasi gelombang 3A?')).toBe('BIAYA');
+  });
+
+  test('filterRelevantChunks removes off-topic academic chunks for program definition queries', () => {
+    const queryEntities = { intent: 'ACADEMIC_PROGRAM', academicIntent: 'DEFINISI_PRODI', program: 'TI' };
+    const scored = [
+      {
+        item: {
+          chunk: 'Program Studi Teknologi Informasi adalah program yang mempelajari sistem informasi dan teknologi jaringan.',
+          filename: 'TI_profile.pdf',
+          category: 'PROGRAM_STUDI',
+          chunkType: 'GENERAL',
+          excludeFromSearch: false,
+          retrievalWeight: 1
+        },
+        score: 0.92
+      },
+      {
+        item: {
+          chunk: 'Biaya pendaftaran TI Rp 600.000 untuk calon mahasiswa baru.',
+          filename: 'TI_biaya.pdf',
+          category: 'BIAYA',
+          chunkType: 'GENERAL',
+          excludeFromSearch: false,
+          retrievalWeight: 1
+        },
+        score: 0.89
+      },
+      {
+        item: {
+          chunk: 'MOU kerja sama TI dengan mitra industri dan lembaga.',
+          filename: 'TI_mou.pdf',
+          category: 'SK',
+          chunkType: 'GENERAL',
+          excludeFromSearch: false,
+          retrievalWeight: 1
+        },
+        score: 0.85
+      }
+    ];
+
+    const filtered = filterRelevantChunks('Apa itu TI?', scored, queryEntities);
+    expect(filtered.length).toBe(1);
+    expect(filtered[0].item.category).toBe('PROGRAM_STUDI');
+  });
+
+  test('validateAcademicProgramContexts rejects irrelevant academic contexts', () => {
+    const queryEntities = { intent: 'ACADEMIC_PROGRAM', academicIntent: 'DEFINISI_PRODI', program: 'TI' };
+    const topScored = [
+      {
+        item: {
+          chunk: 'Biaya pendaftaran TI Rp 600.000 untuk calon mahasiswa baru.',
+          filename: 'TI_biaya.pdf',
+          category: 'BIAYA'
+        }
+      }
+    ];
+    expect(validateAcademicProgramContexts('Apa itu TI?', topScored, queryEntities)).toBe(false);
+  });
+
+  test('tokenizeForRelevanceGuard preserves short program aliases like BD and SI', () => {
+    const { tokenizeForRelevanceGuard } = require('../src/engine/ragEngine');
+    const tokens = tokenizeForRelevanceGuard('apa itu BD');
+    expect(tokens).toContain('bd');
+    expect(tokens).not.toContain('apa');
+    expect(tokens).not.toContain('itu');
   });
 
   test('normalizeWaveLabel normalizes wave variants to compact canonical forms', () => {
@@ -143,6 +277,24 @@ describe('ragEngine helpers', () => {
     expect(result).toBeTruthy();
     expect(result.answer).toContain('2025');
     expect(result.answer).toContain('Rp 11.000.000');
+  });
+
+  test('tryStructuredExactCostAnswer uses full fee formatter when fee data exists in a single chunk without OCR quality metadata', () => {
+    const queryEntities = { intent: 'COST', program: 'TI', wave: '2C', waveGroup: '2', academicYear: '2025' };
+    const chunks = [
+      {
+        chunk: 'PROGRAM STUDI TEKNOLOGI INFORMASI TA 2025/2026 Gelombang 2C\nPendaftaran Rp 650.000\nDana Pendidikan Pokok (DPP) Rp 11.000.000\nJas almamater dan topi\nKaos, tas, GMTI',
+        filename: 'ti_2c_biaya_detail.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa biaya prodi ti gelombang 2C?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.source).toBe('rag-fee-structured');
+    expect(result.answer).toContain('Biaya Pendaftaran');
+    expect(result.answer).toContain('DPP:');
   });
 
   test('tryStructuredExactCostAnswer rejects inconsistent exact cost queries without reliable fee evidence', () => {
@@ -281,9 +433,16 @@ describe('ragEngine schedule overview guard', () => {
   test('hobby business signals: "tawar-menawar" maps to Bisnis Digital (handles "cocokan" typo)', async () => {
     const res = await query('kalo anak saya suka tawar menawar cocokan masuk apa?');
     expect(res && res.success).toBe(true);
-    expect(res.source).toBe('rag-major-recommendation');
+    expect(String(res.source || '')).toMatch(/^rag-major-recommendation/);
     expect(String(res.answer || '')).toMatch(/Bisnis\s+Digital/i);
     expect(String(res.answer || '')).not.toMatch(/Sistem\s+Komputer/i);
+  });
+
+  test('coding hobby routes to Teknologi Informasi (TI)', async () => {
+    const res = await query('hoby saya suka ngoding cocok jurusan apa?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-major-recommendation-hoby-doc-lines');
+    expect(String(res.answer || '')).toMatch(/Teknologi\s+Informasi|TI/i);
   });
 
   test('unknown hobby does not default to SK (asks for concrete activity examples)', async () => {
