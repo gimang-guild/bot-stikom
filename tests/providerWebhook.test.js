@@ -112,6 +112,7 @@ describe('Provider webhook', () => {
   beforeEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
+    global.__provider_route_debug_events = [];
 
     // Enable bundled index for fee fast-path tests
     process.env.FORCE_BUNDLED_INDEX = 'true';
@@ -233,6 +234,67 @@ describe('Provider webhook', () => {
     app = express();
     app.use(express.json());
     app.use('/provider', providerRouterFactory(provider));
+  });
+
+  test('provider route records route debug events for incoming messages', async () => {
+    const chatId = 'chat-debug-route';
+    const response = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'biaya pendaftaran si' });
+
+    expect(response.status).toBe(200);
+    expect(Array.isArray(global.__provider_route_debug_events)).toBe(true);
+    expect(global.__provider_route_debug_events.length).toBeGreaterThanOrEqual(2);
+
+    const incomingEvent = global.__provider_route_debug_events.find((e) => e.route === 'incoming' && e.source === 'webhook');
+    const responseEvent = global.__provider_route_debug_events.find((e) => e.source === 'response');
+
+    expect(incomingEvent).toBeTruthy();
+    expect(incomingEvent.chatId).toBe(chatId);
+    expect(incomingEvent.text).toContain('biaya pendaftaran si');
+
+    expect(responseEvent).toBeTruthy();
+    expect(responseEvent.chatId).toBe(chatId);
+    expect(responseEvent.route).toBeTruthy();
+    expect(responseEvent.source).toBe('response');
+  });
+
+  test('provider keeps a short follow-up in the same session and sends a reply', async () => {
+    const chatId = 'chat-followup';
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'pendaftaran si' });
+
+    const response = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'biaya' });
+
+    expect(response.status).toBe(200);
+    expect(provider.sendMessage.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test('provider multi-turn follow-up retains session context and records route debug events', async () => {
+    const chatId = 'chat-multi-turn';
+
+    await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Apa itu MI?' });
+
+    const firstResponse = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'Biaya?' });
+
+    expect(firstResponse.status).toBe(200);
+    expect(provider.sendMessage.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(sessionStore.get(chatId)).toBeTruthy();
+    expect(sessionStore.get(chatId).data && sessionStore.get(chatId).data.lastProgramHint).toBeTruthy();
+
+    expect(Array.isArray(global.__provider_route_debug_events)).toBe(true);
+    const incomingEvents = global.__provider_route_debug_events.filter((e) => e.route === 'incoming');
+    const responseEvents = global.__provider_route_debug_events.filter((e) => e.source === 'response');
+    expect(incomingEvents.length).toBeGreaterThanOrEqual(2);
+    expect(responseEvents.length).toBeGreaterThanOrEqual(2);
   });
 
   test('with BOT_INTRO_MESSAGE enabled: greeting-only sends intro first, then welcome', async () => {
@@ -1344,6 +1406,12 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/Ini penjelasan setelah gambar/i);
     expect(sentText).not.toMatch(/https:\/\/example\.com\/pic\.webp/i);
+
+    expect(Array.isArray(global.__provider_route_debug_events)).toBe(true);
+    const imageEvent = global.__provider_route_debug_events.find((e) => e.route === 'outbound_image' && e.source === 'provider');
+    expect(imageEvent).toBeTruthy();
+    expect(imageEvent.chatId).toBe('user1');
+    expect(imageEvent.text).toContain('https://example.com/pic.webp');
   });
 
   test('tuition fee question without prodi -> asks program/dual degree, then answers after program pick', async () => {
@@ -1449,6 +1517,35 @@ describe('Provider webhook', () => {
     expect(sentText).not.toMatch(/Ujian\/Subject/i);
     expect(sentText).not.toMatch(/UKT/i);
     expect(sentText).toMatch(/Rp\s*3\.000\.000/);
+  });
+
+  test('provider answers comparison query for more expensive program via provider route', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Perbandingan biaya singkat: Bisnis Digital vs Sistem Informasi\n\n- Bisnis Digital: Fokus pada strategi bisnis digital, pemasaran digital, e-commerce, monetisasi konten. Lulusan: Digital Marketer, E-commerce Manager, Content Strategist.\n- Sistem Informasi: Jembatan antara bisnis & teknologi; analisis sistem, basis data, integrasi, dashboard. Lulusan: Business Analyst, System Analyst.\n\nPilihan termurah: Jika biaya adalah prioritas utama, bandingkan total biaya pendaftaran dan UKT/DPP antar prodi untuk menemukan opsi yang paling hemat.\nPilihan termahal: Jika kamu mencari program dengan fasilitas atau fokus yang lebih spesifik, perhatikan prodi yang biasanya memiliki biaya lebih tinggi dan bandingkan nilai tambahnya.\n',
+      source: 'rag-program-comparison',
+      contexts: []
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'compare-fee-chat', text: 'mana yang lebih mahal s1 sistem informasi atau s1 bisnis digital?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('rag-program-comparison');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toMatch(/Perbandingan biaya singkat:/i);
+    expect(sentText).toMatch(/Pilihan termurah:/i);
+    expect(sentText).toMatch(/Pilihan termahal:/i);
+    expect(sentText).toMatch(/Bisnis Digital/i);
+    expect(sentText).toMatch(/Sistem Informasi/i);
   });
 
   test('HELP per-semester fee answer uses the correct HELP fee label', async () => {
@@ -1629,9 +1726,72 @@ describe('Provider webhook', () => {
     expect(second).toMatch(/Pendaftaran\s*:/i);
     expect(second).toMatch(/DPP\s*:/i);
     expect(second).toMatch(/UKT|per\s*semester/i);
+    expect(second).toMatch(/Kaos, tas, GMTI/i);
+    expect(second).not.toMatch(/- Kaos:\s*Rp\s*750\.000[\s\S]*- GMTI:\s*Rp\s*750\.000[\s\S]*- Tas:\s*Rp\s*750\.000/i);
 
     const s2 = sessionStore.get(chatId);
     expect(s2 && s2.data && s2.data.pendingFeeBreakdownOffer).toBeUndefined();
+  });
+
+  test.each([
+    ['apa itu si', 'Sistem Informasi'],
+    ['apa itu sk', 'Sistem Komputer'],
+    ['apa itu ti', 'Teknologi Informasi'],
+    ['apa itu bd', 'Bisnis Digital'],
+    ['apa itu mi', 'Manajemen Informatika'],
+    ['apa itu utb', 'UTB'],
+    ['apa itu dnui', 'DNUI'],
+    ['apa itu help', 'HELP']
+  ])('program info question "%s" returns a program-specific answer', async (query, expectedProgram) => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const rag = require('../src/engine/ragEngine');
+    rag.query.mockClear();
+    rag.query.mockResolvedValueOnce({ success: true, answer: `RAG answer for ${expectedProgram}`, source: 'rag', contexts: [] });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: `program-info-${expectedProgram.toLowerCase()}`, text: query });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(rag.query.mock.calls.length).toBeGreaterThanOrEqual(1);
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText).toContain(expectedProgram);
+  });
+
+  test('fee breakdown question across all supported programs and gelombang variants returns cost answers', async () => {
+    const programs = ['TI', 'SI', 'SK', 'BD', 'MI', 'UTB', 'DNUI', 'HELP'];
+    const waves = ['1A', '1B', '1C', '2A', '2B', '2C', '3A', '3B', '3C', '4A', '4B', '4C'];
+    const programPatterns = {
+      TI: /TI|Teknologi Informasi/i,
+      SI: /SI|Sistem Informasi/i,
+      SK: /SK|Sistem Komputer/i,
+      BD: /BD|Bisnis Digital/i,
+      MI: /MI|Manajemen Informatika/i,
+      UTB: /UTB/i,
+      DNUI: /DNUI/i,
+      HELP: /HELP/i
+    };
+
+    for (const program of programs) {
+      for (const wave of waves) {
+        provider.sendMessage.mockClear();
+        const chatId = `fee-wave-${program}-${wave}`;
+        const res = await request(app)
+          .post('/provider/webhook')
+          .send({ chatId, text: `berapa rincian biaya ${program} gelombang ${wave}?` });
+
+        expect(res.status).toBe(200);
+        expect(res.body.ok).toBe(true);
+
+        const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+        expect(sentText).toMatch(/\b(biaya|rincian biaya|Rp|Gelombang)\b/i);
+        expect(sentText).toMatch(programPatterns[program]);
+      }
+    }
   });
 
   test('tuition fee program pick is not hijacked by active registrationFlow (session carryover)', async () => {
@@ -2590,6 +2750,35 @@ describe('Provider webhook', () => {
     const sess = sessionStore.get(chatId);
     expect(sess).toBeTruthy();
     expect(sess.data && sess.data.pendingHobbyExamples).toBeUndefined();
+  });
+
+  test('comparison question recognizes Teknik Informatika as Teknologi Informasi alias', async () => {
+    process.env.ENABLE_RAG = 'true';
+    prisma.trainingData.count.mockResolvedValue(1);
+
+    const chatId = 'user-compare-teknik-informatika';
+    const rag = require('../src/engine/ragEngine');
+
+    rag.query.mockResolvedValueOnce({
+      success: true,
+      answer: 'Perbedaan Teknik Informatika dan Sistem Informasi: TI lebih fokus ke pengembangan perangkat lunak dan sistem jaringan, sementara SI lebih fokus pada sistem informasi dan kebutuhan bisnis.',
+      source: 'rag',
+      contexts: []
+    });
+
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'apa perbedaan Teknik Informatika dan Sistem Informasi?' })
+      .expect(200);
+
+    expect(res.body.ok).toBe(true);
+    expect(rag.query).toHaveBeenCalled();
+
+    const calledQ = String((rag.query.mock.calls[0] && rag.query.mock.calls[0][0]) || '');
+    expect(calledQ).toMatch(/Bandingkan\s+Program\s+Studi\s+Teknologi\s+Informasi\s+dan\s+Sistem\s+Informasi/i);
+
+    const sent = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sent).toMatch(/Perbedaan\s+Teknik\s+Informatika\s+dan\s+Sistem\s+Informasi/i);
   });
 
   test('comparison question supports non-S1 programs (D3 vs S2)', async () => {
@@ -4093,6 +4282,25 @@ describe('Provider webhook', () => {
     expect(provider.sendMessage.mock.calls.length).toBe(callsBeforeRetry);
   });
 
+  test('allows a repeated same-text inbound after the bot already replied', async () => {
+    const chatId = 'user1';
+
+    const first = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'halo' });
+    expect(first.status).toBe(200);
+    expect(first.body.ok).toBe(true);
+
+    const callsAfterFirst = provider.sendMessage.mock.calls.length;
+
+    const repeated = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId, text: 'halo' });
+    expect(repeated.status).toBe(200);
+    expect(repeated.body.deduped).toBeFalsy();
+    expect(provider.sendMessage.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+  });
+
   test('sends welcome only for simple greeting', async () => {
     prisma.setting.findUnique
       .mockResolvedValueOnce({ key: 'welcome_message', value: 'WELCOME_MENU' })
@@ -4336,6 +4544,46 @@ describe('Provider webhook', () => {
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
     expect(sentText).toMatch(/halo/i);
     expect(sentText).toMatch(/tanya|tanyakan|pertanyaan/i);
+  });
+
+  test('general small-talk is answered and not blocked by scope guard', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Kamu siapa sih?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('general_small_talk');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toMatch(/asisten virtual itb stikom bali|saya asisten virtual/i);
+    expect(sentText.toLowerCase()).not.toMatch(/maaf/i);
+  });
+
+  test.each(['apa kabar?', 'kabar kamu gimana?', 'gimana kabar kamu?', 'bagaimana kabarmu?'])('treats %s as general small talk', async (msg) => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: msg });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('general_small_talk');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n').toLowerCase();
+    expect(sentText).toMatch(/baik|asisten virtual|siap membantu/i);
+  });
+
+  test('general chit-chat without STIKOM keywords is answered instead of scope guarding', async () => {
+    const res = await request(app)
+      .post('/provider/webhook')
+      .send({ chatId: 'user1', text: 'Ceritakan tentang dirimu' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.source).toBe('general_small_talk');
+
+    const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
+    expect(sentText.toLowerCase()).toMatch(/asisten virtual itb stikom bali|saya bisa bantu informasi seputar/i);
   });
 
   test('double degree HELP process question returns daily Monday-Friday class answer', async () => {

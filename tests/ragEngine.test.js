@@ -1,10 +1,115 @@
-const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeWaveLabel, tryStructuredExactCostAnswer, extractAcademicIntent, extractStructuredEntities, filterRelevantChunks, validateAcademicProgramContexts } = require('../src/engine/ragEngine');
+const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeWaveLabel, tryStructuredExactCostAnswer, tryStructuredProgramComparisonAnswer, tryStructuredFeeBreakdownAnswer, tryStructuredProgramRegistrationMenuAnswer, extractAcademicIntent, extractStructuredEntities, filterRelevantChunks, validateAcademicProgramContexts } = require('../src/engine/ragEngine');
 const fs = require('fs');
 const path = require('path');
 
 const { tryStructuredProgramRecommendationAnswer } = require('../src/engine/ragEngine');
 
+jest.setTimeout(30000);
+
 describe('ragEngine helpers', () => {
+  test('regression: all greeting aliases return identical deterministic greeting', async () => {
+    const greetings = ['halo','hai','hi','hello','permisi','selamat pagi','selamat siang','selamat sore','selamat malam'];
+    const answers = [];
+    for (const text of greetings) {
+      const result = await query(text, 5, { includeGlobal: true });
+      expect(result.source).toBe('rag-greeting');
+      expect(result.answer).toContain('Halo Kak');
+      answers.push(result.answer);
+    }
+    expect(new Set(answers).size).toBe(1);
+  });
+
+  test('regression: PMB information is not routed to biaya answer', async () => {
+    const result = await query('saya ingin tau tentang pmb', 5, { includeGlobal: true });
+    expect(result.source).toBe('rag-pmb-info');
+    expect(result.answer).toMatch(/PMB|Penerimaan Mahasiswa Baru/i);
+    expect(result.answer).toMatch(/Jalur Pendaftaran/i);
+    expect(result.answer).toMatch(/Program Studi/i);
+    expect(result.answer).toMatch(/Jadwal/i);
+    expect(result.answer).not.toMatch(/^Baik Kak, berikut penjelasan mengenai biaya kuliah/i);
+  });
+
+  test('regression: SK in PMB/program context means Sistem Komputer, not SKS', async () => {
+    const result = await query('apa itu sk', 5, { includeGlobal: true });
+    expect(result.source).toBe('rag-program-profile');
+    expect(result.answer).toMatch(/Sistem Komputer/i);
+    expect(result.answer).not.toMatch(/Satuan Kredit Semester|SKS/i);
+  });
+
+  test('regression: TI and SI program definitions are complete and no resolver internals leak', async () => {
+    for (const text of ['apa itu TI', 'apa itu SI']) {
+      const result = await query(text, 5, { includeGlobal: true });
+      expect(result.source).toBe('rag-program-profile');
+      expect(result.answer).toMatch(/Definisi/i);
+      expect(result.answer).toMatch(/Kompetensi utama/i);
+      expect(result.answer).toMatch(/Lama studi/i);
+      expect(result.answer).toMatch(/Gelar/i);
+      expect(result.answer).toMatch(/Prospek kerja/i);
+      expect(result.answer).toMatch(/Bidang pekerjaan/i);
+      expect(result.answer).toMatch(/Akreditasi/i);
+      expect(result.answer).not.toMatch(/Ditemukan beberapa data berbeda/i);
+    }
+  });
+
+  test('regression: detailed fee answer uses normalized requested format without duplicate headings', async () => {
+    const result = await query('rincian biaya TI gelombang 1C', 5, { includeGlobal: true });
+    expect(result.source).toBe('rag-fee-structured');
+    expect(result.answer).toMatch(/Program Studi\s+:\s+Teknologi Informasi/i);
+    expect(result.answer).toMatch(/Gelombang\s+:\s+1C/i);
+    expect(result.answer).toMatch(/Tahun\s+:\s+2026/i);
+    expect(result.answer).toMatch(/Biaya Pendaftaran[\s\S]*[-•]\s*Biaya Pendaftaran: Rp[\s\S]*[-•]\s*Total Pendaftaran: Rp/i);
+    expect(result.answer).toMatch(/DPP[\s\S]*[-•]\s*Potongan DPP[\s\S]*[-•]\s*DPP Setelah Potongan[\s\S]*Perlengkapan[\s\S]*Total Awal Masuk: Rp/i);
+    expect(result.answer).toMatch(/Potongan Pendaftaran[\s\S]*Rp/i);
+    expect(result.answer).not.toMatch(/Formulir|Total Pendaftaran:\s*Rp\s*0/i);
+    expect((result.answer.match(/Program Studi/g) || []).length).toBe(1);
+    expect(result.answer).not.toMatch(/Sumber:|Ditemukan beberapa data berbeda/i);
+  });
+
+  test('regression: cost intent wins over program profile for TI fee queries', async () => {
+    const queries = [
+      'rincian biaya TI gelombang 1A',
+      'rincian biaya Teknologi Informasi gelombang 1A',
+      'rincian biaya prodi TI gelombang 1A',
+      'informasi biaya TI gelombang 1A'
+    ];
+
+    for (const text of queries) {
+      const entities = extractStructuredEntities(text);
+      expect(entities.intent).toBe('COST');
+      expect(entities.program).toBe('TI');
+      expect(entities.wave).toBe('1A');
+
+      const result = await query(text, 5, { includeGlobal: true });
+      expect(result.source).toBe('rag-fee-structured');
+      expect(result.answer).toMatch(/Program Studi\s+:\s+Teknologi Informasi/i);
+      expect(result.answer).toMatch(/Gelombang\s+:\s+1A/i);
+    }
+  }, 30000);
+
+  test('regression: SK course code should not be parsed as semester fee label', () => {
+    const question = 'Berapa biaya Sistem Komputer per semester?';
+    const top = [
+      {
+        chunk: 'Program Studi Sistem Komputer SK213225\nBiaya Pendidikan Per Semester 6.000.000\nDana Pendidikan Pokok 12.000.000',
+        filename: 'sk_fee.pdf',
+        trainingId: 'sk_test'
+      }
+    ];
+
+    const result = tryStructuredFeeBreakdownAnswer(question, top, {});
+    expect(result).toBeTruthy();
+    expect(result.answer).toMatch(/Biaya Pendidikan Per Semester/i);
+    expect(result.answer).toMatch(/Rp 6\.000\.000/);
+    expect(result.answer).not.toMatch(/SK213225/);
+  });
+
+  test('regression: extractStructuredEntities recognizes SK semester cost intent', () => {
+    const entities = extractStructuredEntities('Berapa biaya Sistem Komputer per semester?');
+    expect(entities.intent).toBe('COST');
+    expect(entities.program).toBe('SK');
+    expect(entities.feeType).toBeNull();
+  });
+
   test('chunkText respects size and overlap', () => {
     const text = 'A'.repeat(3000);
     const chunks = chunkText(text, 1000, 200);
@@ -34,6 +139,90 @@ describe('ragEngine helpers', () => {
     const result = formatRagAnswer('Ada beberapa jenis beasiswa/potongan yang tersedia.', 'rag-test', 'HIGH', 'Apa saja beasiswa yang tersedia?');
     expect(result).not.toContain('Assistant:');
     expect(result).toContain('Perlu saya cek opsi beasiswa atau potongan biaya yang relevan?');
+  });
+
+  test('tryStructuredProgramComparisonAnswer returns numeric fee comparison for cost questions', () => {
+    const index = [
+      {
+        chunk: 'PROGRAM STUDI SISTEM INFORMASI TA 2025/2026 Gelombang 1A\nPendaftaran Rp 500.000\nDana Pendidikan Pokok (DPP) Rp 10.000.000',
+        filename: 'si_fee.pdf',
+        id: 'si-test-1'
+      },
+      {
+        chunk: 'PROGRAM STUDI TEKNOLOGI INFORMASI TA 2025/2026 Gelombang 1A\nPendaftaran Rp 600.000\nDana Pendidikan Pokok (DPP) Rp 12.000.000',
+        filename: 'ti_fee.pdf',
+        id: 'ti-test-1'
+      }
+    ];
+
+    const result = tryStructuredProgramComparisonAnswer('Bandingkan biaya SI dan TI', index);
+    expect(result).toBeTruthy();
+    expect(result.source).toBe('rag-program-comparison');
+    expect(result.answer).toMatch(/Perbandingan biaya singkat:/i);
+    expect(result.answer).toMatch(/Pilihan termurah/i);
+    expect(result.answer).toMatch(/Pilihan termahal/i);
+    expect(result.answer).toMatch(/Sistem Informasi/i);
+    expect(result.answer).toMatch(/Teknologi Informasi/i);
+  });
+
+  test('tryStructuredProgramComparisonAnswer includes cheapest and most expensive guidance for broader cost comparison', () => {
+    const index = [
+      {
+        chunk: 'PROGRAM STUDI BISNIS DIGITAL TA 2025/2026 Gelombang 1A\nPendaftaran Rp 500.000\nDana Pendidikan Pokok (DPP) Rp 9.000.000',
+        filename: 'bd_fee.pdf',
+        id: 'bd-test-1'
+      },
+      {
+        chunk: 'PROGRAM STUDI SISTEM KOMPUTER TA 2025/2026 Gelombang 1A\nPendaftaran Rp 700.000\nDana Pendidikan Pokok (DPP) Rp 13.000.000',
+        filename: 'sk_fee.pdf',
+        id: 'sk-test-1'
+      }
+    ];
+
+    const result = tryStructuredProgramComparisonAnswer('Bandingkan biaya semua prodi', index);
+    expect(result).toBeTruthy();
+    expect(result.answer).toMatch(/Pilihan termurah/i);
+    expect(result.answer).toMatch(/Pilihan termahal/i);
+    expect(result.answer).toMatch(/Bisnis Digital/i);
+    expect(result.answer).toMatch(/Sistem Komputer/i);
+  });
+
+  test('tryStructuredProgramComparisonAnswer answers direct cheapest program queries', () => {
+    const result = tryStructuredProgramComparisonAnswer('Prodi yang paling murah apa');
+    expect(result).toBeTruthy();
+    expect(result.answer).toMatch(/Perbandingan biaya singkat:/i);
+    expect(result.answer).toMatch(/Catatan:/i);
+    expect(result.answer).toMatch(/lebih murah daripada/i);
+    expect(result.answer).toMatch(/Bisnis Digital/i);
+    expect(result.answer).toMatch(/Sistem Informasi/i);
+  });
+
+  test('tryStructuredProgramComparisonAnswer compares a single mentioned program against other programs for cost questions', () => {
+    const result = tryStructuredProgramComparisonAnswer('berapa biaya sistem informasi dibanding prodi lain?');
+    expect(result).toBeTruthy();
+    expect(result.answer).toMatch(/Perbandingan biaya singkat:/i);
+    expect(result.answer).toMatch(/Sistem Informasi/i);
+    expect(result.answer).toMatch(/Bisnis Digital/i);
+    expect(result.answer).toMatch(/Teknologi Informasi/i);
+    expect(result.answer).toMatch(/Sistem Komputer/i);
+  });
+
+  test('tryStructuredProgramComparisonAnswer includes MI and D3 in the comparison catalog', () => {
+    const result = tryStructuredProgramComparisonAnswer('berapa biaya manajemen informatika dibanding prodi lain?');
+    expect(result).toBeTruthy();
+    expect(result.answer).toMatch(/Perbandingan biaya singkat:/i);
+    expect(result.answer).toMatch(/Manajemen Informatika/i);
+    expect(result.answer).toMatch(/D3 Manajemen Informatika/i);
+  });
+
+  test('tryStructuredProgramComparisonAnswer answers explicit more expensive queries with a direct clarification', () => {
+    const result = tryStructuredProgramComparisonAnswer('Mana yang lebih mahal, S1 Sistem Informasi atau S1 Bisnis Digital?');
+    expect(result).toBeTruthy();
+    expect(result.answer).toMatch(/Perbandingan biaya singkat:/i);
+    expect(result.answer).toMatch(/Catatan:/i);
+    expect(result.answer).toMatch(/lebih mahal daripada/i);
+    expect(result.answer).toMatch(/Bisnis Digital/i);
+    expect(result.answer).toMatch(/Sistem Informasi/i);
   });
 
   test('validateFinalAnswer rejects medium confidence numeric answers', () => {
@@ -130,6 +319,27 @@ describe('ragEngine helpers', () => {
     expect(extractAcademicIntent('Akreditasi BD bagaimana?')).toBe('AKREDITASI');
   });
 
+  test('regression: career-prospect questions use retrieval context instead of generic lexical fallback', async () => {
+    const result = await query('bagaimana prospek kerja teknologi informasi', 5, { includeGlobal: true });
+    expect(result.source).not.toBe('rag-lexical-fallback');
+    expect(String(result.answer || '')).toMatch(/prospek kerja|karir|lulusan|pekerjaan/i);
+  });
+
+  test.each([
+    ['apa kabar?', 'sapaan|baik|bisa bantu|halo'],
+    ['apa itu prodi ti?', 'teknologi informasi|program studi|profil'],
+    ['gelombang apa saja yang ada?', 'gelombang|pmb'],
+    ['sekarang buka gelombang berapa?', 'gelombang|sedang buka|terbuka'],
+    ['apa saja program double degree?', 'double degree|utb|dnui|help'],
+    ['apakah ada program double degree internasional?', 'internasional|dnui|help'],
+    ['apakah ada program double degree nasional?', 'nasional|utb'],
+    ['biaya mana yang paling murah?', 'biaya|murah|terjangkau|sebutkan']
+  ])('common question %s is answered with relevant content', async (question, expectedPattern) => {
+    const result = await query(question, 5, { includeGlobal: true });
+    expect(result && result.success).toBe(true);
+    expect(String(result.answer || '')).toMatch(new RegExp(expectedPattern, 'i'));
+  });
+
   test('regression: fee intent wins when prodi and gelombang present', () => {
     expect(extractAcademicIntent('Berapa biaya prodi TI gelombang 3A?')).toBe('BIAYA');
     expect(extractAcademicIntent('Berapa biaya prodi Sistem Informasi gelombang 3A?')).toBe('BIAYA');
@@ -200,6 +410,11 @@ describe('ragEngine helpers', () => {
     expect(tokens).not.toContain('itu');
   });
 
+  test('loadIndex is exported from ragEngine for debug and index access', () => {
+    const rag = require('../src/engine/ragEngine');
+    expect(typeof rag.loadIndex).toBe('function');
+  });
+
   test('normalizeWaveLabel normalizes wave variants to compact canonical forms', () => {
     expect(normalizeWaveLabel('gelombang 2c')).toBe('2C');
     expect(normalizeWaveLabel('Gelombang IV A')).toBe('4A');
@@ -226,10 +441,35 @@ describe('ragEngine helpers', () => {
     ];
     const result = tryStructuredExactCostAnswer('berapa biaya prodi sk gelombang 1A?', queryEntities, chunks, 3, Array(64).fill(0));
     expect(result).toBeTruthy();
-    expect(result.answer).toContain('Program Studi:');
-    expect(result.answer).toContain('Gelombang: 1A');
-    expect(result.answer).toContain('Potongan Pendaftaran Gelombang 1');
-    expect(result.answer).toContain('Rp 200.000');
+    expect(result.answer).toMatch(/Program Studi\s*:/);
+    expect(result.answer).toMatch(/Gelombang\s*:\s*1A/);
+    expect(result.answer).toMatch(/Biaya Pendaftaran[\s\S]*Potongan Pendaftaran[\s\S]*Rp\s*200\.000/i);
+    expect(result.answer).toMatch(/Biaya Pendaftaran[\s\S]*Total Pendaftaran:\s*Rp\s*300\.000/i);
+    expect(result.answer).not.toMatch(/Formulir|Total Pendaftaran:\s*Rp\s*0/i);
+  });
+
+  test('tryStructuredExactCostAnswer preserves explicit registration discount phrasing without potongan', () => {
+    const queryEntities = { intent: 'COST', program: 'SI', wave: '1A', waveGroup: '1' };
+    const chunks = [
+      {
+        chunk: 'PROGRAM STUDI SISTEM INFORMASI TA 2026/2027 Gelombang 1A\nDana Pendidikan Pokok (DPP) Rp 7.000.000',
+        filename: 'PMB_2026_SI.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      },
+      {
+        chunk: 'Rp. 2.000.000,- Jika Registrasi pada Gelombang I',
+        filename: 'PMB_2026_SI_DISCOUNT.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa biaya prodi si gelombang 1A?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.answer).toMatch(/Potongan Pendaftaran/i);
+    expect(result.answer).toMatch(/Rp\s*2\.000\.000/);
   });
 
   test('query returns enrollment discount output with requested wave formatting for 1A', async () => {
@@ -295,6 +535,24 @@ describe('ragEngine helpers', () => {
     expect(result.source).toBe('rag-fee-structured');
     expect(result.answer).toContain('Biaya Pendaftaran');
     expect(result.answer).toContain('DPP:');
+  });
+
+  test('tryStructuredExactCostAnswer does not duplicate wave label in full fee answer', () => {
+    const queryEntities = { intent: 'COST', program: 'TI', wave: '1C', waveGroup: '1', academicYear: '2026' };
+    const chunks = [
+      {
+        chunk: 'PROGRAM STUDI TEKNOLOGI INFORMASI TA 2026/2027 Gelombang 1C\nPendaftaran Rp 500.000\nDana Pendidikan Pokok (DPP) Rp 14.000.000\nJas almamater, Topi, Kaos, Tas, GMTI',
+        filename: 'ti_1c_biaya_detail.pdf',
+        updatedAt: new Date().toISOString(),
+        source: 'upload',
+        embedding: Array(64).fill(0)
+      }
+    ];
+    const result = tryStructuredExactCostAnswer('berapa rincian biaya prodi ti gelombang 1C?', queryEntities, chunks, 3, Array(64).fill(0));
+    expect(result).toBeTruthy();
+    expect(result.answer).toContain('Gelombang: 1C');
+    const waveMatches = String(result.answer).match(/Gelombang\b/gi) || [];
+    expect(waveMatches.length).toBe(1);
   });
 
   test('tryStructuredExactCostAnswer rejects inconsistent exact cost queries without reliable fee evidence', () => {
@@ -430,6 +688,13 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).toMatch(/gelombang/i);
   });
 
+  test('program overview includes MI in the S1 program list', async () => {
+    const res = await query('ada program studi apa saja?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).toBe('rag-prodi-overview');
+    expect(String(res.answer || '')).toMatch(/Manajemen\s+Informatika/i);
+  });
+
   test('hobby business signals: "tawar-menawar" maps to Bisnis Digital (handles "cocokan" typo)', async () => {
     const res = await query('kalo anak saya suka tawar menawar cocokan masuk apa?');
     expect(res && res.success).toBe(true);
@@ -443,6 +708,13 @@ describe('ragEngine schedule overview guard', () => {
     expect(res && res.success).toBe(true);
     expect(res.source).toBe('rag-major-recommendation-hoby-doc-lines');
     expect(String(res.answer || '')).toMatch(/Teknologi\s+Informasi|TI/i);
+  });
+
+  test('coding hobby without hobby-doc fallback still routes to Teknologi Informasi (TI)', async () => {
+    const res = await tryStructuredProgramRecommendationAnswer('saya suka ngoding cocok jurusan apa?', []);
+    expect(res).toBeTruthy();
+    expect(String(res.answer || '')).toMatch(/Teknologi\s+Informasi|TI/i);
+    expect(String(res.source || '')).toMatch(/^rag-major-recommendation/);
   });
 
   test('unknown hobby does not default to SK (asks for concrete activity examples)', async () => {
@@ -474,6 +746,12 @@ describe('ragEngine schedule overview guard', () => {
 
     if (prev === undefined) delete process.env.RAG_MIN_CONFIDENCE_SCORE;
     else process.env.RAG_MIN_CONFIDENCE_SCORE = prev;
+  });
+
+  test('program registration menu detects MI from program hint', () => {
+    const res = tryStructuredProgramRegistrationMenuAnswer('pendaftaran prodi mi', { conversationContext: '' });
+    expect(res).toBeTruthy();
+    expect(String(res.answer || '')).toMatch(/Manajemen\s+Informatika/i);
   });
 
   test('program registration fee question returns short answer (SI)', async () => {
@@ -522,6 +800,13 @@ describe('ragEngine schedule overview guard', () => {
     expect(answer).not.toMatch(/Dana\s+Pendidikan\s+Pokok/i);
     expect(answer).not.toMatch(/\bPendaftaran\b/i);
     expect(answer).not.toMatch(/Jas|Kaos|Pengalaman\s+Industri/i);
+  });
+
+  test('avoid misparsing SK course codes as semester fee amounts', async () => {
+    const res = await query('Biaya Sistem Komputer per semester?');
+    expect(res && res.success).toBe(true);
+    expect(res.source).not.toBe('rag-fee-semester-only');
+    expect(String(res.answer || '')).not.toMatch(/213225/);
   });
 
   test('fee breakdown: prior dual-degree mention does not override current SI shorthand', async () => {

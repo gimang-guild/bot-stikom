@@ -104,11 +104,12 @@ async function run() {
       logs.push(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
       originalConsoleLog.apply(console, args);
     };
+    global.__provider_route_debug_events = [];
     try {
       const res = await request.post('/provider/webhook').send({ chatId: 'uat-test', text: query });
-      results.push({ query, status: res.status, body: res.body, logs: [...logs] });
+      results.push({ query, status: res.status, body: res.body, logs: [...logs], debugEvents: [...(global.__provider_route_debug_events || [])] });
     } catch (err) {
-      results.push({ query, error: String(err), logs: [...logs] });
+      results.push({ query, error: String(err), logs: [...logs], debugEvents: [...(global.__provider_route_debug_events || [])] });
     }
     console.log = originalConsoleLog;
   }

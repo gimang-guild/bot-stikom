@@ -180,11 +180,11 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       );
       if (isWhatsva) {
         if (!getWhatsvaInstanceKey()) {
-          console.error('[WhatsAppBusiness] WhatsVA instance key belum dikonfigurasi');
+          logger.error('[WhatsAppBusiness] WhatsVA instance key belum dikonfigurasi');
           throw new Error('WhatsVA belum dikonfigurasi. Isi WHATSAPP_INSTANCE_KEY di .env.local.');
         }
       } else if (!this.apiKey || (!isWati && !isFonnte && !this.phoneNumberId)) {
-        console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
+        logger.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
         throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
       }
 
@@ -192,7 +192,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       if (!normalizedChatId) {
         const errMsg = `Invalid WhatsApp target: ${String(chatId || '')}`;
         if (process.env.NODE_ENV !== 'production') {
-          console.warn('[WhatsAppBusiness] Skipping send in non-production mode: invalid WhatsApp target', {
+          logger.warn('[WhatsAppBusiness] Skipping send in non-production mode: invalid WhatsApp target', {
             chatId: String(chatId || ''),
             message: safeTextForLog(message, 120)
           });
@@ -223,7 +223,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         isAllowedOutboundImageUrl(candidate)
       ) {
         if (envTruthy('WATI_DEBUG_MEDIA_SEND', false)) {
-          console.log('[WhatsAppBusiness] Auto-detected bare image URL in sendMessage; delegating to sendImage');
+          logger.debug('[WhatsAppBusiness] Auto-detected bare image URL in sendMessage; delegating to sendImage');
         }
         return await this.sendImage(normalizedChatId, candidate, '', {
           ...options,
@@ -234,7 +234,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         });
       }
 
-      console.log(`[WhatsAppBusiness] Mengirim ke ${maskChatId(normalizedChatId)}: ${safeTextForLog(message, 120)}`);
+      logger.info({ chatId: maskChatId(normalizedChatId), message: safeTextForLog(message, 120) }, '[WhatsAppBusiness] Mengirim ke');
 
       if (isWhatsva) {
         const whatsvaUrl = (process.env.WHATSAPP_WHATSVA_SEND_TEXT_URL || process.env.WHATSAPP_API_ENDPOINT || 'https://whatsva.id/api/sendMessageText').replace(/\/$/, '');
@@ -250,7 +250,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           const resp = await this.makeRequest('POST', url, payload, 0, {});
 
           const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
-          console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WhatsVA. to=${maskChatId(normalizedChatId)} id=${messageId}`);
+          logger.info({ chatId: maskChatId(normalizedChatId), messageId }, '[WhatsAppBusiness] ✓ Pesan terkirim via WhatsVA.');
           this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
 
           writeProviderSendAudit({
@@ -264,7 +264,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
           return { success: true, messageId, provider: 'whatsva', response: resp };
         } catch (err) {
-          console.error('[WhatsAppBusiness] WhatsVA send failed:', err.message || err);
+          logger.error({ err: err && err.message ? err.message : String(err), provider: 'whatsva', chatId: normalizedChatId }, '[WhatsAppBusiness] WhatsVA send failed');
           throw err;
         }
       }
@@ -293,7 +293,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         try {
           const resp = await this.makeRequest('POST', url, payload, 0, { Authorization: `Bearer ${this.apiKey}` });
           if (envTruthy('WATI_DEBUG_RAW_RESPONSE', false) && shouldLogPII()) {
-            console.log('[WhatsAppBusiness] WATI raw response:', JSON.stringify(resp));
+            logger.debug({ rawResponse: JSON.stringify(resp) }, '[WhatsAppBusiness] WATI raw response');
           }
 
           if (resp && (resp.result === false || resp.success === false)) {
@@ -302,7 +302,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           }
 
           const messageId = resp?.messageId || resp?.id || resp?.data?.id || resp?.data?.message_id || null;
-          console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via WATI. to=${maskChatId(normalizedChatId)} id=${messageId}`);
+          logger.info({ chatId: maskChatId(normalizedChatId), messageId }, '[WhatsAppBusiness] ✓ Pesan terkirim via WATI.');
           this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
 
           writeProviderSendAudit({
@@ -316,7 +316,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
           return { success: true, messageId };
         } catch (err) {
-          console.error('[WhatsAppBusiness] WATI send failed:', err.message || err);
+          logger.error({ err: err && err.message ? err.message : String(err), provider: 'wati', chatId: normalizedChatId }, '[WhatsAppBusiness] WATI send failed');
           throw err;
         }
       }
@@ -326,7 +326,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         const token = getFonnteToken();
 
         if (!token) {
-          console.error('[WhatsAppBusiness] Fonnte token belum dikonfigurasi');
+          logger.error('[WhatsAppBusiness] Fonnte token belum dikonfigurasi');
           throw new Error('Fonnte belum dikonfigurasi. Isi WHATSAPP_API_KEY dengan token Fonnte.');
         }
 
@@ -349,7 +349,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         }
 
         const messageId = Array.isArray(response?.id) ? response.id[0] : (response?.id || response?.requestid || null);
-        console.log(`[WhatsAppBusiness] ✓ Pesan terkirim via Fonnte. to=${maskChatId(normalizedChatId)} id=${messageId}`);
+        logger.info({ chatId: maskChatId(normalizedChatId), messageId }, '[WhatsAppBusiness] ✓ Pesan terkirim via Fonnte.');
         this.emit('sent', { chatId: normalizedChatId, message, ts: Date.now(), messageId, status: 'sent' });
 
         writeProviderSendAudit({
@@ -380,7 +380,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       const response = await this.makeRequest('POST', url, payload);
       const messageId = response.messages?.[0]?.id;
 
-      console.log(`[WhatsAppBusiness] ✓ Pesan terkirim. to=${maskChatId(normalizedChatId)} id=${messageId}`);
+      logger.info({ chatId: maskChatId(normalizedChatId), messageId }, '[WhatsAppBusiness] ✓ Pesan terkirim.');
 
       this.emit('sent', {
         chatId: normalizedChatId,
@@ -402,7 +402,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       return { success: true, messageId };
     } catch (err) {
-      console.error('[WhatsAppBusiness] ✗ Error mengirim:', err.message || err);
+      logger.error({ err: err && err.message ? err.message : String(err), chatId: String(chatId || '') }, '[WhatsAppBusiness] ✗ Error mengirim');
       this.emit('error', { chatId: String(chatId || ''), error: err.message || err });
       throw err;
     }
@@ -423,7 +423,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         (process.env.WHATSAPP_API_ENDPOINT || '').toLowerCase().includes('wati');
 
       if (!this.apiKey || (!isWati && !isFonnte && !this.phoneNumberId)) {
-        console.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
+        logger.error('[WhatsAppBusiness] API key atau phoneNumberId tidak dikonfigurasi');
         throw new Error('WhatsApp API belum dikonfigurasi. Silakan setup credentials.');
       }
 
@@ -459,7 +459,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       if (isFonnte) {
         const token = getFonnteToken();
         if (!token) {
-          console.error('[WhatsAppBusiness] Fonnte token belum dikonfigurasi');
+          logger.error('[WhatsAppBusiness] Fonnte token belum dikonfigurasi');
           throw new Error('Fonnte belum dikonfigurasi. Isi WHATSAPP_API_KEY dengan token Fonnte.');
         }
 
@@ -534,7 +534,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         if (!enableMediaSend) {
           // Safe default: send as text (WhatsApp will often show a preview image).
           if (debugMediaSend) {
-            console.log('[WhatsAppBusiness] WATI media send disabled; sending image URL as text');
+            logger.debug('[WhatsAppBusiness] WATI media send disabled; sending image URL as text');
           }
           const textFallback = [safeCaption, link].filter(Boolean).join('\n');
           const resp = await this.sendMessage(normalizedChatId, textFallback, {
@@ -660,9 +660,9 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         // Attempt 1: pass a public URL to WATI.
         for (const candidateUrl of urlSendCandidates) {
           try {
-            if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage attempt url', { candidateUrl });
+            if (debugMediaSend) logger.debug({ candidateUrl }, '[WhatsAppBusiness] WATI sendImage attempt url');
             const resp = await this.makeRequest('POST', candidateUrl, null, 0, { Authorization: `Bearer ${this.apiKey}` });
-            if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage url response', debugRespSummary(resp));
+            if (debugMediaSend) logger.debug({ response: debugRespSummary(resp) }, '[WhatsAppBusiness] WATI sendImage url response');
 
             if (watiRespIndicatesFailure(resp)) {
               const reason = watiRespFailureReason(resp);
@@ -690,10 +690,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
             });
             return { success: true, messageId, mode: 'wati-media-url' };
           } catch (e) {
-            if (debugMediaSend) console.error('[WhatsAppBusiness] WATI sendImage attempt url failed', {
-              candidateUrl,
-              err: e && e.message ? e.message : String(e || '')
-            });
+            if (debugMediaSend) logger.debug({ candidateUrl, err: e && e.message ? e.message : String(e || '') }, '[WhatsAppBusiness] WATI sendImage attempt url failed');
             lastErr = e;
             if (forceUploadNow) break;
           }
@@ -703,9 +700,9 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         if (!forceUploadNow) {
           for (const candidate of jsonSendCandidates) {
             try {
-              if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage attempt json', { candidateUrl: candidate.url });
+              if (debugMediaSend) logger.debug({ candidateUrl: candidate.url }, '[WhatsAppBusiness] WATI sendImage attempt json');
               const resp = await this.makeRequest('POST', candidate.url, candidate.body, 0, { Authorization: `Bearer ${this.apiKey}` });
-              if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage json response', debugRespSummary(resp));
+              if (debugMediaSend) logger.debug({ response: debugRespSummary(resp) }, '[WhatsAppBusiness] WATI sendImage json response');
 
               if (watiRespIndicatesFailure(resp)) {
                 const reason = watiRespFailureReason(resp);
@@ -731,10 +728,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
               });
               return { success: true, messageId, mode: 'wati-media-json' };
             } catch (e) {
-              if (debugMediaSend) console.error('[WhatsAppBusiness] WATI sendImage attempt json failed', {
-                candidateUrl: candidate.url,
-                err: e && e.message ? e.message : String(e || '')
-              });
+              if (debugMediaSend) logger.debug({ candidateUrl: candidate.url, err: e && e.message ? e.message : String(e || '') }, '[WhatsAppBusiness] WATI sendImage attempt json failed');
               lastErr = e;
               if (forceUploadNow) break;
             }
@@ -746,7 +740,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
         if (allowDownloadUpload) {
           try {
-            if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage attempting download+upload', { link });
+            if (debugMediaSend) logger.debug({ link }, '[WhatsAppBusiness] WATI sendImage attempting download+upload');
             const dl = await fetch(link, { method: 'GET' });
             if (!dl.ok) {
               throw new Error(`Failed to download image: HTTP ${dl.status} ${dl.statusText}`);
@@ -816,7 +810,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
                   return fd;
                 };
 
-                if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage upload attempt', { uploadUrl, fileName, contentType });
+                if (debugMediaSend) logger.debug({ uploadUrl, fileName, contentType }, '[WhatsAppBusiness] WATI sendImage upload attempt');
                 const res = await fetch(uploadUrl, {
                   method: 'POST',
                   headers: { Authorization: `Bearer ${this.apiKey}` },
@@ -828,7 +822,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
                 }
 
                 const okBody = await parseOkBody(res);
-                if (debugMediaSend) console.log('[WhatsAppBusiness] WATI sendImage upload response', debugRespSummary(okBody));
+                if (debugMediaSend) logger.debug({ response: debugRespSummary(okBody) }, '[WhatsAppBusiness] WATI sendImage upload response');
 
                 if (watiRespIndicatesFailure(okBody)) {
                   const reason = watiRespFailureReason(okBody);
@@ -847,25 +841,18 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
                 });
                 return { success: true, messageId, mode: 'wati-media-upload' };
               } catch (e) {
-                if (debugMediaSend) console.error('[WhatsAppBusiness] WATI sendImage upload attempt failed', {
-                  uploadUrl,
-                  err: e && e.message ? e.message : String(e || '')
-                });
+                if (debugMediaSend) logger.debug({ uploadUrl, err: e && e.message ? e.message : String(e || '') }, '[WhatsAppBusiness] WATI sendImage upload attempt failed');
                 lastErr = e;
               }
             }
           } catch (e) {
-            if (debugMediaSend) console.error('[WhatsAppBusiness] WATI sendImage download+upload failed', {
-              err: e && e.message ? e.message : String(e || '')
-            });
+            if (debugMediaSend) logger.debug({ err: e && e.message ? e.message : String(e || '') }, '[WhatsAppBusiness] WATI sendImage download+upload failed');
             lastErr = e;
           }
         }
 
         // If WATI media fails, fallback to text so the user still receives something.
-        console.error('[WhatsAppBusiness] WATI sendImage media failed; falling back to text', {
-          err: lastErr && lastErr.message ? lastErr.message : String(lastErr || '')
-        });
+        logger.error({ err: lastErr && lastErr.message ? lastErr.message : String(lastErr || '') }, '[WhatsAppBusiness] WATI sendImage media failed; falling back to text');
         const textFallback = [safeCaption, link].filter(Boolean).join('\n');
         const resp = await this.sendMessage(normalizedChatId, textFallback, {
           previewUrl: options.previewUrl,
@@ -910,7 +897,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       return { success: true, messageId, mode: 'meta' };
     } catch (err) {
-      console.error('[WhatsAppBusiness] ✗ Error mengirim image:', err.message || err);
+      logger.error({ chatId: String(chatId || ''), err: err && err.message ? err.message : String(err) }, '[WhatsAppBusiness] ✗ Error mengirim image');
       this.emit('error', { chatId: String(chatId || ''), error: err.message || err });
       throw err;
     }
@@ -938,7 +925,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         }];
       }
 
-      console.log(`[WhatsAppBusiness] Mengirim template "${templateName}" ke ${chatId}`);
+      logger.info({ chatId, templateName }, `[WhatsAppBusiness] Mengirim template "${templateName}" ke ${chatId}`);
       const response = await this.makeRequest('POST', url, payload);
       
       this.emit('sent', { 
@@ -949,7 +936,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       return { success: true, messageId: response.messages?.[0]?.id };
     } catch (err) {
-      console.error('[WhatsAppBusiness] Template Error:', err.message);
+      logger.error({ err: err && err.message ? err.message : String(err), chatId }, '[WhatsAppBusiness] Template Error');
       throw err;
     }
   }
@@ -984,7 +971,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       this.emit('sent', { chatId, buttons, messageId: response.messages?.[0]?.id });
       return { success: true, messageId: response.messages?.[0]?.id };
     } catch (err) {
-      console.error('[WhatsAppBusiness] Buttons Error:', err.message);
+      logger.error({ err: err && err.message ? err.message : String(err), chatId }, '[WhatsAppBusiness] Buttons Error');
       throw err;
     }
   }
@@ -1047,7 +1034,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         // Rate limited - retry dengan backoff
         if (retryCount < this.maxRetries) {
           const delay = Math.pow(2, retryCount) * 1000;
-          console.log(`[WhatsAppBusiness] Rate limited. Retry in ${delay}ms...`);
+          logger.warn(`[WhatsAppBusiness] Rate limited. Retry in ${delay}ms...`);
           await new Promise(resolve => setTimeout(resolve, delay));
           return this.makeRequest(method, url, data, retryCount + 1);
         }
@@ -1095,7 +1082,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           /outstanding invoice|temporarily restricted|clear your dues/i.test(String(errorText || ''));
 
         if (isWatiBillingRestricted) {
-          console.error('[WATI API Restricted]', { status: response.status, error: errorText });
+          logger.error({ status: response.status, error: errorText }, '[WATI API Restricted]');
           throw new Error(
             'HTTP 403 - WATI API diblokir karena outstanding invoice/billing restriction. ' +
             'Selesaikan pembayaran/dues di dashboard WATI dulu, lalu coba kirim pesan lagi.'
@@ -1104,13 +1091,13 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
         // WATI unauthorized: usually wrong API key or wrong tenant/endpoint.
         if (response.status === 401 && isWatiUrl) {
-          console.error('[WATI Unauthorized]', { status: response.status, error: errorText || null });
+          logger.error({ status: response.status, error: errorText || null }, '[WATI Unauthorized]');
           throw new Error(
             'HTTP 401 - WATI unauthorized. Cek WHATSAPP_API_KEY masih valid, dan WHATSAPP_API_ENDPOINT benar (harus berisi tenant id, contoh: https://live-mt-server.wati.io/1095849).'
           );
         }
 
-        console.error('[WhatsAppBusiness API Error]', { status: response.status, method, url, body: errorBody });
+        logger.error({ status: response.status, method, url, body: errorBody }, '[WhatsAppBusiness API Error]');
         throw new Error(JSON.stringify({ status: response.status, method, url, body: errorBody }));
       }
 
@@ -1146,7 +1133,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
    * Setup webhook untuk receive incoming messages
    */
   setupWebhook(app, verifyToken) {
-    console.log('[WhatsAppBusiness] Setting up webhook...');
+    logger.info('[WhatsAppBusiness] Setting up webhook...');
 
     /**
      * GET /webhook - Verification dari Meta saat setup
@@ -1157,13 +1144,13 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       const token = req.query['hub.verify_token'];
       const challenge = req.query['hub.challenge'];
 
-      console.log(`[WhatsAppBusiness] Webhook verification: mode=${mode}, token_match=${token === verifyToken}`);
+      logger.debug({ mode, tokenMatch: token === verifyToken }, `[WhatsAppBusiness] Webhook verification: mode=${mode}, token_match=${token === verifyToken}`);
 
       if (mode === 'subscribe' && token === verifyToken) {
-        console.log('[WhatsAppBusiness] ✓ Webhook verified successfully');
+        logger.info('[WhatsAppBusiness] ✓ Webhook verified successfully');
         res.status(200).send(challenge);
       } else {
-        console.error('[WhatsAppBusiness] ✗ Webhook verification failed');
+        logger.error('[WhatsAppBusiness] ✗ Webhook verification failed');
         res.status(403).send('Forbidden');
       }
     });
@@ -1189,15 +1176,15 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
           const apiKey = process.env.WHATSAPP_API_KEY || null;
 
           if (tokenHeader && (tokenHeader === apiKey || tokenHeader === verifyToken)) {
-            console.log('[WhatsAppBusiness] ✓ WATI webhook accepted via header token');
+            logger.info('[WhatsAppBusiness] ✓ WATI webhook accepted via header token');
           } else if (tokenParam && (tokenParam === apiKey || tokenParam === verifyToken)) {
-            console.log('[WhatsAppBusiness] ✓ WATI webhook accepted via query token');
+            logger.info('[WhatsAppBusiness] ✓ WATI webhook accepted via query token');
           } else {
             if (process.env.NODE_ENV === 'production') {
-              console.error('[WhatsAppBusiness] ✗ Missing valid WATI webhook token');
+              logger.error('[WhatsAppBusiness] ✗ Missing valid WATI webhook token');
               return res.status(403).send('Forbidden');
             } else {
-              console.warn('[WhatsAppBusiness] Warning: No WATI webhook token provided — accepting in non-production');
+              logger.warn('[WhatsAppBusiness] Warning: No WATI webhook token provided — accepting in non-production');
             }
           }
         } else {
@@ -1213,29 +1200,29 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
                 const sigBuf = Buffer.from(signatureHeader);
                 const expBuf = Buffer.from(expected);
                 if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-                  console.error('[WhatsAppBusiness] ✗ Webhook signature mismatch');
+                  logger.error('[WhatsAppBusiness] ✗ Webhook signature mismatch');
                   return res.status(403).send('Forbidden');
                 }
               } catch (e) {
-                console.error('[WhatsAppBusiness] ✗ Signature verification error', e.message);
+                logger.error({ err: e && e.message ? e.message : String(e) }, '[WhatsAppBusiness] ✗ Signature verification error');
                 if (process.env.NODE_ENV === 'production') return res.status(403).send('Forbidden');
               }
             } else {
               const tokenParam = (req.query && (req.query.token || req.query.verify_token)) || null;
               const tokenHeader = req.headers['x-wati-token'] || req.headers['x-wati-signature'] || null;
               if (tokenParam === appSecret || tokenHeader === appSecret) {
-                console.log('[WhatsAppBusiness] ✓ Webhook accepted via token fallback');
+                logger.info('[WhatsAppBusiness] ✓ Webhook accepted via token fallback');
               } else {
-                console.error('[WhatsAppBusiness] ✗ Missing signature header and token mismatch');
+                logger.error('[WhatsAppBusiness] ✗ Missing signature header and token mismatch');
                 if (process.env.NODE_ENV === 'production') return res.status(403).send('Forbidden');
               }
             }
           } else {
             if (process.env.NODE_ENV === 'production') {
-              console.error('[WhatsAppBusiness] ✗ WHATSAPP_APP_SECRET not configured in production');
+              logger.error('[WhatsAppBusiness] ✗ WHATSAPP_APP_SECRET not configured in production');
               return res.status(403).send('Forbidden');
             } else {
-              console.warn('[WhatsAppBusiness] Warning: WHATSAPP_APP_SECRET not set, skipping signature verification');
+              logger.warn('[WhatsAppBusiness] Warning: WHATSAPP_APP_SECRET not set, skipping signature verification');
             }
           }
         }
@@ -1267,13 +1254,13 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         // Example body fields seen: id, whatsappMessageId, conversationId, text, senderName, senderPhone
         if (body && (body.whatsappMessageId || body.id) && (body.text || body.type)) {
           try {
-            console.log('[WhatsAppBusiness] Detected WATI payload format - mapping to internal message format');
+            logger.info('[WhatsAppBusiness] Detected WATI payload format - mapping to internal message format');
             const from = body.waId || body.senderPhone || body.senderPhoneNumber || body.from || body.senderId || body.sender || (body.messageContact && (body.messageContact.waId || body.messageContact.phone)) || null;
 
             // Jika tidak ada nomor pengirim yang jelas, kemungkinan ini
             // adalah event sistem / pesan keluar milik bot sendiri.
             if (!from) {
-              console.log('[WhatsAppBusiness] WATI event tanpa sender - diabaikan');
+              logger.debug('[WhatsAppBusiness] WATI event tanpa sender - diabaikan');
               return;
             }
 
@@ -1283,7 +1270,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
             const botNumber = (process.env.WHATSAPP_BOT_NUMBER || '').replace(/\D/g, '');
             const fromNormalized = String(from).replace(/\D/g, '');
             if (botNumber && fromNormalized === botNumber) {
-              console.log('[WhatsAppBusiness] WATI event dari nomor bot sendiri - diabaikan');
+              logger.debug('[WhatsAppBusiness] WATI event dari nomor bot sendiri - diabaikan');
               return;
             }
             const text = typeof body.text === 'string' ? body.text : (body.messageText || body.text?.body || '');
@@ -1304,12 +1291,12 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
             this.handleIncomingMessages({ messages, contacts });
             return;
           } catch (e) {
-            console.error('[WhatsAppBusiness] Error mapping WATI payload:', e.message);
+            logger.error({ err: e && e.message ? e.message : String(e) }, '[WhatsAppBusiness] Error mapping WATI payload');
             return;
           }
         }
 
-        console.log('[WhatsAppBusiness] Webhook: Not a WhatsApp event');
+        logger.debug('[WhatsAppBusiness] Webhook: Not a WhatsApp event');
 
         const entries = body.entry || [];
         
@@ -1330,7 +1317,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         });
 
       } catch (err) {
-        console.error('[WhatsAppBusiness] Webhook Error:', err.message);
+        logger.error({ err: err && err.message ? err.message : String(err) }, '[WhatsAppBusiness] Webhook Error');
         // Jangan throw - just log. Meta akan retry jika dapat error.
       }
     });
@@ -1346,7 +1333,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
     messages.forEach((msg, idx) => {
       // Anti-looping: jika messageId sudah pernah diproses, abaikan
       if (msg.id && this.seenMessageIds.has(msg.id)) {
-        console.log('[WhatsAppBusiness] Duplicate messageId diterima, diabaikan:', msg.id);
+        logger.debug({ messageId: msg.id }, '[WhatsAppBusiness] Duplicate messageId diterima, diabaikan');
         return;
       }
       if (msg.id) {
@@ -1361,7 +1348,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       const contact = contacts[idx]?.profile?.name || from;
       const timestamp = parseInt(msg.timestamp) * 1000; // Convert to ms
 
-      console.log(`[WhatsAppBusiness] Incoming message from ${maskChatId(from)} type=${msg.type}`);
+      logger.info({ chatId: maskChatId(from), type: msg.type }, '[WhatsAppBusiness] Incoming message');
 
       // Handle TEXT messages
       if (msg.type === 'text') {
@@ -1371,12 +1358,12 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         // pesan TEXT yang sama dari chatId yang sama, abaikan duplikat.
         const prev = this.lastIncomingByChat.get(from);
         if (prev && prev.text === text && Math.abs(timestamp - prev.ts) < 5000) {
-          console.log('[WhatsAppBusiness] Duplicate text dalam window 5s, diabaikan:', { from: maskChatId(from), len: String(text || '').length });
+          logger.debug({ from: maskChatId(from), len: String(text || '').length }, '[WhatsAppBusiness] Duplicate text dalam window 5s, diabaikan');
           return;
         }
         this.lastIncomingByChat.set(from, { text, ts: timestamp });
 
-        console.log(`[WhatsAppBusiness] Text: ${safeTextForLog(text, 160)}`);
+        logger.info({ chatId: maskChatId(from), text: safeTextForLog(text, 160) }, '[WhatsAppBusiness] Text received');
         this.emit('message', { 
           chatId: from, 
           text, 
@@ -1390,7 +1377,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
       // Handle BUTTON replies
       if (msg.type === 'button') {
         const text = msg.button.text;
-        console.log(`[WhatsAppBusiness] Button reply: ${safeTextForLog(text, 160)}`);
+        logger.info({ chatId: maskChatId(from), text: safeTextForLog(text, 160) }, '[WhatsAppBusiness] Button reply received');
         this.emit('message', { 
           chatId: from, 
           text, 
@@ -1406,7 +1393,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
         const reply = msg.interactive.list_reply || msg.interactive.button_reply;
         if (reply) {
           const text = reply.title || reply.id;
-          console.log(`[WhatsAppBusiness] Interactive reply: ${safeTextForLog(text, 160)}`);
+          logger.info({ chatId: maskChatId(from), text: safeTextForLog(text, 160) }, '[WhatsAppBusiness] Interactive reply received');
           this.emit('message', { 
             chatId: from, 
             text, 
@@ -1420,7 +1407,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
 
       // Handle MEDIA (image, video, audio, document)
       if (['image', 'video', 'audio', 'document'].includes(msg.type)) {
-        console.log(`[WhatsAppBusiness] Media received: ${msg.type}`);
+        logger.info({ chatId: maskChatId(from), mediaType: msg.type }, '[WhatsAppBusiness] Media received');
         this.emit('message', { 
           chatId: from, 
           text: `[${msg.type.toUpperCase()}]`, 
@@ -1441,7 +1428,7 @@ class WhatsAppBusinessProvider extends WhatsAppProvider {
     const statuses = value.statuses || [];
 
     statuses.forEach(status => {
-      console.log(`[WhatsAppBusiness] Status: ${status.status} for message ${status.id} (recipient: ${maskChatId(status.recipient_id)})`);
+      logger.info({ status: status.status, messageId: status.id, chatId: maskChatId(status.recipient_id) }, '[WhatsAppBusiness] Status update received');
       
       this.emit('status', {
         messageId: status.id,

@@ -955,27 +955,44 @@ class FileParser {
 
       let content = '';
 
-      // Loop through all sheets
+      // Loop through all sheets and produce structured rows using sheet_to_json
       workbook.SheetNames.slice(0, maxSheets).forEach(sheetName => {
         content += `\n[Sheet: ${sheetName}]\n`;
         const worksheet = workbook.Sheets[sheetName];
-        
-        // Convert to CSV format untuk mudah dibaca
-        const csv = XLSX.utils.sheet_to_csv(worksheet);
-        
-        // Format CSV menjadi readable text
-        const lines = csv.split('\n').filter(l => l.trim());
-        lines.forEach(line => {
-          const parts = line.split(',').map(p => p.trim()).filter(p => p);
-          if (parts.length > 0) {
-            content += parts.join(' | ') + '\n';
-          }
-        });
-        content += '\n';
 
-        if (content.length > maxOutputChars) {
-          content = content.slice(0, maxOutputChars) + '... [truncated]';
+        // Convert sheet to JSON rows preserving empty cells (defval: '')
+        const rows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+        if (rows && rows.length) {
+          // If first row looks like headers, use them; otherwise produce positional columns
+          const headerRow = rows[0].map(h => String(h || '').trim());
+          const hasHeaders = headerRow.some(h => /prodi|program|penjelasan|yang dipelajari|cocok untuk|peluang kerja|hobi/i.test(h));
+
+          for (let r = 1; r < rows.length; r += 1) {
+            const row = rows[r] || [];
+            if (row.every(cell => String(cell || '').trim() === '')) continue;
+
+            if (hasHeaders) {
+              // Map header -> value for clearer chunks
+              const pairs = [];
+              for (let c = 0; c < headerRow.length; c += 1) {
+                const key = headerRow[c] || `col${c + 1}`;
+                const val = typeof row[c] !== 'undefined' ? String(row[c]).trim() : '';
+                if (val) pairs.push(`${key} : ${val}`);
+              }
+              if (pairs.length) content += pairs.join(' | ') + '\n';
+            } else {
+              // Fallback: join all non-empty cells with pipe
+              const parts = row.map(cell => String(cell || '').trim()).filter(p => p);
+              if (parts.length) content += parts.join(' | ') + '\n';
+            }
+            if (content.length > maxOutputChars) {
+              content = content.slice(0, maxOutputChars) + '... [truncated]';
+              break;
+            }
+          }
         }
+
+        content += '\n';
       });
 
       if (workbook.SheetNames.length > maxSheets) {

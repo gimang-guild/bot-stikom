@@ -1,6 +1,31 @@
 const { parseFeeStructure } = require('../src/engine/ragEngine');
 
 describe('registrationDiscount regression test', () => {
+  test('prefers explicit discount line over larger generic registration amount for wave 1A', () => {
+    const genericChunk = {
+      id: 'generic-reg-1',
+      chunk: 'Rp. 2.000.000,- Jika Registrasi pada Gelombang I',
+      filename: 'rincian Biaya SI,TI dan BD Tahun Ajaran 2026-2027.pdf',
+      trainingId: 'training-1',
+      updatedAt: new Date().toISOString(),
+      embedding: Array(64).fill(0)
+    };
+
+    const discountChunk = {
+      id: 'discount-reg-1',
+      chunk: 'Potongan Biaya Pendaftaran:\nRp. 250.000,- Jika Mendaftar pada Gelombang I',
+      filename: 'rincian Biaya SI,TI dan BD Tahun Ajaran 2026-2027.pdf',
+      trainingId: 'training-1',
+      updatedAt: new Date().toISOString(),
+      embedding: Array(64).fill(0)
+    };
+
+    const feeStruct = parseFeeStructure([genericChunk, discountChunk], { intent: 'COST', program: 'SI', wave: '1A', waveGroup: '1' });
+    expect(feeStruct).toBeTruthy();
+    expect(feeStruct.registrationDiscount).toBe('Rp 250.000');
+    expect(feeStruct.fieldSources.registrationDiscount.id).toContain('discount-reg-1');
+  });
+
   test('explicit schedule chunk wins over DPP chunk for registrationDiscount', () => {
     const chunkA = {
       id: '9fb44de0-a82a-44ba-bd55-086c72243698',

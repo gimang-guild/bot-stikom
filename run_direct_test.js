@@ -120,8 +120,8 @@ console.log('══════════════════════�
         continue;
       }
 
-      // Call the handler (it's async)
-      const promise = handler.handle(req, res);
+      // Call the handler (it's async). Provide a no-op next() so Express middleware works.
+      const promise = handler.handle(req, res, () => {});
       
       if (promise && typeof promise.then === 'function') {
         await promise;

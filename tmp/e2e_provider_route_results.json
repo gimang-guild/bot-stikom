@@ -1,0 +1,86 @@
+[
+  {
+    "chatId": "e2e-01",
+    "query": "Apa itu Teknologi Informasi?",
+    "status": 200,
+    "responseBody": {
+      "ok": true,
+      "source": "program_info_short_answer_rag",
+      "program": "Teknologi Informasi",
+      "ragUsed": true
+    },
+    "sentMessages": [
+      "Teknologi Informasi adalah bidang yang berkaitan dengan penggunaan teknologi untuk mengelola dan memproses informasi.\n\n- Fokus utama: mencakup pengembangan, implementasi, dan pemeliharaan sistem informasi serta infrastruktur teknologi.\n- Aktivitas terkait: mencakup berbagai hobi dan aktivitas seperti cybersecurity, jaringan komputer, pengolahan data, dan desain UI/UX.\n\nApa aspek tertentu dari Teknologi Informasi yang ingin kamu ketahui lebih lanjut?\nMau saya jelaskan prospek kerja atau kurikulum program studi ini?",
+      "Saya asisten virtual ITB STIKOM Bali. Saya bisa bantu informasi seputar pendaftaran, biaya, jadwal, program studi, dan fasilitas kampus."
+    ],
+    "lastMessage": "Teknologi Informasi adalah bidang yang berkaitan dengan penggunaan teknologi untuk mengelola dan memproses informasi.\n\n- Fokus utama: mencakup pengembangan, implementasi, dan pemeliharaan sistem informasi serta infrastruktur teknologi.\n- Aktivitas terkait: mencakup berbagai hobi dan aktivitas seperti cybersecurity, jaringan komputer, pengolahan data, dan desain UI/UX.\n\nApa aspek tertentu dari Teknologi Informasi yang ingin kamu ketahui lebih lanjut?\nMau saya jelaskan prospek kerja atau kurikulum program studi ini?"
+  },
+  {
+    "chatId": "e2e-02",
+    "query": "Apa itu Sistem Informasi?",
+    "status": 200,
+    "responseBody": {
+      "ok": true,
+      "source": "program_info_short_answer_rag",
+      "program": "Sistem Informasi",
+      "ragUsed": true
+    },
+    "sentMessages": [
+      "Program Studi Sistem Informasi menghasilkan lulusan yang memiliki kompetensi dalam merancang, mengembangkan, dan mengimplementasikan sistem informasi, termasuk Government dan Enterprise Systems. Lulusan juga dilatih dalam desain grafis berbasis multimedia dan pengembangan potensi kewirausahaan di bidang sistem informasi.\n\n- Yang Dipelajari: Analisis sistem, database, business intelligence, manajemen proyek IT, sistem enterprise, digital business.\n- Profil Lulusan: Perekayasa Sistem Informasi, Perekayasa Sistem Informasi Multimedia, Desainer Grafis, Animator, Peneliti Sistem Informasi.\n\nApa saja peluang kerja yang tersedia bagi lulusan Sistem Informasi?"
+    ],
+    "lastMessage": "Program Studi Sistem Informasi menghasilkan lulusan yang memiliki kompetensi dalam merancang, mengembangkan, dan mengimplementasikan sistem informasi, termasuk Government dan Enterprise Systems. Lulusan juga dilatih dalam desain grafis berbasis multimedia dan pengembangan potensi kewirausahaan di bidang sistem informasi.\n\n- Yang Dipelajari: Analisis sistem, database, business intelligence, manajemen proyek IT, sistem enterprise, digital business.\n- Profil Lulusan: Perekayasa Sistem Informasi, Perekayasa Sistem Informasi Multimedia, Desainer Grafis, Animator, Peneliti Sistem Informasi.\n\nApa saja peluang kerja yang tersedia bagi lulusan Sistem Informasi?"
+  },
+  {
+    "chatId": "e2e-03",
+    "query": "Prospek kerja Teknologi Informasi",
+    "status": 200,
+    "responseBody": {
+      "ok": true,
+      "ragUsed": true
+    },
+    "sentMessages": [
+      "Prospek kerja di bidang Teknologi Informasi sangat menjanjikan.\n\n- Permintaan tinggi: Banyak perusahaan mencari profesional TI untuk mengelola sistem, keamanan siber, dan pengembangan perangkat lunak.\n- Beragam karir: Lulusan dapat bekerja di berbagai posisi seperti pengembang perangkat lunak, analis data, spesialis keamanan siber, dan manajer proyek TI.\n\nApa bidang spesifik dalam Teknologi Informasi yang kamu minati?\nMau saya jelaskan prospek kerja atau kurikulum program studi ini?"
+    ],
+    "lastMessage": "Prospek kerja di bidang Teknologi Informasi sangat menjanjikan.\n\n- Permintaan tinggi: Banyak perusahaan mencari profesional TI untuk mengelola sistem, keamanan siber, dan pengembangan perangkat lunak.\n- Beragam karir: Lulusan dapat bekerja di berbagai posisi seperti pengembang perangkat lunak, analis data, spesialis keamanan siber, dan manajer proyek TI.\n\nApa bidang spesifik dalam Teknologi Informasi yang kamu minati?\nMau saya jelaskan prospek kerja atau kurikulum program studi ini?"
+  },
+  {
+    "chatId": "e2e-04",
+    "query": "Prospek kerja Sistem Informasi",
+    "status": 200,
+    "responseBody": {
+      "ok": true,
+      "ragUsed": true
+    },
+    "sentMessages": [
+      "Lulusan Program Studi Sistem Informasi memiliki berbagai peluang kerja yang menjanjikan.\n\n- Peluang kerja: Business Analyst, System Analyst, Perekayasa Sistem Informasi, Perekayasa Sistem Informasi Multimedia, Desainer Grafis, Animator, serta Peneliti Sistem Informasi.\n- Keterampilan yang dibutuhkan: Analisis sistem, database, business intelligence, manajemen proyek IT, dan digital business.\n\nApa ada posisi tertentu yang kamu minati dalam bidang Sistem Informasi?"
+    ],
+    "lastMessage": "Lulusan Program Studi Sistem Informasi memiliki berbagai peluang kerja yang menjanjikan.\n\n- Peluang kerja: Business Analyst, System Analyst, Perekayasa Sistem Informasi, Perekayasa Sistem Informasi Multimedia, Desainer Grafis, Animator, serta Peneliti Sistem Informasi.\n- Keterampilan yang dibutuhkan: Analisis sistem, database, business intelligence, manajemen proyek IT, dan digital business.\n\nApa ada posisi tertentu yang kamu minati dalam bidang Sistem Informasi?"
+  },
+  {
+    "chatId": "e2e-05",
+    "query": "Apa perbedaan TI dan SI?",
+    "status": 200,
+    "responseBody": {
+      "ok": true,
+      "source": "rag-program-comparison"
+    },
+    "sentMessages": [
+      "Perbandingan singkat: Sistem Informasi vs Teknologi Informasi\n\n- Sistem Informasi: Jembatan antara bisnis & teknologi; analisis sistem, basis data, integrasi, dashboard. Lulusan: Business Analyst, System Analyst.\n- Teknologi Informasi: Penekanan pada pengembangan perangkat lunak, infrastruktur, keamanan, dan machine learning. Lulusan: Software Developer, Dev Ops, Data Engineer.\n\nPerbandingan cepat:\n\n- Bisnis Digital (BD) = lebih condong ke pemasaran digital, monetisasi, dan insight pasar.\n- Sistem Informasi (SI) = jembatan bisnis Γåö teknologi; cocok untuk yang suka analisis proses dan dashboard.\n- Teknologi Informasi (TI) = fokus teknis pengembangan software, infrastruktur, dan data engineering/ML.\n- Sistem Komputer (SK) = fokus hardware, embedded, dan sistem tertanam/IoT.\n\nMau perbandingan lebih mendetail (kurikulum / akreditasi / biaya / prospek kerja)? Sebutkan aspek yang mau dibandingkan atau prodi mana yang ingin dibandingkan lebih rinci.\nMau saya jelaskan lagi bagian lain?"
+    ],
+    "lastMessage": "Perbandingan singkat: Sistem Informasi vs Teknologi Informasi\n\n- Sistem Informasi: Jembatan antara bisnis & teknologi; analisis sistem, basis data, integrasi, dashboard. Lulusan: Business Analyst, System Analyst.\n- Teknologi Informasi: Penekanan pada pengembangan perangkat lunak, infrastruktur, keamanan, dan machine learning. Lulusan: Software Developer, Dev Ops, Data Engineer.\n\nPerbandingan cepat:\n\n- Bisnis Digital (BD) = lebih condong ke pemasaran digital, monetisasi, dan insight pasar.\n- Sistem Informasi (SI) = jembatan bisnis Γåö teknologi; cocok untuk yang suka analisis proses dan dashboard.\n- Teknologi Informasi (TI) = fokus teknis pengembangan software, infrastruktur, dan data engineering/ML.\n- Sistem Komputer (SK) = fokus hardware, embedded, dan sistem tertanam/IoT.\n\nMau perbandingan lebih mendetail (kurikulum / akreditasi / biaya / prospek kerja)? Sebutkan aspek yang mau dibandingkan atau prodi mana yang ingin dibandingkan lebih rinci.\nMau saya jelaskan lagi bagian lain?"
+  },
+  {
+    "chatId": "e2e-01",
+    "query": "Bagaimana prospek kerjanya?",
+    "status": 200,
+    "responseBody": {
+      "ok": true,
+      "source": "general_small_talk"
+    },
+    "sentMessages": [
+      "Teknologi Informasi adalah bidang yang berkaitan dengan penggunaan teknologi untuk mengelola dan memproses informasi.\n\n- Fokus utama: mencakup pengembangan, implementasi, dan pemeliharaan sistem informasi serta infrastruktur teknologi.\n- Aktivitas terkait: mencakup berbagai hobi dan aktivitas seperti cybersecurity, jaringan komputer, pengolahan data, dan desain UI/UX.\n\nApa aspek tertentu dari Teknologi Informasi yang ingin kamu ketahui lebih lanjut?\nMau saya jelaskan prospek kerja atau kurikulum program studi ini?",
+      "Saya asisten virtual ITB STIKOM Bali. Saya bisa bantu informasi seputar pendaftaran, biaya, jadwal, program studi, dan fasilitas kampus."
+    ],
+    "lastMessage": "Saya asisten virtual ITB STIKOM Bali. Saya bisa bantu informasi seputar pendaftaran, biaya, jadwal, program studi, dan fasilitas kampus."
+  }
+]

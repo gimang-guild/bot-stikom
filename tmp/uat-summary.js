@@ -38,6 +38,16 @@ const summary = data.results.map(r => {
   const routedIntent = detailed ? extractJson(detailed.slice(detailed.indexOf('{')))?.routedIntent : null;
   const humanizerIntent = humanizer ? extractJson(humanizer.slice(humanizer.indexOf('{')))?.intent : null;
   const finalIntent = final ? extractJson(final.slice(final.indexOf('{')))?.finalIntent : null;
+  const debugEvents = Array.isArray(r.debugEvents) ? r.debugEvents : [];
+  const debugEventCounts = debugEvents.reduce((acc, ev) => {
+    const route = String(ev.route || 'unknown');
+    const source = String(ev.source || 'unknown');
+    acc.byRoute[route] = (acc.byRoute[route] || 0) + 1;
+    acc.bySource[source] = (acc.bySource[source] || 0) + 1;
+    acc.total += 1;
+    return acc;
+  }, { total: 0, byRoute: {}, bySource: {} });
+
   return {
     query: r.query,
     incomingIntent,
@@ -48,7 +58,10 @@ const summary = data.results.map(r => {
     rawRAG: rawRag.replace(/\r?\n/g, '\\n').slice(0, 350),
     finalMessage: finalFull.replace(/\r?\n/g, '\\n').slice(0, 450),
     status: r.status,
-    body: r.body
+    body: r.body,
+    debugEventCount: debugEventCounts.total,
+    debugEventRoutes: debugEventCounts.byRoute,
+    debugEventSources: debugEventCounts.bySource
   };
 });
 fs.writeFileSync(path.resolve(__dirname, 'uat-summary.json'), JSON.stringify(summary, null, 2), 'utf8');

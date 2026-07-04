@@ -2,20 +2,79 @@
 // Responsible for wrapping raw answers into the unified WA personality
 // without changing deterministic numeric content when requested.
 
+const fs = require('fs');
+const path = require('path');
+function traceWhatsapp(tag, data) {
+  try {
+    const outDir = path.join(__dirname, '..', '..', 'tmp');
+    if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+    const p = path.join(outDir, 'final_wa_outputs.log');
+    fs.appendFileSync(p, JSON.stringify({ ts: new Date().toISOString(), tag, data }) + '\n');
+  } catch (e) {}
+}
+
+function isAmbiguousProgramList(text) {
+  // Detect if text contains multiple program abbreviations/names separated by comma, /, -, or 'dan'
+  // Examples: "SI, TI dan BD", "SI/TI/BD", "SI - TI - BD", "SI dan TI"
+  const abbrevPattern = /\b(si|ti|bd|sk|mi)\b/gi;
+  const fullNamePattern = /\b(sistem informasi|teknologi informasi|bisnis digital|sistem komputer|manajemen informatika)\b/gi;
+  const separatorPattern = /\s*(?:,|\s+dan\s+|\s*\/\s*|\s*-\s*)\s*/i;
+  
+  // Count all program mentions (both abbrev and full name)
+  const abbrevMatches = (text.match(abbrevPattern) || []).length;
+  const fullNameMatches = (text.match(fullNamePattern) || []).length;
+  const totalMentions = abbrevMatches + fullNameMatches;
+  
+  // If text contains multiple program references with separators, it's a list
+  if (totalMentions > 1 && separatorPattern.test(text)) {
+    return true;
+  }
+  
+  return false;
+}
+
 function mapProgramAlias(question) {
   if (!question) return null;
   const q = String(question).toLowerCase();
-  if (/\b(si|sistem informasi)\b/.test(q)) return 'Sistem Informasi';
-  if (/\b(ti|teknologi informasi)\b/.test(q)) return 'Teknologi Informasi';
-  if (/\b(bd|bisnis digital)\b/.test(q)) return 'Bisnis Digital';
-  if (/\b(sk|sistem komputer)\b/.test(q)) return 'Sistem Komputer';
-  if (/\b(mi|manajemen informatika)\b/.test(q)) return 'Manajemen Informatika';
-  return null;
+  
+  // Check if this looks like a list of programs (ambiguous context)
+  if (isAmbiguousProgramList(q)) {
+    console.log('[TRACE_MAP_PROGRAM_ALIAS]', { inputText: question, normalizedQuery: q, matchedPattern: 'AMBIGUOUS_LIST', alias: null, reason: 'multiple programs detected' });
+    return null;
+  }
+  
+  let alias = null;
+  let matchedPattern = null;
+
+  if (/\b(si|sistem informasi)\b/.test(q)) {
+    alias = 'Sistem Informasi';
+    matchedPattern = '\\b(si|sistem informasi)\\b';
+  } else if (/\b(ti|teknologi informasi)\b/.test(q)) {
+    alias = 'Teknologi Informasi';
+    matchedPattern = '\\b(ti|teknologi informasi)\\b';
+  } else if (/\b(bd|bisnis digital)\b/.test(q)) {
+    alias = 'Bisnis Digital';
+    matchedPattern = '\\b(bd|bisnis digital)\\b';
+  } else if (/\b(sk|sistem komputer)\b/.test(q)) {
+    alias = 'Sistem Komputer';
+    matchedPattern = '\\b(sk|sistem komputer)\\b';
+  } else if (/\b(mi|manajemen informatika)\b/.test(q)) {
+    alias = 'Manajemen Informatika';
+    matchedPattern = '\\b(mi|manajemen informatika)\\b';
+  }
+
+  console.log('[TRACE_MAP_PROGRAM_ALIAS]', { inputText: question, normalizedQuery: q, matchedPattern, alias });
+  return alias;
 }
 
 function mapProviderIntentToFormatter(intent) {
   if (!intent) return null;
   const normalized = String(intent || '').trim().toUpperCase();
+  const lowered = String(intent || '').trim().toLowerCase();
+  if (lowered === 'rag-greeting') return 'greeting';
+  if (lowered === 'rag-pmb-info') return 'pmb';
+  if (lowered === 'rag-program-profile') return 'program_definition';
+  if (lowered === 'rag-fee-structured') return 'biaya';
   switch (normalized) {
     case 'COST': return 'biaya';
     case 'SCHOLARSHIP': return 'beasiswa';
@@ -71,15 +130,29 @@ function inferQuestionTopic(userQuery, mainAnswer) {
   const program = mapProgramAlias(userQuery) || extractProgramFromText(mainAnswer);
   if (program) return `Program Studi ${program}`;
 
-  const normalized = String(userQuery || '').trim().toLowerCase();
-  if (/(biaya|dpp|ukt|cicilan|cicil|fee|financial)/i.test(normalized)) return 'Biaya kuliah';
-  if (/(akreditasi|ban-pt|sk akreditasi)/i.test(normalized)) return 'Akreditasi';
-  if (/(kurikulum|mata kuliah|materi|dipelajari|silabus|perkuliahan)/i.test(normalized)) return 'Kurikulum dan mata kuliah';
-  if (/(prospek kerja|karir|pekerjaan|job prospects|lulusan bekerja|lowongan)/i.test(normalized)) return 'Prospek kerja';
-  if (/(beasiswa|scholarship|grant|bantuan pendidikan)/i.test(normalized)) return 'Beasiswa';
-  if (/(jadwal|deadline|tanggal|gelombang|pendaftaran|daftar)/i.test(normalized)) return 'Pendaftaran';
-  if (/(lokasi|alamat|denpasar|kampus|berlokasi|cabang)/i.test(normalized)) return 'Lokasi kampus';
-  if (/(bedanya|perbedaan|versus|vs|dibandingkan)/i.test(normalized)) return 'Perbandingan program studi';
+  const normalizedQuery = String(userQuery || '').trim().toLowerCase();
+  const normalizedAnswer = String(mainAnswer || '').trim().toLowerCase();
+  const queryIntent = detectIntentFromQuery(userQuery);
+  const answerIntent = detectIntentFromAnswerFromText(mainAnswer);
+
+  if (queryIntent === 'lokasi' || answerIntent === 'lokasi' ||
+      /\b(lokasi|alamat|berlokasi|kampus|denpasar|cabang|di\s+mana|dimana)\b/i.test(normalizedQuery) ||
+      /\b(lokasi|alamat|berlokasi|kampus|denpasar|cabang)\b/i.test(normalizedAnswer)) {
+    return 'Lokasi kampus';
+  }
+
+  if (queryIntent === 'biaya' || answerIntent === 'biaya' ||
+      /\b(biaya|dpp|ukt|cicilan|cicil|fee|harga|pendaftaran|total biaya|biaya kuliah)\b/i.test(normalizedQuery) ||
+      /\b(biaya|dpp|ukt|cicilan|cicil|fee|harga|pendaftaran|total biaya|biaya kuliah)\b/i.test(normalizedAnswer)) {
+    return 'Biaya kuliah';
+  }
+
+  if (/(akreditasi|ban-pt|sk akreditasi)/i.test(normalizedQuery)) return 'Akreditasi';
+  if (/(kurikulum|mata kuliah|materi|dipelajari|silabus|perkuliahan)/i.test(normalizedQuery)) return 'Kurikulum dan mata kuliah';
+  if (/(prospek kerja|karir|pekerjaan|job prospects|lulusan bekerja|lowongan)/i.test(normalizedQuery)) return 'Prospek kerja';
+  if (/(beasiswa|scholarship|grant|bantuan pendidikan)/i.test(normalizedQuery)) return 'Beasiswa';
+  if (/(jadwal|deadline|tanggal|gelombang|pendaftaran|daftar)/i.test(normalizedQuery)) return 'Pendaftaran';
+  if (/(bedanya|perbedaan|versus|vs|dibandingkan)/i.test(normalizedQuery)) return 'Perbandingan program studi';
 
   const fallback = String(userQuery || '').split(/[?.!]/)[0].trim();
   return fallback ? fallback : 'Topik pertanyaan';
@@ -413,11 +486,20 @@ function extractTrailingFollowUpQuestions(text) {
 
 function extractProgramFromText(text) {
   if (!text) return null;
+  console.log('[TRACE_EXTRACT_PROGRAM_INPUT]', { inputText: text });
+
   const byAlias = mapProgramAlias(text);
-  if (byAlias) return byAlias;
-  const m = String(text).match(/Program Studi\s+([A-Za-z0-9\s]+)/i);
-  if (m && m[1]) return m[1].trim();
-  return null;
+  // Match "Program Studi <program-name>" — stop at punctuation, common conjunctions, or line break
+  const regexMatch = String(text).match(/Program Studi\s+([A-Za-z\s]+?)(?:\s+(?:memiliki|menawarkan|adalah|dengan|dan|atau|,|\.|\n|$))/i);
+  const regexProgram = (regexMatch && regexMatch[1]) ? String(regexMatch[1]).trim() : null;
+
+  console.log('[TRACE_PROGRAM_ALIAS_IN_EXTRACT]', { inputText: text, byAlias, regexProgram });
+  console.log('[TRACE_PROGRAM_REGEX_MATCH]', { inputText: text, regexProgram });
+
+  // Prioritize explicit regex "Program Studi ..." over alias
+  const result = regexProgram || byAlias || null;
+  console.log('[TRACE_EXTRACT_PROGRAM_RESULT]', { result });
+  return result;
 }
 
 function splitAnswerAndSuggestions(rawText) {
@@ -636,12 +718,15 @@ function detectIntentFromQuery(userQuery) {
 
   if (/\b(coding|programmer|programming|software engineer|software developer|data analyst|data scientist|cyber security|cybersecurity|ui\/ux|ui ux|ux designer|ai engineer|artificial intelligence|machine learning)\b/i.test(q)) {
     if (/\b(jurusan|prodi|program studi|cocok|yang tepat|apa|terbaik|lebih cocok|sesuai|pilihan|direkomendasikan|jadi)\b/.test(q)) {
+      try { traceWhatsapp('detectIntentFromQuery', { query: userQuery, detected: 'program_studi' }); } catch (e) {}
       return 'program_studi';
     }
+    try { traceWhatsapp('detectIntentFromQuery', { query: userQuery, detected: 'prospek_kerja' }); } catch (e) {}
     return 'prospek_kerja';
   }
 
   if (/\b(biaya|cicilan|dpp|ukt|fee|bayar|harga|rp|rupiah|spp)\b/.test(q) && /\b(prodi|program studi|jurusan)\b/.test(q)) {
+    try { traceWhatsapp('detectIntentFromQuery', { query: userQuery, detected: 'biaya' }); } catch (e) {}
     return 'biaya';
   }
 
@@ -660,17 +745,28 @@ function detectIntentFromQuery(userQuery) {
   ];
 
   for (const item of semanticPatterns) {
-    if (item.regex.test(q)) return item.intent;
+    if (item.regex.test(q)) {
+      try { traceWhatsapp('detectIntentFromQuery', { query: userQuery, detected: item.intent }); } catch (e) {}
+      return item.intent;
+    }
   }
 
+  try { traceWhatsapp('detectIntentFromQuery', { query: userQuery, detected: 'general' }); } catch (e) {}
   return 'general';
 }
 
 function detectIntentFromAnswer(mainAnswer, userQuery) {
+  // Prefer strong signals in the answer (especially 'biaya') before trusting the query intent.
+  const answerIntent = detectIntentFromAnswerFromText(mainAnswer);
+  if (answerIntent === 'biaya') {
+    try { traceWhatsapp('detectIntentFromAnswer', { mainAnswer, userQuery, chosen: 'biaya', reason: 'answer indicates fee' }); } catch (e) {}
+    return 'biaya';
+  }
+
   const queryIntent = detectIntentFromQuery(userQuery);
   if (queryIntent !== 'general') return queryIntent;
 
-  return detectIntentFromAnswerFromText(mainAnswer);
+  return answerIntent;
 }
 
 function detectIntentFromAnswerFromText(mainAnswer) {
@@ -680,16 +776,18 @@ function detectIntentFromAnswerFromText(mainAnswer) {
   const feeKeywords = /\b(?:rincian biaya|biaya awal masuk|biaya masuk|dana pendidikan(?: pokok)?|total biaya|biaya pendidikan|biaya semester|biaya pendaftaran|biaya kuliah|dpp|ukt|cicilan|fee|bayar|harga|pendaftaran)\b/i;
 
   if (feeMarker.test(answer) || feeKeywords.test(normalized)) return 'biaya';
-  if (/\b(bedanya|perbedaan|versus|vs|beda antara|dibanding|dibandingkan|lebih baik|mana (?:yang )?lebih baik|lebih cocok|lebih unggul|Perbandingan cepat|Perbandingan singkat)\b/i.test(answer)) return 'perbandingan_prodi';
-  if (/\b(akreditasi|ban-pt|sk akreditasi|terakreditasi)\b/.test(normalized)) return 'akreditasi';
-  if (/\b(jadwal|gelombang|deadline|tanggal|dibuka|tutup|januari|mei|september|februari|maret|april|juni|juli|agustus|oktober|november|desember)\b/.test(normalized)) return 'jadwal_pendaftaran';
-  if (/\b(cara daftar|langkah pendaftaran|prosedur pendaftaran|persyaratan pendaftaran|dokumen|formulir|ijazah|ktp|status pendaftaran|portal akademik)\b/.test(normalized)) return 'pendaftaran';
-  if (/\b(prospek kerja|karir|pekerjaan|lowongan|bekerja sebagai|job prospects|lulusan bekerja)\b/.test(normalized)) return 'prospek_kerja';
-  if (/\b(beasiswa|scholarship|grant|bantuan pendidikan|beasiswa prestasi|beasiswa kurang mampu)\b/.test(normalized)) return 'beasiswa';
-  if (/\b(lokasi|alamat|denpasar|berlokasi|letak|cabang|kampus)\b/.test(normalized)) return 'lokasi';
-  if (/\b(bedanya|perbedaan|versus|beda antara|dibanding|dibandingkan)\b/.test(normalized) || /\bvs\b(?!\s+code\b)/.test(normalized)) return 'perbandingan_prodi';
-  if (/\b(belajar|mata kuliah|kurikulum|dipelajari|pembelajaran akademik)\b/.test(normalized) && /\b(program|studi|kursus|ti|si|dkv|hukum|psikologi|sistem informasi|teknologi informasi)\b/.test(normalized)) return 'program_studi';
+  if (feeMarker.test(answer) || feeKeywords.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'biaya' }); } catch (e) {} return 'biaya'; }
+  if (/\b(bedanya|perbedaan|versus|vs|beda antara|dibanding|dibandingkan|lebih baik|mana (?:yang )?lebih baik|lebih cocok|lebih unggul|Perbandingan cepat|Perbandingan singkat)\b/i.test(answer)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'perbandingan_prodi' }); } catch (e) {} return 'perbandingan_prodi'; }
+  if (/\b(akreditasi|ban-pt|sk akreditasi|terakreditasi)\b/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'akreditasi' }); } catch (e) {} return 'akreditasi'; }
+  if (/\b(jadwal|gelombang|deadline|tanggal|dibuka|tutup|januari|mei|september|februari|maret|april|juni|juli|agustus|oktober|november|desember)\b/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'jadwal_pendaftaran' }); } catch (e) {} return 'jadwal_pendaftaran'; }
+  if (/\b(cara daftar|langkah pendaftaran|prosedur pendaftaran|persyaratan pendaftaran|dokumen|formulir|ijazah|ktp|status pendaftaran|portal akademik)\b/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'pendaftaran' }); } catch (e) {} return 'pendaftaran'; }
+  if (/\b(prospek kerja|karir|pekerjaan|lowongan|bekerja sebagai|job prospects|lulusan bekerja)\b/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'prospek_kerja' }); } catch (e) {} return 'prospek_kerja'; }
+  if (/\b(beasiswa|scholarship|grant|bantuan pendidikan|beasiswa prestasi|beasiswa kurang mampu)\b/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'beasiswa' }); } catch (e) {} return 'beasiswa'; }
+  if (/\b(lokasi|alamat|denpasar|berlokasi|letak|cabang|kampus)\b/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'lokasi' }); } catch (e) {} return 'lokasi'; }
+  if (/\b(bedanya|perbedaan|versus|beda antara|dibanding|dibandingkan)\b/.test(normalized) || /\bvs\b(?!\s+code\b)/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'perbandingan_prodi' }); } catch (e) {} return 'perbandingan_prodi'; }
+  if (/\b(belajar|mata kuliah|kurikulum|dipelajari|pembelajaran akademik)\b/.test(normalized) && /\b(program|studi|kursus|ti|si|dkv|hukum|psikologi|sistem informasi|teknologi informasi)\b/.test(normalized)) { try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'program_studi' }); } catch (e) {} return 'program_studi'; }
 
+  try { traceWhatsapp('detectIntentFromAnswerFromText', { answer: mainAnswer, detected: 'general' }); } catch (e) {}
   return 'general';
 }
 
@@ -863,7 +961,29 @@ function buildHumanizedWhatsappReply({
   intent = null,
   context = {}
 } = {}) {
+  console.log('[RAW_RAG_ANSWER]', { rawAnswer: String(mainAnswer || '') });
   const normalizedAnswer = normalizeWhatsappReply(String(mainAnswer || ''));
+  const rawIntent = intent ? String(intent || '').trim().toLowerCase() : '';
+  const rawRagSource = context && (context.ragSource || context.source)
+    ? String(context.ragSource || context.source || '').trim().toLowerCase()
+    : '';
+  const deterministicSource = rawRagSource || rawIntent;
+  const isDeterministicGreeting = deterministicSource === 'rag-greeting' || isGreetingQuestion(userQuery);
+  const isDeterministicPmbInfo = deterministicSource === 'rag-pmb-info';
+  const isDeterministicProgramProfile = deterministicSource === 'rag-program-profile';
+  const isDeterministicFee = deterministicSource === 'rag-fee-structured' || /^\s*Program Studi\s*:/i.test(normalizedAnswer);
+
+  if (isDeterministicGreeting || isDeterministicPmbInfo || isDeterministicProgramProfile || isDeterministicFee) {
+    console.log('[TRACE_HUMANIZER_PRESERVE_DETERMINISTIC]', {
+      rawIntent,
+      rawRagSource,
+      isDeterministicGreeting,
+      isDeterministicPmbInfo,
+      isDeterministicProgramProfile,
+      isDeterministicFee
+    });
+    return normalizedAnswer;
+  }
   
   // Detect or map intent
   let detectedIntent = null;
@@ -877,12 +997,44 @@ function buildHumanizedWhatsappReply({
 
   console.log('[TRACE_INTENT_HUMANIZER]', { detectedIntentBeforeCostOverride: detectedIntent });
 
-  // Strong rule: treat explicit fee/biaya queries as COST/`biaya` intent and preserve it
-  const isCostQuery = /\b(biaya|dpp|ukt|pendaftaran|biaya\s+masuk|biaya\s+kuliah|gelombang|cicilan|total\s+biaya|harga)\b/i.test(String(userQuery || '') + '\n' + String(normalizedAnswer || ''));
+  const queryIntent = detectIntentFromQuery(userQuery);
+  const explicitLocationQuery = queryIntent === 'lokasi' || /\b(lokasi|alamat|berlokasi|kampus|denpasar|cabang|di\s+mana|dimana)\b/i.test(String(userQuery || ''));
+  const answerLocationIntent = detectIntentFromAnswerFromText(normalizedAnswer) === 'lokasi';
+
+  // Strong rule: treat explicit fee/biaya queries as COST/`biaya` intent and preserve it.
+  // Avoid overriding location intent when the answer or query clearly points to campus location.
+  const costQueryPattern = /\b(biaya|dpp|ukt|pendaftaran|biaya\s+masuk|biaya\s+kuliah|cicilan|total\s+biaya|harga)\b/i;
+  const explicitCostQuery = costQueryPattern.test(String(userQuery || ''));
+  const answerCostIntent = detectIntentFromAnswerFromText(normalizedAnswer) === 'biaya';
+  const nonCostQueryIntents = ['lokasi', 'jadwal_pendaftaran', 'akreditasi', 'perbandingan_prodi', 'beasiswa', 'prospek_kerja'];
+  const isCostQuery = (
+    explicitCostQuery &&
+    !explicitLocationQuery &&
+    !answerLocationIntent &&
+    !nonCostQueryIntents.includes(queryIntent)
+  ) || (
+    !explicitCostQuery &&
+    answerCostIntent &&
+    !explicitLocationQuery &&
+    !answerLocationIntent &&
+    queryIntent === 'general'
+  );
+
   if (isCostQuery) {
-    console.log('[TRACE_COST_INTENT]', { detectedIntentBefore: detectedIntent, userQuery });
+    console.log('[TRACE_COST_INTENT]', { detectedIntentBefore: detectedIntent, userQuery, queryIntent, answerCostIntent, explicitCostQuery, explicitLocationQuery, answerLocationIntent });
     detectedIntent = 'biaya';
   }
+  console.log('[TRACE_TEMPLATE_SELECTION]', {
+    function: 'buildHumanizedWhatsappReply',
+    detectedIntent,
+    selectedTemplate: detectedIntent,
+    reason: isCostQuery ? 'cost override' : (intent ? 'provider intent provided' : 'detected from answer/query'),
+    queryIntent,
+    answerCostIntent,
+    explicitCostQuery,
+    explicitLocationQuery,
+    answerLocationIntent
+  });
   console.log('[TRACE_INTENT_FINAL]', { finalIntent: detectedIntent });
   
   // Prepare context untuk humanizer
@@ -892,6 +1044,7 @@ function buildHumanizedWhatsappReply({
   console.log('[TRACE_PROGRAM_QUERY]', { queryProgram });
   console.log('[TRACE_PROGRAM_RAG]', { answerProgram });
   console.log('[TRACE_PROGRAM_SESSION]', { sessionProgram });
+  console.log('[TRACE_PROGRAM_FINAL_VARS]', { queryProgram, answerProgram, sessionProgram });
   // Prefer the program mentioned in the RAG answer when available, otherwise
   // fall back to the user query alias, then session hint. This ensures headers
   // reflect the actual RAG-provided program when it differs from the query.
@@ -915,10 +1068,17 @@ function buildHumanizedWhatsappReply({
   // Apply virtual assistant persona rules
   humanized = applyVirtualAssistantPersona(humanized);
 
+  console.log('[TRACE_HUMANIZER_FINAL_OUTPUT]', {
+    detectedIntent,
+    programFinal,
+    preview: String(humanized || '').slice(0, 240)
+  });
+
   if (isCostQuery) {
     console.log('[TRACE_COST_FINAL_ANSWER]', { final: String(humanized || '').slice(0, 800) });
   }
   console.log('[TRACE_INTENT_FORMATTER]', { detectedIntent, program: programFinal });
+  try { traceWhatsapp('buildHumanizedWhatsappReply.final', { userQuery, detectedIntent, programFinal, snippet: String(humanized||'').slice(0,800) }); } catch (e) {}
   return normalizeWhatsappReply(humanized);
 }
 
@@ -935,6 +1095,8 @@ module.exports = {
 // Expose helpers for unit testing
 module.exports.deriveConclusionSentence = deriveConclusionSentence;
 module.exports.detectIntentFromAnswer = detectIntentFromAnswer;
+module.exports.detectIntentFromQuery = detectIntentFromQuery;
+module.exports.detectIntentFromAnswerFromText = detectIntentFromAnswerFromText;
 module.exports.buildHumanizedIntentConfirmation = buildHumanizedIntentConfirmation;
 module.exports.generateFollowUpQuestions = generateFollowUpQuestions;
 

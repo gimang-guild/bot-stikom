@@ -440,6 +440,12 @@ function formatHumanizedResponse(mainAnswer, userQuery, context = {}) {
 
   // 1. Intent confirmation (opening)
   const confirmation = buildHumanizedIntentConfirmation(intent, userQuery, context);
+  console.log('[TRACE_TEMPLATE_SELECTION]', {
+    function: 'formatHumanizedResponse',
+    detectedIntent: intent,
+    selectedTemplate: confirmation ? confirmation.slice(0, 240) : null,
+    reason: 'buildHumanizedIntentConfirmation selected opening confirmation'
+  });
   if (confirmation) {
     lines.push(confirmation);
     lines.push('');

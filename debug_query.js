@@ -1,3 +1,4 @@
+process.env.SUPPRESS_TRACE = 'true';
 const fs = require('fs');
 const path = require('path');
 const { query, getChunkEntities, isExactEntityMismatch, computeExactEntityMatchScore, isGlobalWaveDiscountChunk } = require('./src/engine/ragEngine');
@@ -21,23 +22,10 @@ const normalizeWaveGroup = (value) => {
   return numMatch ? numMatch[1] : null;
 };
 (async () => {
-  const q = 'biaya prodi si gelombang 1A?';
+  const q = 'Apa persyaratan untuk melakukan pendaftaran kuliah di STIKOM Bali?';
   const res = await query(q);
-  console.log('RESULT', res && res.answer ? res.answer.slice(0,200) : res);
-  let index = [];
-  try { index = JSON.parse(fs.readFileSync(INDEX_PATH, 'utf-8') || '[]'); } catch (e) { console.error('LOAD INDEX ERR', e.message); }
-  const entities = { intent: 'COST', program: 'SI', wave: '1A', waveGroup: '1' };
-  console.log('ENT', entities);
-  const matches = index.filter(item => {
-    const chunk = String(item.chunk || '').toLowerCase();
-    return chunk.includes('gelombang 1') || chunk.includes('gelombang 1a') || chunk.includes('potongan biaya pendaftaran') || chunk.includes('potongan dpp') || chunk.includes('diskon') || chunk.includes('biaya pendaftaran');
-  });
-  console.log('MATCHES', matches.length);
-  for (let i = 0; i < Math.min(40, matches.length); i += 1) {
-    const item = matches[i];
-    console.log('---');
-    console.log('filename:', item.filename);
-    console.log('program:', item.program, 'wave:', item.wave, 'chunkType:', item.chunkType);
-    console.log(item.chunk && item.chunk.slice(0,260));
-  }
+  console.log('\n=== RESULT ===');
+  console.log('Source:', res && res.source);
+  console.log('Answer:', res && res.answer ? res.answer.substring(0, 400) : 'null');
+  console.log('Full result:', JSON.stringify(res, null, 2).substring(0, 500));
 })();
