@@ -73,9 +73,11 @@ const dotenvResolved = resolveDotenvPath();
 const dotenvPath = dotenvResolved.dotenvPath;
 dotenv.config({
   path: dotenvPath,
-  // PM2 or shell exports can keep stale values around between restarts.
-  // In production, or when a specific env file is requested, prefer the file values.
-  override: isProductionEnv || Boolean(process.env.DOTENV_CONFIG_PATH)
+  // Only override existing process env values when a custom env file path
+  // is explicitly requested. In hosted production deployments like Railway,
+  // platform-provided environment variables should take precedence over
+  // checked-in .env files.
+  override: Boolean(process.env.DOTENV_CONFIG_PATH)
 });
 
 // Modul inti
@@ -169,6 +171,7 @@ const { BroadcastScheduler } = require('./engine/broadcastScheduler');
 // Prisma client (koneksi ke DB)
 const prisma = require('./db');
 const { disconnect: disconnectPrisma } = require('./db');
+const { resolveServerListenConfig } = require('./config/serverRuntime');
 
 // Buat instance Express dan middleware dasar
 const app = express();
@@ -649,11 +652,11 @@ app.use((err, req, res, next) => {
 });
 
 // Jalankan server
-const PORT = process.env.PORT || 4000;
-try { console.log('[SERVER_STARTING]', PORT); } catch (e) {}
-const server = app.listen(PORT, async () => {
-  try { console.log('[SERVER_LISTEN_CALLBACK_ENTER]', PORT); } catch (e) {}
-  logger.info({ port: PORT, env: process.env.NODE_ENV || 'development' }, '[Server] Listening');
+const { port: listenPort, host: listenHost } = resolveServerListenConfig(process.env);
+try { console.log('[SERVER_STARTING]', { port: listenPort, host: listenHost }); } catch (e) {}
+const server = app.listen(listenPort, listenHost, async () => {
+  try { console.log('[SERVER_LISTEN_CALLBACK_ENTER]', { port: listenPort, host: listenHost }); } catch (e) {}
+  logger.info({ port: listenPort, host: listenHost, env: process.env.NODE_ENV || 'development' }, '[Server] Listening');
 
   // Initialize Redis untuk rate limiting (optional)
   try {
@@ -676,7 +679,7 @@ server.on('error', (err) => {
   const code = err && err.code ? String(err.code) : 'UNKNOWN';
 
   if (code === 'EADDRINUSE') {
-    logger.error({ port: PORT }, '[Server] Port already in use (EADDRINUSE). Another instance may be running.');
+    logger.error({ port: listenPort, host: listenHost }, '[Server] Port already in use (EADDRINUSE). Another instance may be running.');
     logger.info('[Server] Stop the existing process or set PORT to a different value.');
     process.exit(1);
   }

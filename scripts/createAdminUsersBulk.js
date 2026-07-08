@@ -54,8 +54,8 @@ function parseArgs(argv) {
 function usageAndExit(code = 1) {
   console.log('Missing required args.');
   console.log('Required: --file');
-  console.log('Optional: --update');
-  console.log('Example: node scripts/createAdminUsersBulk.js --file scripts/adminUsers.json --update');
+  console.log('Optional: --update, --skip-existing');
+  console.log('Example: node scripts/createAdminUsersBulk.js --file scripts/adminUsers.json --skip-existing');
   process.exit(code);
 }
 
@@ -68,7 +68,7 @@ function normalizeUser(input) {
   return { username, password, role, displayName };
 }
 
-async function upsertUser(user, update) {
+async function upsertUser(user, update, skipExisting) {
   const { username, password, role, displayName } = user;
 
   if (!username || !password) {
@@ -78,12 +78,15 @@ async function upsertUser(user, update) {
     throw new Error(`Password too short for username=${username} (min 8 characters)`);
   }
 
-  const passwordHash = await bcrypt.hash(password, 10);
-
   const existing = await prisma.adminUser.findUnique({ where: { username } });
-  if (existing && !update) {
-    throw new Error(`User already exists: ${username} (re-run with --update)`);
+  if (existing && skipExisting && !update) {
+    return { action: 'skipped', username };
   }
+  if (existing && !update && !skipExisting) {
+    throw new Error(`User already exists: ${username} (re-run with --update or --skip-existing)`);
+  }
+
+  const passwordHash = await bcrypt.hash(password, 10);
 
   if (existing && update) {
     const updated = await prisma.adminUser.update({
@@ -92,6 +95,10 @@ async function upsertUser(user, update) {
       select: { id: true, username: true, role: true, displayName: true, createdAt: true, updatedAt: true },
     });
     return { action: 'updated', user: updated };
+  }
+
+  if (existing && skipExisting) {
+    return { action: 'skipped', username };
   }
 
   const created = await prisma.adminUser.create({
@@ -132,10 +139,11 @@ async function main() {
     process.exit(1);
   }
 
+  const skipExisting = !!args['skip-existing'];
   const results = [];
   for (const input of items) {
     const user = normalizeUser(input);
-    const r = await upsertUser(user, update);
+    const r = await upsertUser(user, update, skipExisting);
     results.push(r);
   }
 
