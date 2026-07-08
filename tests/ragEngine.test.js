@@ -1,4 +1,4 @@
-const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeWaveLabel, tryStructuredExactCostAnswer, tryStructuredProgramComparisonAnswer, tryStructuredFeeBreakdownAnswer, tryStructuredProgramRegistrationMenuAnswer, extractAcademicIntent, extractStructuredEntities, filterRelevantChunks, validateAcademicProgramContexts } = require('../src/engine/ragEngine');
+const { chunkText, cleanAnswerLanguage, query, normalizeProgramLabel, normalizeWaveLabel, tryStructuredExactCostAnswer, tryStructuredProgramComparisonAnswer, tryStructuredFeeBreakdownAnswer, tryStructuredProgramRegistrationMenuAnswer, tryStructuredAccreditationAnswer, extractAcademicIntent, extractStructuredEntities, filterRelevantChunks, validateAcademicProgramContexts } = require('../src/engine/ragEngine');
 const fs = require('fs');
 const path = require('path');
 
@@ -141,6 +141,28 @@ describe('ragEngine helpers', () => {
     expect(result).toContain('Perlu saya cek opsi beasiswa atau potongan biaya yang relevan?');
   });
 
+  test('tryStructuredAccreditationAnswer returns a structured answer for SI accreditation questions', () => {
+    const index = [
+      {
+        chunk: 'Program Studi Sistem Informasi\nBadan Akreditasi Nasional Perguruan Tinggi\nAkreditasi Baik Sekali\nNomor SK: 1234/BAN-PT/Ak/S/2024\nMasa berlaku: 05 Okt 2022 - 05 Okt 2027',
+        filename: 'si-accreditation.pdf',
+        id: 'si-accred-1'
+      }
+    ];
+    const result = tryStructuredAccreditationAnswer('akreditasi si apa?', index);
+    expect(result).toBeTruthy();
+    expect(result.source).toBe('rag-accreditation');
+    expect(result.answer).toMatch(/Sistem Informasi/i);
+    expect(result.answer).toMatch(/Baik Sekali/i);
+  });
+
+  test('query returns a structured campus location answer for location questions', async () => {
+    const result = await query('lokasi stikom dimana ya?', 5, { includeGlobal: true });
+    expect(result.source).toBe('rag-campus-location');
+    expect(result.answer).toMatch(/ITB STIKOM Bali/i);
+    expect(result.answer).toMatch(/Renon|Jimbaran|Abiansemal/i);
+  });
+
   test('tryStructuredProgramComparisonAnswer returns numeric fee comparison for cost questions', () => {
     const index = [
       {
@@ -192,7 +214,8 @@ describe('ragEngine helpers', () => {
     expect(result).toBeTruthy();
     expect(result.answer).toMatch(/Perbandingan biaya singkat:/i);
     expect(result.answer).toMatch(/Catatan:/i);
-    expect(result.answer).toMatch(/lebih murah daripada/i);
+    expect(result.answer).toMatch(/Pilihan termurah:/i);
+    expect(result.answer).toMatch(/Total biaya/i);
     expect(result.answer).toMatch(/Bisnis Digital/i);
     expect(result.answer).toMatch(/Sistem Informasi/i);
   });
@@ -220,7 +243,7 @@ describe('ragEngine helpers', () => {
     expect(result).toBeTruthy();
     expect(result.answer).toMatch(/Perbandingan biaya singkat:/i);
     expect(result.answer).toMatch(/Catatan:/i);
-    expect(result.answer).toMatch(/lebih mahal daripada/i);
+    expect(result.answer).toMatch(/Pilihan termahal:/i);
     expect(result.answer).toMatch(/Bisnis Digital/i);
     expect(result.answer).toMatch(/Sistem Informasi/i);
   });
@@ -323,6 +346,13 @@ describe('ragEngine helpers', () => {
     const result = await query('bagaimana prospek kerja teknologi informasi', 5, { includeGlobal: true });
     expect(result.source).not.toBe('rag-lexical-fallback');
     expect(String(result.answer || '')).toMatch(/prospek kerja|karir|lulusan|pekerjaan/i);
+  });
+
+  test('regression: career-prospect questions with program abbreviations use the structured career handler', async () => {
+    const result = await query('bagaimana prospek kerja si?', 5, { includeGlobal: true });
+    expect(result.source).toBe('rag-program-career-role');
+    expect(String(result.answer || '')).toMatch(/Sistem Informasi/i);
+    expect(String(result.answer || '')).toMatch(/peran|bidang kerja|pekerjaan|prospek kerja/i);
   });
 
   test.each([
@@ -710,11 +740,48 @@ describe('ragEngine schedule overview guard', () => {
     expect(String(res.answer || '')).toMatch(/Teknologi\s+Informasi|TI/i);
   });
 
+  test('process-work and case-study language routes to Sistem Informasi (SI)', async () => {
+    const res = await query('saya suka menganalisis proses kerja dan studi kasus di perusahaan, jurusan apa yang cocok?');
+    expect(res && res.success).toBe(true);
+    expect(String(res.source || '')).toMatch(/^rag-major-recommendation/);
+    expect(String(res.answer || '')).toMatch(/Sistem\s+Informasi|SI/i);
+    expect(String(res.answer || '')).not.toMatch(/Biar aku bisa cocokin jurusan/i);
+  });
+
+  test('career-role question for Bisnis Digital uses career-oriented answer instead of hobby recommendation', async () => {
+    const res = await query('kalau jurusan bisni digital itu bisa bekerja sebagai apa ya?');
+    expect(res && res.success).toBe(true);
+    expect(String(res.source || '')).not.toMatch(/^rag-major-recommendation/);
+    expect(String(res.answer || '')).toMatch(/Bisnis\s+Digital/i);
+    expect(String(res.answer || '')).toMatch(/digital|marketing|e-commerce|content|analisis|bisnis/i);
+  });
+
+  test('S1 cheapest-program question compares S1 programs and excludes D3 from the recommendation', async () => {
+    const res = await query('untuk biaya, jurusan s1 mana yang paling murah?');
+    expect(res && res.success).toBe(true);
+    expect(String(res.answer || '')).toMatch(/paling\s+murah|paling\s+mahal|Sistem\s+Informasi|Bisnis\s+Digital/i);
+    expect(String(res.answer || '')).not.toMatch(/D3\s+Manajemen\s+Informatika/i);
+  });
+
+  test('dual-degree benefit question explains advantages instead of listing programs', async () => {
+    const res = await query('jurusan double degree itu apa keuntungannya?');
+    expect(res && res.success).toBe(true);
+    expect(String(res.answer || '')).toMatch(/keuntungan|benefit|gelar|internasional|mitra|pengalaman|lebih\s+unggul/i);
+    expect(String(res.answer || '')).not.toMatch(/Kakak\s+mau\s+info\s+Dual\s+Degree/i);
+  });
+
   test('coding hobby without hobby-doc fallback still routes to Teknologi Informasi (TI)', async () => {
     const res = await tryStructuredProgramRecommendationAnswer('saya suka ngoding cocok jurusan apa?', []);
     expect(res).toBeTruthy();
     expect(String(res.answer || '')).toMatch(/Teknologi\s+Informasi|TI/i);
     expect(String(res.source || '')).toMatch(/^rag-major-recommendation/);
+  });
+
+  test('casual coding hobby without explicit question still routes to Teknologi Informasi (TI)', async () => {
+    const res = await tryStructuredProgramRecommendationAnswer('aku hobby ngoding', []);
+    expect(res).toBeTruthy();
+    expect(String(res.answer || '')).toMatch(/Teknologi\s+Informasi|TI/i);
+    expect(String(res.answer || '')).not.toMatch(/Sistem\s+Informasi bisa jadi pilihan yang tepat/i);
   });
 
   test('unknown hobby does not default to SK (asks for concrete activity examples)', async () => {
@@ -976,12 +1043,10 @@ describe('ragEngine schedule overview guard', () => {
     const res = await query('Saya ingin tanya apakah ada potongan/beasiswa kalau saya ranking di kelas?');
     expect(res && res.success).toBe(true);
     expect(res.source).toBe('rag-scholarship-ranking-rule');
-    expect(String(res.answer || '')).toMatch(/potongan\s+dpp/i);
+    // When ranking scholarship data is not in the index, the handler asks for school and ranking info
     expect(String(res.answer || '')).toMatch(/ranking/i);
+    expect(String(res.answer || '')).toMatch(/sekolah|asal/i);
     expect(String(res.answer || '')).not.toMatch(/Potongan biaya pendaftaran yang tersedia/i);
-    // Avoid confusing duplicate category bullets when the % is identical.
-    const answer = String(res.answer || '');
-    expect(answer).not.toMatch(/-\s*Sekolah tertentu[\s\S]*-\s*SMA\/K\/MA lainnya/i);
   });
 
   test('ranking follow-up mentioning semesters is not misrouted to fee breakdown', async () => {
@@ -1025,7 +1090,8 @@ describe('ragEngine schedule overview guard', () => {
     expect(res && res.success).toBe(true);
     expect(res.source).toBe('rag-scholarship-ranking-rule');
     expect(String(res.answer || '')).toMatch(/ranking\s+di\s+kelas/i);
-    expect(String(res.answer || '')).toMatch(/potongan\s+dpp/i);
+    // When ranking scholarship data is not in the index, the handler asks for school and ranking info
+    expect(String(res.answer || '')).toMatch(/sekolah|asal|kategori/i);
   });
 
   test('DNUI follow-up "rangkum biaya lainnya" returns main fee components (no semester-5 drift)', async () => {

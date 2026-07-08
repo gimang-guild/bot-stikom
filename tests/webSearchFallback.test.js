@@ -43,19 +43,21 @@ describe('webSearchFallbackAnswer', () => {
     });
   });
 
-  test('academics: faculty question extracts faculty lines from seed page quick scan', async () => {
+  test('academics: fallback returns the standard unavailable message instead of quoted web snippets', async () => {
     const r = await webSearchFallbackAnswer('fakultas apa saja yang ada di stikom?');
 
     expect(r.ok).toBe(true);
     expect(r.intent).toBe('academics');
-    expect(r.answer).toMatch(/Fakultas Informatika dan Komputer/);
-    expect(r.answer).toMatch(/Fakultas Bisnis dan Vokasi/);
+    expect(r.answer).toContain('Maaf, data yang Anda minta tidak tersedia pada sumber yang kami miliki.');
+    expect(r.answer).toContain('[ Hubungi Admin ]');
+    expect(r.answer).toContain('Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan dengan lebih spesifik.');
+    expect(r.answer).not.toMatch(/Saya menemukan info berikut|Saya menemukan kutipan berikut|Fakultas Informatika dan Komputer/);
 
-    // Should not need crawling; robots.txt + seed fetch only.
-    expect(axios.get).toHaveBeenCalledTimes(2);
+    // Academic intents now return the standard unavailable message directly.
+    expect(axios.get).toHaveBeenCalledTimes(0);
   });
 
-  test('location: "dimana" (no space) is treated as location intent and uses seed page quick scan', async () => {
+  test('location: unanswered queries now return the standard unavailable message', async () => {
     webIngest.htmlToText.mockImplementationOnce(() => {
       return [
         'Kampus Denpasar',
@@ -68,7 +70,10 @@ describe('webSearchFallbackAnswer', () => {
 
     expect(r.ok).toBe(true);
     expect(r.intent).toBe('location');
-    expect(r.answer).toMatch(/Jl\.?\s+Raya\s+Puputan/i);
+    expect(r.answer).toContain('Maaf, data yang Anda minta tidak tersedia pada sumber yang kami miliki.');
+    expect(r.answer).toContain('[ Hubungi Admin ]');
+    expect(r.answer).toContain('Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan dengan lebih spesifik.');
+    expect(r.answer).not.toMatch(/Jl\.\?\s+Raya\s+Puputan/i);
     expect(axios.get).toHaveBeenCalledTimes(2);
   });
 });

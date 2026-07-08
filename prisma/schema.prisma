@@ -83,6 +83,10 @@ model TrainingData {
   content   String   // extracted text content
   source    String   // "upload", "url", "manual"
   divisionKey String?
+  ragIngestStatus String @default("unknown") // "unknown", "processing", "success", "failed", "rejected"
+  ragIngestError String?
+  ragIngestedAt DateTime?
+  ragChunkCount Int?
   active    Boolean  @default(true)
   uploadedById String?
   uploadedBy   AdminUser? @relation("TrainingDataUploadedBy", fields: [uploadedById], references: [id])

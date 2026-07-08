@@ -11,6 +11,7 @@ const { handleFSM, upsertSession } = require('../engine/fsm');
 const { findReplyByRules } = require('../engine/replyEngine');
 const _ragEngine = require('../engine/ragEngine');
 const extractStructuredEntities = _ragEngine.extractStructuredEntities;
+const { querySemanticRag } = require('../engine/semanticRagEngine');
 
 // Wrapper around ragEngine.query that records calls/results so later stages
 // can inspect any prior RAG responses (helps when multiple RAG calls occur
@@ -22,6 +23,7 @@ async function ragQuery(/* question, topK, options */) {
     try {
       if (!global.__provider_rag_all) global.__provider_rag_all = [];
       global.__provider_rag_all.push({ ts: new Date().toISOString(), args, result: res });
+      global.__provider_last_rag_result = res;
     } catch (e) {}
     return res;
   } catch (e) {
@@ -42,6 +44,7 @@ const safeSessionUpsert = (...args) => safeSessionUpsertBase(prisma, ...args);
 const { buildHumanizedWhatsappReply } = require('../utils/whatsappFormatter');
 const { sendTelegramMessage } = require('../utils/telegram');
 const { createIncident, formatIncidentForTelegram } = require('../utils/incidentManager');
+const { SOURCE_TYPES } = require('./telemetryConstants');
 
 // Helper to check bundled index availability (can be overridden in test env)
 function checkBundledIndexAvailable() {
@@ -197,11 +200,37 @@ module.exports = function (provider) {
     return envFlag('ENABLE_RAG', envFlag('ENABLE_AI', false));
   }
 
+  function isSemanticRagFirstEnabled() {
+    return envFlag('SEMANTIC_RAG_FIRST', false);
+  }
+
+  function isSemanticRagOnlyEnabled() {
+    return envFlag('SEMANTIC_RAG_ONLY', false);
+  }
+
+  function shouldSkipSemanticRagFirst(rawText, sessionData) {
+    const text = String(rawText || '').trim();
+    if (!text) return true;
+    if (isHardSessionResetCommand(text)) return true;
+    if (/^\d+$/.test(text)) return true;
+
+    // Keep explicit handover confirmations in the operational flow.
+    if (sessionData && sessionData.handoverOffered) {
+      const t = text.toLowerCase();
+      if (/^(ya|iya|yes|y|admin|tidak|nggak|gak|ga|no|n)$/i.test(t)) return true;
+    }
+
+    return false;
+  }
+
   // Optional: bot identity / intro on the first message.
   // - If BOT_INTRO_MESSAGE is set, it will be sent as a SEPARATE first message once per session.
   // - If BOT_INTRO_MESSAGE is empty but BOT_NAME is set, a default intro will be generated.
   // - If neither is set, behavior remains unchanged.
-  const BOT_DISPLAY_NAME = (process.env.BOT_NAME || process.env.BOT_DISPLAY_NAME || '').toString().trim();
+  function getBotDisplayName() {
+    return (process.env.BOT_NAME || process.env.BOT_DISPLAY_NAME || '').toString().trim();
+  }
+
   function buildDefaultBotIntroMessage(displayName) {
     const name = String(displayName || 'Tiko').trim() || 'Tiko';
     return `Halo Kak, saya ${name}, asisten informasi ITB STIKOM Bali. Saya bisa bantu seputar PMB, rincian biaya, program studi, jadwal pendaftaran, beasiswa, dan informasi kampus.`;
@@ -217,18 +246,20 @@ module.exports = function (provider) {
     return text;
   }
 
-  const BOT_INTRO_MESSAGE = (() => {
+  function getBotIntroMessageText() {
+    if (!envFlag('BOT_INTRO_ENABLED', true)) return '';
     const raw = (process.env.BOT_INTRO_MESSAGE || '').toString().trim();
-    if (raw) return normalizeBotIntroMessageText(raw, BOT_DISPLAY_NAME);
-    if (!BOT_DISPLAY_NAME) return '';
+    const displayName = getBotDisplayName();
+    if (raw) return normalizeBotIntroMessageText(raw, displayName);
+    if (!displayName) return '';
     // Default intro copy (tone will be auto-adjusted by autoToneOutboundText when enabled).
-    return buildDefaultBotIntroMessage(BOT_DISPLAY_NAME);
-  })();
+    return buildDefaultBotIntroMessage(displayName);
+  }
 
   function buildWelcomeMessageWithIntro(welcomeValue) {
     // Kept for backward compatibility (historically: prefixed BOT_INTRO_MESSAGE).
     // Intro is now sent as a separate message once per session.
-    return (welcomeValue === null || welcomeValue === undefined) ? '' : normalizeBotIntroMessageText(String(welcomeValue), BOT_DISPLAY_NAME);
+    return (welcomeValue === null || welcomeValue === undefined) ? '' : normalizeBotIntroMessageText(String(welcomeValue), getBotDisplayName());
   }
 
   // Optional: friendly tone for deterministic/template messages (menus, timeout, etc.)
@@ -328,6 +359,11 @@ module.exports = function (provider) {
     // Key markers that only appear in our fee template.
     const hasScholarshipBlock = /\bUntuk\s+meringankan\s+biaya\b/i.test(raw) && /\bbeasiswa\b/i.test(raw);
     const hasClosingPrompt = /\bApakah\s+Kakak\s+ingin\s+dijelaskan\s+tentang\?/i.test(raw) && /\bSilah?kan\s+diketikkan\b/i.test(raw);
+    const hasStructuredFeeTemplate =
+      /\bPendaftaran:[ \t]*\n[ \t]*\*\s*Biaya\s+pendaftaran\b/i.test(raw) &&
+      /\bBiaya\s+awal\s+masuk\s+untuk\s+Prodi\b/i.test(raw) &&
+      /\bTotal\s+awal\s+masuk\s+setelah\s+potongan\b/i.test(raw) &&
+      /\bBiaya\s+pendidikan\s+per\s+semester\s*\(UKT\)\b/i.test(raw);
     const hasFeeCue = /\bbiaya\b/i.test(raw) && (
       /\bpendaftaran\b/i.test(raw) ||
       /\bDPP\b/.test(raw) ||
@@ -336,7 +372,7 @@ module.exports = function (provider) {
       /\bbiaya\s+kuliah\b/i.test(raw) ||
       /\brincian\s+biaya\s+sebagai\s+berikut\s*:/i.test(raw)
     );
-    return hasScholarshipBlock && hasClosingPrompt && hasFeeCue;
+    return (hasScholarshipBlock && hasClosingPrompt && hasFeeCue) || hasStructuredFeeTemplate;
   }
 
   function sanitizeFeeTemplateWhatsappText(input) {
@@ -417,13 +453,13 @@ module.exports = function (provider) {
     const tone = getBotToneConfig();
     if (tone.enabled) {
       return (
-        'Maaf ya, aku belum bisa jawab pertanyaan ini dengan pasti.\n' +
+        'Maaf ya, data yang Anda minta tidak tersedia.\n' +
         buildHandoverOfferMessage()
       );
     }
 
     return (
-      'Saya belum bisa menjawab pertanyaan ini dengan pasti.\n' +
+      'Maaf, data yang Anda minta tidak tersedia.\n' +
       buildHandoverOfferMessage()
     );
   }
@@ -1187,7 +1223,7 @@ module.exports = function (provider) {
             fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_BEFORE_RAG', chatId, effectiveQuestion: String(effectiveQuestion || '').slice(0,200), topK }) + '\n');
           } catch (e) {}
           // require dynamically to ensure test-time mocks on the module are respected
-          ragResult = await require('../engine/ragEngine').query(effectiveQuestion, topK, merged);
+          ragResult = await ragQuery(effectiveQuestion, topK, merged);
           try {
             console.log('[TRACE_PROVIDER_AFTER_RAG_QUERY_1]', {
               chatId,
@@ -1244,7 +1280,7 @@ module.exports = function (provider) {
         fs.appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), tag: 'TRACE_PROVIDER_BEFORE_RAG', chatId, effectiveQuestion: String(effectiveQuestion || '').slice(0,200), topK }) + '\n');
       } catch (e) {}
       // fallback path after precheck failures - call dynamic require
-      ragResult = await require('../engine/ragEngine').query(effectiveQuestion, topK, merged);
+      ragResult = await ragQuery(effectiveQuestion, topK, merged);
       try {
         console.log('[TRACE_PROVIDER_AFTER_RAG_QUERY_2]', {
           chatId,
@@ -1282,7 +1318,7 @@ module.exports = function (provider) {
 
       if (unanswered && merged.divisionKey) {
         const fallbackOpts = { ...merged, divisionKey: null, includeGlobal: true };
-        const fallback = await require('../engine/ragEngine').query(effectiveQuestion, topK, fallbackOpts);
+        const fallback = await ragQuery(effectiveQuestion, topK, fallbackOpts);
         if (fallback && fallback.success && fallback.answer) {
           if (!fallback.debug || typeof fallback.debug !== 'object') fallback.debug = {};
           fallback.debug.crossDivisionFallbackFrom = merged.divisionKey;
@@ -1429,6 +1465,9 @@ module.exports = function (provider) {
           }
         }
       }
+      try {
+        global.__provider_last_rag_result = ragResult;
+      } catch (e) {}
     } catch (e) {
       logger.warn({ err: e.message }, '[Provider] Failed to attach context image marker');
       traceRagQueryWithEval('TRACE_PROVIDER_CATCH_ATTACH_IMAGE', { error: e && e.stack ? e.stack : String(e) });
@@ -1917,7 +1956,7 @@ module.exports = function (provider) {
      const hasDnuiPhrase = /\b(?:untuk|di|ke|dengan|di\s+prodi|untuk\s+prodi)\s+dnui\b/i.test(raw);
 
     // Accept ultra-short partner picks (the bot sometimes asks users to reply with UTB/DNUI/HELP).
-    if (t === 'utb') return 'Dual Degree UTB (Bisnis Digital)';
+    if (t === 'utb') return 'Dual Degree UTB (DKV)';
     if (t === 'dnui') return 'Dual Degree DNUI (Bisnis Digital)';
     if (t === 'help') return 'Dual Degree HELP University (Sistem Informasi)';
 
@@ -1925,7 +1964,7 @@ module.exports = function (provider) {
     const hasDnui = /(\bdnui\b|dalian\s+neusoft)/i.test(t);
     const hasHelpUni = /help\s+university/i.test(t);
 
-    if (hasUtb) return 'Dual Degree UTB (Bisnis Digital)';
+    if (hasUtb) return 'Dual Degree UTB (DKV)';
     if (hasDnui) return 'Dual Degree DNUI (Bisnis Digital)';
     if (hasHelpUni) return 'Dual Degree HELP University (Sistem Informasi)';
 
@@ -1935,7 +1974,7 @@ module.exports = function (provider) {
       return 'Dual Degree HELP University (Sistem Informasi)';
     }
     if (hasUtb && (hasFeeOrProgramContext || hasUtbPhrase)) {
-      return 'Dual Degree UTB (Bisnis Digital)';
+      return 'Dual Degree UTB (DKV)';
     }
     if (hasDnui && (hasFeeOrProgramContext || hasDnuiPhrase)) {
       return 'Dual Degree DNUI (Bisnis Digital)';
@@ -2005,7 +2044,7 @@ module.exports = function (provider) {
     lines.push('- Data diri: nama, NIK, tempat/tanggal lahir, alamat, asal kabupaten, kewarganegaraan, agama');
     lines.push('- Kontak: telp/HP, email');
     lines.push('- Status calon mahasiswa: baru / transfer / alih jenjang');
-    lines.push('- Data pendidikan asal: asal sekolah/kampus, jurusan/jenjang (D1/D2/D3/S1 + IPK), tahun lulus, NEM');
+    lines.push('- Data pendidikan asal: asal sekolah/kampus, jurusan/jenjang pendidikan asal dan nilai/IPK (untuk transfer/alih jenjang jika ada), tahun lulus, NEM');
     lines.push('- Pilihan program & kampus: prodi/kelas yang diminati (reguler/karyawan), opsi double/double degree, lokasi kampus (Renon/Jimbaran/Abiansemal)');
     lines.push('- Sumber informasi: presenter / customer service / pendaftar');
     lines.push('');
@@ -2592,7 +2631,7 @@ module.exports = function (provider) {
       const hasDnui = /(\bDNUI\b|dalian\s+neusoft)/i.test(raw) && /dual\s*degree/i.test(raw);
       const hasHelp = /help\s+university/i.test(raw) && /dual\s*degree/i.test(raw);
 
-      if (hasUtb) add('Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) — Prodi: Bisnis Digital');
+      if (hasUtb) add('Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) - di UTB mengambil DKV (Desain Komunikasi Visual)');
       if (hasDnui) add('Dual Degree (International Class) dengan Dalian Neusoft University of Information (DNUI), China — Prodi: Bisnis Digital');
       if (hasHelp) add('Dual Degree (International Class) dengan HELP University, Malaysia — Prodi: Sistem Informasi');
 
@@ -3879,7 +3918,7 @@ module.exports = function (provider) {
     const normalizedProgram = /^help$/i.test(p)
       ? 'Dual Degree HELP University (Sistem Informasi)'
       : /^utb$/i.test(p)
-        ? 'Dual Degree UTB (Bisnis Digital)'
+        ? 'Dual Degree UTB (DKV)'
         : /^dnui$/i.test(p)
           ? 'Dual Degree DNUI (Bisnis Digital)'
           : p;
@@ -4776,7 +4815,9 @@ module.exports = function (provider) {
     // If the user explicitly mentions another institution/topic, block.
     // (Keep this heuristic simple; scope guard is meant to be conservative.)
     const otherInstitutionSignals = /(\buniversitas\b|\bkampus\b|\bpoliteknik\b|\binstitut\b|\bsekolah\b|\bsma\b|\bsmk\b)/i;
-    const otherPopularCampus = /(\bui\b|\bugm\b|\bits\b|\bunair\b|\bundip\b|\bunpad\b|\bbinus\b|\btelkom\b|\bunud\b)/i;
+    const otherPopularCampus = /(\budayana\b|\bunud\b|\bui\b|universitas\s+indonesia|\bugm\b|universitas\s+gadjah\s+mada|\bits\b|\bunair\b|\bundip\b|\bunpad\b|\bbinus\b|telkom\s+university|\btelkom\b|\bundiksha\b|\bundiknas\b|\bwarmadewa\b|politeknik\s+negeri\s+bali|\bpnb\b)/i;
+    const partnerDoubleDegreeContext = /\b((double|dual)\s*degree|dd)\b/i.test(tRaw) && /\b(utb|universitas\s+teknologi\s+bandung|dnui|dalian\s+neusoft|help\s+university)\b/i.test(tRaw);
+    const genericNamedOtherInstitution = /\b(universitas|institut|politeknik)\s+(?!(teknologi\s+dan\s+bisnis\s+)?stikom\b|itb\s+stikom\b|teknologi\s+bandung\b|dalian\b|help\b)[a-z0-9]+/i.test(tRaw);
 
     // If it looks like a general knowledge query with no STIKOM signals, block.
     const generalOutsideSignals = /(cuaca|weather|politik|pemilu|presiden|bitcoin|crypto|saham|bola|sepak\s*bola|film|lagu|resep|coding|programming|bug\s+di\s+pc|laptop\s+rusak)/i;
@@ -4784,7 +4825,8 @@ module.exports = function (provider) {
     if (generalOutsideSignals.test(tRaw)) return true;
 
     // If mentions other campus names without STIKOM anchor, treat as out-of-scope.
-    if (otherPopularCampus.test(tRaw)) return true;
+    if (!partnerDoubleDegreeContext && otherPopularCampus.test(tRaw)) return true;
+    if (!partnerDoubleDegreeContext && genericNamedOtherInstitution) return true;
 
     // If they say "universitas/kampus/institut" but don't mention STIKOM, require admission intent.
     if (otherInstitutionSignals.test(tRaw) && !admissionIntent.test(tRaw)) return true;
@@ -4833,7 +4875,12 @@ module.exports = function (provider) {
     return false;
   }
 
+  function numericMenusEnabled() {
+    return envFlag('ENABLE_NUMERIC_MENUS', false);
+  }
+
   function getNumericMenuSelection(text) {
+    if (!numericMenusEnabled()) return null;
     const raw = String(text || '').trim();
     if (!raw) return null;
 
@@ -5788,11 +5835,19 @@ module.exports = function (provider) {
       .toLowerCase();
 
     const isIslamic = /\bassalamualaikum\b/.test(t) || /\bassalamu\s+alaikum\b/.test(t);
-    const isApaKabar = /\b(apa\s+kabar|kabar\s+apa|gimana\s+kabar)\b/.test(t);
+    const isApaKabar = /\b(apa\s+kabar|apa\s+khabar|kabar\s+apa|khabar\s+apa|gimana\s+kabar|gimana\s+khabar)\b/.test(t);
+    const intro = buildDefaultBotIntroMessage(getBotDisplayName());
+    if (isApaKabar) {
+      return 'Baik, ada yang bisa saya bantu?';
+    }
+    const religiousGreeting = getReligiousGreetingReply(t);
+    if (isIslamic || religiousGreeting) {
+      return `${religiousGreeting || "Wa'alaikumsalam kak."} ${intro}`;
+    }
     const normalized = normalizeGreetingText(text);
     const extraGreetings = getWelcomeGreetingAliases();
     const aliasMatch = extraGreetings && extraGreetings.length ? extraGreetings.includes(normalized) : false;
-    const hasHaloWord = /\b(halo|hai|hi|hello)\b/.test(t) || /\bhal+o+\b/.test(t) || aliasMatch;
+    const hasHaloWord = /\b(halo|hallo|hai|hi|hello)\b/.test(t) || /\bhal+o+\b/.test(t) || aliasMatch;
 
     let time = extractGreetingTime(text);
     
@@ -5803,13 +5858,23 @@ module.exports = function (provider) {
     }
 
     let opening;
-    if (isIslamic) opening = "Wa'alaikumsalam kak.";
-    else if (isApaKabar) opening = 'Alhamdulillah baik-baik saja.';
-    else if (time && hasHaloWord) opening = `Halo kak. Selamat ${time}.`;
+    if (time && hasHaloWord) opening = intro;
     else if (time) opening = `Selamat ${time}, kak.`;
-    else opening = 'Halo kak.';
+    else opening = intro;
 
-    return `${opening} Saya siap membantu seputar ITB STIKOM Bali. Silakan tanyakan apa yang ingin kakak ketahui.`;
+    if (opening === intro) return opening;
+    return `${opening} ${intro}`;
+  }
+
+  function getReligiousGreetingReply(normalizedText) {
+    const t = String(normalizedText || '').toLowerCase().trim();
+    if (/\b(assalamualaikum|assalamu\s+alaikum)\b/.test(t)) return "Wa'alaikumsalam kak.";
+    if (/\b(om\s+swastiastu|swastiastu)\b/.test(t)) return 'Om Swastiastu, kak.';
+    if (/\bshalom\b/.test(t)) return 'Shalom, kak.';
+    if (/\b(namo\s+buddhaya|nammo\s+buddhaya)\b/.test(t)) return 'Namo Buddhaya, kak.';
+    if (/\bsalam\s+kebajikan\b/.test(t)) return 'Salam Kebajikan, kak.';
+    if (/\b(rahayu|salam\s+rahayu)\b/.test(t)) return 'Rahayu, kak.';
+    return '';
   }
 
   function isGeneralSmallTalkQuestion(text, sessionData) {
@@ -5862,7 +5927,7 @@ module.exports = function (provider) {
       'Bisnis Digital': 'adalah program studi yang memadukan bisnis, digital marketing, dan teknologi untuk membangun model bisnis modern.',
       'Sistem Komputer': 'adalah program studi yang mempelajari arsitektur komputer, sistem embedded, jaringan, dan pengembangan sistem berbasis komputer.',
       'Manajemen Informatika': 'adalah program studi yang fokus pada manajemen data, administrasi digital, dan pemanfaatan teknologi informasi di organisasi.',
-      'UTB': 'adalah kerja sama program Dual Degree dengan Universitas Teknologi Bandung (UTB) yang ditawarkan melalui program studi Bisnis Digital.',
+      'UTB': 'adalah kerja sama program Dual Degree Nasional dengan Universitas Teknologi Bandung (UTB). Untuk sisi UTB, jurusan yang diambil adalah DKV (Desain Komunikasi Visual).',
       'DNUI': 'adalah kerja sama program Dual Degree dengan Dalian Neusoft University of Information (DNUI), China, yang ditawarkan melalui program studi Bisnis Digital.',
       'HELP': 'adalah kerja sama program Dual Degree dengan HELP University, Malaysia, yang ditawarkan melalui program studi Sistem Informasi.'
     };
@@ -5875,15 +5940,15 @@ module.exports = function (provider) {
     const raw = String(text || '').trim();
     const t = raw.toLowerCase();
 
-    if (/\b(apa\s+kabar|kabar\s+apa|gimana\s+kabar|kabar\s+kamu|kabar\s+kamu\s+gimana|kamu\s+gimana|gimana\s+kabarmu|apa\s+kabarmu|apa\s+kabar\s+kamu|bagaimana\s+kabar|bagaimana\s+kabarmu)\b/i.test(t)) {
-      return 'Alhamdulillah baik-baik saja, kak. Saya asisten virtual ITB STIKOM Bali. Kalau mau, coba tanyakan seputar biaya, jadwal, prodi, pendaftaran, atau kontak kampus.';
+    if (/\b(apa\s+kabar|apa\s+khabar|kabar\s+apa|khabar\s+apa|gimana\s+kabar|gimana\s+khabar|kabar\s+kamu|khabar\s+kamu|kabar\s+kamu\s+gimana|khabar\s+kamu\s+gimana|kamu\s+gimana|gimana\s+kabarmu|gimana\s+khabarmu|apa\s+kabarmu|apa\s+khabarmu|apa\s+kabar\s+kamu|apa\s+khabar\s+kamu|bagaimana\s+kabar|bagaimana\s+khabar|bagaimana\s+kabarmu|bagaimana\s+khabarmu)\b/i.test(t)) {
+      return 'Baik, ada yang bisa saya bantu?';
     }
 
     if (/\b(kamu\s+siapa|siapa\s+kamu|nama\s+kamu|ceritakan\s+tentang\s+dirimu|ceritakan\s+dirimu)\b/i.test(t)) {
       return 'Saya asisten virtual ITB STIKOM Bali. Saya siap membantu menjawab pertanyaan seputar kampus, pendaftaran, program studi, biaya, dan fasilitas.';
     }
 
-    if (/\b(halo|hai|hi|hello|assalamualaikum|salam|selamat\s+pagi|selamat\s+siang|selamat\s+sore|selamat\s+malam)\b/i.test(t)) {
+    if (/\b(halo|hallo|hai|hi|hello|assalamualaikum|salam|selamat\s+pagi|selamat\s+siang|selamat\s+sore|selamat\s+malam)\b/i.test(t)) {
       return `${buildGreetingReply(raw)}\n\nSaya siap membantu seputar ITB STIKOM Bali. Mau tanya apa?`;
     }
 
@@ -7704,7 +7769,7 @@ module.exports = function (provider) {
     }
   }
 
-  async function sendBotMessageRaw(chatId, text) {
+  async function sendBotMessageRaw(chatId, text, meta = {}) {
     let rawText = String(text || '');
     try {
       rawText = normalizeGreetingHeader(rawText);
@@ -7827,13 +7892,24 @@ module.exports = function (provider) {
     // earlier RAG calls (e.g., early delegation) consumed a single-call test mock.
     let candidateRawText = rawText;
     try {
-      const list = Array.isArray(global.__provider_rag_all) ? global.__provider_rag_all.slice().reverse() : [];
+      const list = [];
+      try {
+        const latest = global.__provider_last_rag_result;
+        if (latest && (latest.answer || latest.result && latest.result.answer)) list.push(latest);
+      } catch (e) {}
+      if (Array.isArray(global.__provider_rag_all)) {
+        list.push(...global.__provider_rag_all.slice().reverse());
+      }
       for (const e of list) {
-        if (!e || !e.result || !e.result.answer) continue;
-        const a = String(e.result.answer || '');
+        const result = e && e.result ? e.result : e;
+        if (!result) continue;
+        const a = String(result.answer || '');
+        const contexts = Array.isArray(result.contexts) ? result.contexts : [];
+        const contextText = contexts.map((c) => String(c && (c.chunk || c.text || '') || '')).join('\n');
+        const combined = `${a}\n${contextText}`.trim();
         // match markdown image, explicit [[image:...]] tag, or bare image URL
-        if (/!\[[^\]\n]*\]\(https?:\/\//i.test(a) || /\[\[\s*(?:image|img|gambar)\s*:\s*https?:\/\//i.test(a) || /(^|\n)https?:\/\/[^\s]+\.(?:jpe?g|png|gif|webp)(?:\?[^\s]*)?(\n|$)/i.test(a)) {
-          candidateRawText = a;
+        if (/!\[[^\]\n]*\]\(https?:\/\//i.test(combined) || /\[\[\s*(?:image|img|gambar)\s*:\s*https?:\/\//i.test(combined) || /(^|\n)https?:\/\/[^\s]+\.(?:jpe?g|png|gif|webp)(?:\?[^\s]*)?(\n|$)/i.test(combined)) {
+          candidateRawText = combined;
           break;
         }
       }
@@ -7865,9 +7941,11 @@ module.exports = function (provider) {
         });
       }
       if (promptContext && !promptContext.isRootWelcomeMenu) {
-        const currentState = session ? session.state : 'root';
+        const sessionLookup = await prisma.session.findUnique({ where: { chatId } }).catch(() => null);
+        const currentState = sessionLookup && sessionLookup.state ? sessionLookup.state : 'root';
+        const prevData = sessionLookup && sessionLookup.data ? sessionLookup.data : {};
         const newData = {
-          ...(sessionData || {}),
+          ...prevData,
           numberedPromptContext: promptContext
         };
         await prisma.session.upsert({
@@ -7901,7 +7979,60 @@ module.exports = function (provider) {
       try {
         console.log('=== FINAL WA MESSAGE ===', { chatId, preview: String(outboundText || '').slice(0,400) });
       } catch (e) {}
-      await provider.sendMessage(chatId, outboundText);
+      const metaPayload = meta && typeof meta === 'object' ? meta : {};
+      // Only persist intro telemetry or welcome telemetry (but not both in same request).
+      // When welcome is suppressed by intro (welcomeSuppressed=true), skip welcome persistence
+      // to preserve the intro telemetry that was already set.
+      const shouldPersistTelemetry = String(metaPayload.source || '').toLowerCase() === 'intro' ||
+        (String(metaPayload.source || '').toLowerCase() === 'welcome' && !metaPayload.welcomeSuppressed);
+      
+      console.log('[DEBUG_TELEMETRY_PERSISTENCE]', {
+        source: metaPayload.source,
+        welcomeSuppressed: metaPayload.welcomeSuppressed,
+        shouldPersist: shouldPersistTelemetry,
+        chatId
+      });
+      
+      if (shouldPersistTelemetry) {
+        try {
+          const sessionLookup = await withTimeout(
+            prisma.session.findUnique({ where: { chatId } }),
+            PROVIDER_DB_TIMEOUT_MS,
+            'Session lookup before persisting outbound composer telemetry failed'
+          );
+          const currentState = (sessionLookup && sessionLookup.state) ? sessionLookup.state : 'root';
+          const prevData = (sessionLookup && sessionLookup.data) ? sessionLookup.data : {};
+          const nowIso = new Date().toISOString();
+          const composerTelemetryToSet = {
+            source: metaPayload.source || null,
+            sentViaComposer: true,
+            legacyPathUsed: false,
+            bypassDetected: true,
+            sourceType: metaPayload.sourceType || SOURCE_TYPES.UNKNOWN,
+            finalPipeline: metaPayload.finalPipeline || 'composer->humanizer',
+            timeoutTriggered: !!metaPayload.timeoutTriggered,
+            duplicateSendPrevented: !!metaPayload.duplicateSendPrevented,
+            contextReused: !!(metaPayload.contextReused || (prevData && prevData.composerTelemetry && prevData.composerTelemetry.contextReused)),
+            reflectionUsed: !!metaPayload.reflectionUsed,
+            followupUsed: !!metaPayload.followupUsed,
+            clarificationUsed: !!metaPayload.clarificationUsed,
+            welcomeSuppressed: !!metaPayload.welcomeSuppressed,
+            ts: nowIso
+          };
+          const newData = {
+            ...prevData,
+            composerLastSource: metaPayload.source || prevData.composerLastSource || null,
+            composerUsedAt: nowIso,
+            composerSentVia: 'composer',
+            composerTelemetry: composerTelemetryToSet
+          };
+          await safeSessionUpsert(chatId, newData, currentState);
+        } catch (e) {
+          logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to persist outbound composer telemetry');
+          console.log('[DEBUG_TELEMETRY_ERROR]', { err: e && e.message ? e.message : String(e), chatId });
+        }
+      }
+      await provider.sendMessage(chatId, outboundText, metaPayload);
     } catch (err) {
       logger.error({ err }, '[ProviderRoute] sendBotMessage failed');
 
@@ -8243,7 +8374,7 @@ module.exports = function (provider) {
 
           timeoutFired = true;
           outboundSent = true;
-          timeoutSendPromise = sendBotMessageOriginal(chatId, timeoutFallbackMessage);
+          timeoutSendPromise = sendBotMessageOriginal(chatId, timeoutFallbackMessage, meta);
           await timeoutSendPromise;
         } catch (e) {
           logger.error({ err: e && e.message ? e.message : String(e) }, '[ProviderRoute] reply deadline fallback failed');
@@ -8253,7 +8384,7 @@ module.exports = function (provider) {
 
     // Request-scoped wrapper.
     // In hard mode, once timed out, suppress any late replies.
-    let sendBotMessage = async (toChatId, messageText) => {
+    let sendBotMessage = async (toChatId, messageText, meta = {}) => {
       if (replyTimeoutIsHard && timeoutFired) return;
 
       // As soon as we start sending the real reply, cancel the deadline so the
@@ -8404,10 +8535,10 @@ module.exports = function (provider) {
             console.log('[TRACE_COST_RESPONSE_ERROR]', { err: e && e.message ? e.message : String(e), preview: String(cleaned || '').slice(0, 240) });
           }
         } catch (e) {}
-        await sendBotMessageOriginal(toChatId, cleaned);
+        await sendBotMessageOriginal(toChatId, cleaned, meta);
       } catch (e) {
         // Fallback: send original decorated content if cleanup fails
-        await sendBotMessageOriginal(toChatId, decorated);
+        await sendBotMessageOriginal(toChatId, decorated, meta);
       }
       if (!outboundSent) {
         outboundSent = true;
@@ -8770,7 +8901,7 @@ module.exports = function (provider) {
     // Local guard: track if we sent intro in THIS request to avoid duplicate welcome.
     let introSentNow = false;
     // Must run BEFORE reply deadline starts, so timeout/progress messages never appear before the intro.
-    const introText = String(BOT_INTRO_MESSAGE || '').trim();
+    const introText = String(getBotIntroMessageText() || '').trim();
     if (introText) {
       try {
         const thresholdHoursRaw = parseInt(process.env.WELCOME_THRESHOLD_HOURS || '24', 10);
@@ -8810,7 +8941,12 @@ module.exports = function (provider) {
             logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to persist intro flag');
           }
 
-            await sendBotMessageOriginal(chatId, introText);
+            await sendBotMessageOriginal(chatId, introText, {
+              source: 'intro',
+              sourceType: SOURCE_TYPES.UNKNOWN,
+              sentViaComposer: true,
+              finalPipeline: 'composer->humanizer'
+            });
             // Mark local flag so later welcome logic in this request knows intro was sent.
             introSentNow = true;
         }
@@ -8821,6 +8957,94 @@ module.exports = function (provider) {
 
     // BOT mode confirmed: enforce reply deadline from this point.
     startReplyDeadline();
+
+    // Training/RAG availability (respect TrainingData.active).
+    // Rules:
+    // - If there is NO training row at all (fresh install), bundled index may be used as a fallback.
+    // - If training rows exist but all are inactive, treat training as disabled (no index fast-paths, no RAG).
+    const trainingState = await getTrainingStateCached();
+    const hasAnyTrainingData = (trainingState && trainingState.totalCount ? trainingState.totalCount : 0) > 0;
+    const hasActiveTrainingData = (trainingState && trainingState.activeCount ? trainingState.activeCount : 0) > 0;
+    const allowIndexFallbackNoDb = HAS_BUNDLED_RAG_INDEX && !hasAnyTrainingData;
+    const allowBundledIndex = HAS_BUNDLED_RAG_INDEX && (hasActiveTrainingData || !hasAnyTrainingData);
+
+    // Semantic-first RAG mode:
+    // Let an LLM understand arbitrary user wording, rewrite it into semantic
+    // retrieval queries, then answer strictly from training chunks.
+    // Run before legacy rule/regex/fast paths so knowledge answers are not
+    // hijacked by older deterministic routing. Set SEMANTIC_RAG_ONLY=true to
+    // stop here when no grounded answer is found.
+    if (isSemanticRagFirstEnabled() && isRagEnabled() && (hasActiveTrainingData || allowIndexFallbackNoDb) && !looksLikeWrongAnswerFeedback(text) && !shouldSkipSemanticRagFirst(text, sessionData)) {
+      try {
+        const topK = parseInt(process.env.SEMANTIC_RAG_TOP_K || process.env.RAG_TOP_K || '8', 10);
+        const semanticProgramHint = (typeof extractSpecificProgramHint === 'function' ? extractSpecificProgramHint(text) : null)
+          || (typeof extractProgramHint === 'function' ? extractProgramHint(text) : null)
+          || (sessionData && sessionData.lastProgramHint ? String(sessionData.lastProgramHint) : '');
+        const semantic = await querySemanticRag(text, {
+          topK,
+          chatId,
+          sessionData,
+          programHint: semanticProgramHint,
+          intentHint: effectiveIntent || incomingIntent || ''
+        });
+
+        if (semantic && semantic.success && semantic.answer) {
+          await prisma.chat.upsert({
+            where: { chatId },
+            create: { chatId, lastSeenAt: now },
+            update: { lastSeenAt: now }
+          });
+
+          await sendBotMessage(chatId, String(semantic.answer || '').trim(), {
+            source: semantic.source || 'semantic-rag',
+            sourceType: SOURCE_TYPES.RAG,
+            finalPipeline: 'semantic-rag->humanizer'
+          });
+
+          return res.send({
+            ok: true,
+            source: semantic.source || 'semantic-rag',
+            ragUsed: true,
+            semanticFirst: true
+          });
+        }
+
+        if (isSemanticRagOnlyEnabled()) {
+          const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } }).catch(() => null);
+          const fallbackText = (fallback && fallback.value)
+            ? String(fallback.value || '').trim()
+            : 'Maaf, saya belum menemukan jawaban yang cukup jelas dari data yang tersedia. Boleh tulis ulang pertanyaannya dengan detail yang ingin dicek?';
+
+          await prisma.chat.upsert({
+            where: { chatId },
+            create: { chatId, lastSeenAt: now },
+            update: { lastSeenAt: now }
+          });
+
+          await sendBotMessage(chatId, fallbackText, {
+            source: semantic && semantic.source ? semantic.source : 'semantic-rag-no-answer',
+            sourceType: SOURCE_TYPES.RAG,
+            finalPipeline: 'semantic-rag-only->fallback'
+          });
+
+          return res.send({
+            ok: true,
+            source: semantic && semantic.source ? semantic.source : 'semantic-rag-no-answer',
+            ragUsed: true,
+            semanticFirst: true,
+            semanticOnly: true
+          });
+        }
+
+        logger.info({
+          chatId,
+          source: semantic && semantic.source ? semantic.source : null,
+          topScore: semantic && typeof semantic.confidenceScore === 'number' ? semantic.confidenceScore : null
+        }, '[Provider] Semantic RAG first returned no grounded answer; continuing legacy flow');
+      } catch (e) {
+        logger.warn({ err: e && e.message ? e.message : String(e), chatId }, '[Provider] Semantic RAG first failed; continuing legacy flow');
+      }
+    }
 
     const shortProgramInfoAnswer = buildShortProgramInfoAnswer(text);
     if (shortProgramInfoAnswer) {
@@ -9285,16 +9509,6 @@ module.exports = function (provider) {
       logger.warn({ err: e.message }, '[Provider] Menu reset handler failed');
     }
 
-    // Training/RAG availability (respect TrainingData.active).
-    // Rules:
-    // - If there is NO training row at all (fresh install), bundled index may be used as a fallback.
-    // - If training rows exist but all are inactive, treat training as disabled (no index fast-paths, no RAG).
-    const trainingState = await getTrainingStateCached();
-    const hasAnyTrainingData = (trainingState && trainingState.totalCount ? trainingState.totalCount : 0) > 0;
-    const hasActiveTrainingData = (trainingState && trainingState.activeCount ? trainingState.activeCount : 0) > 0;
-    const allowIndexFallbackNoDb = HAS_BUNDLED_RAG_INDEX && !hasAnyTrainingData;
-    const allowBundledIndex = HAS_BUNDLED_RAG_INDEX && (hasActiveTrainingData || !hasAnyTrainingData);
-
     // User feedback: reported wrong/incorrect answer.
     // We can't safely auto-edit code from production signals; the fastest "repair" is:
     // - notify admin via Telegram
@@ -9425,22 +9639,21 @@ module.exports = function (provider) {
       // Greeting-only messages should not reset conversation context. They may
       // show the welcome only for first-time/stale chats, but pending flow data stays intact.
       if (isGreetingRestart && needWelcome && !welcomeAlreadySent) {
-        // If we already sent the BOT intro in this request, avoid sending
-        // the combined greeting+welcome to prevent duplicate messages.
-        if (introSentNow) {
-          // Still upsert Chat.lastSeenAt so next message isn't treated as first-time.
-          await prisma.chat.upsert({
-            where: { chatId },
-            create: { chatId, lastSeenAt: now },
-            update: { lastSeenAt: now }
-          });
-
-          return res.send({ ok: true, source: 'intro_only' });
-        }
         // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
         try {
           const currentState = session ? session.state : 'root';
-          const newData = { ...sessionData };
+          // Re-fetch current session state to preserve any composerTelemetry that may have been
+          // set by the intro send earlier in this same request
+          const currentSession = await prisma.session.findUnique({ where: { chatId } });
+          const currentData = (currentSession && currentSession.data) ? currentSession.data : {};
+          const newData = { ...currentData };
+
+          if (introSentNow) {
+            newData.composerTelemetry = {
+              ...(currentData.composerTelemetry || {}),
+              welcomeSuppressed: true
+            };
+          }
 
           newData.welcomeSent = true;
           newData.welcomeSentAt = now.toISOString();
@@ -9472,7 +9685,37 @@ module.exports = function (provider) {
           combinedMessage = greetingReply;
         }
 
-        await sendBotMessage(chatId, combinedMessage);
+        await sendBotMessage(chatId, combinedMessage, {
+          source: 'welcome',
+          sourceType: SOURCE_TYPES.UNKNOWN,
+          sentViaComposer: true,
+          finalPipeline: 'composer->humanizer',
+          welcomeSuppressed: !!introSentNow
+        });
+
+        if (introSentNow) {
+          console.log('[PRESERVE_WELCOME_SUPPRESSED] start', { chatId, introSentNow, currentState });
+          try {
+            const currentSessionAfterIntro = await prisma.session.findUnique({ where: { chatId } });
+            const currentDataAfterIntro = (currentSessionAfterIntro && currentSessionAfterIntro.data) ? currentSessionAfterIntro.data : {};
+            console.log('[PRESERVE_WELCOME_SUPPRESSED] currentDataAfterIntro', { hasComposerTelemetry: !!currentDataAfterIntro.composerTelemetry, welcomeSuppressed: currentDataAfterIntro.composerTelemetry && currentDataAfterIntro.composerTelemetry.welcomeSuppressed });
+            const patchedData = {
+              ...currentDataAfterIntro,
+              composerTelemetry: {
+                ...(currentDataAfterIntro.composerTelemetry || {}),
+                welcomeSuppressed: true
+              }
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: patchedData },
+              update: { state: currentState, data: patchedData }
+            });
+            console.log('[PRESERVE_WELCOME_SUPPRESSED] updated', { chatId, welcomeSuppressed: patchedData.composerTelemetry.welcomeSuppressed });
+          } catch (e) {
+            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to preserve intro composer telemetry after welcome send');
+          }
+        }
 
         // Greeting: stop after welcome to avoid extra replies.
         // IMPORTANT: still upsert Chat.lastSeenAt so next message isn't treated as first-time.
@@ -9491,16 +9734,21 @@ module.exports = function (provider) {
       // First-time/threshold welcome: send welcome first, then continue processing the same message
       // so the user receives 2 separate messages (welcome + answer).
       if (needWelcome && !welcomeAlreadySent) {
-        // If intro was just sent, skip sending the welcome message to avoid duplication.
-        if (introSentNow) {
-          // skip sending welcome but continue processing so user receives normal reply
-        } else {
-          
-        }
         // Reserve welcome flag BEFORE sending to avoid duplicates on quick retries.
         try {
           const currentState = session ? session.state : 'root';
-          const newData = { ...(sessionData || {}) };
+          // Re-fetch current session state to preserve any composerTelemetry that may have been
+          // set by the intro send earlier in this same request
+          const currentSession = await prisma.session.findUnique({ where: { chatId } });
+          const currentData = (currentSession && currentSession.data) ? currentSession.data : {};
+          const newData = { ...currentData };
+
+          if (introSentNow) {
+            newData.composerTelemetry = {
+              ...(currentData.composerTelemetry || {}),
+              welcomeSuppressed: true
+            };
+          }
 
           // Do not reset the whole flow here; just ensure we don't force handover loops.
           newData.handoverOffered = false;
@@ -9518,10 +9766,35 @@ module.exports = function (provider) {
           logger.warn({ err: e.message }, '[Provider] Failed to persist welcome flag');
         }
 
-        if (!introSentNow) {
-          await sendBotMessage(chatId, welcomeToSend);
-        } else {
-          // Intro already sent earlier in this request; skip welcome to avoid duplicate greeting.
+        // Send welcome even if intro was just sent; use welcomeSuppressed flag to indicate this.
+        // This allows greeting-only to send both intro and welcome as separate messages.
+        await sendBotMessage(chatId, welcomeToSend, {
+          source: 'welcome',
+          sourceType: SOURCE_TYPES.UNKNOWN,
+          sentViaComposer: true,
+          finalPipeline: 'composer->humanizer',
+          welcomeSuppressed: !!introSentNow
+        });
+
+        if (introSentNow) {
+          try {
+            const currentSessionAfterIntro = await prisma.session.findUnique({ where: { chatId } });
+            const currentDataAfterIntro = (currentSessionAfterIntro && currentSessionAfterIntro.data) ? currentSessionAfterIntro.data : {};
+            const patchedData = {
+              ...currentDataAfterIntro,
+              composerTelemetry: {
+                ...(currentDataAfterIntro.composerTelemetry || {}),
+                welcomeSuppressed: true
+              }
+            };
+            await prisma.session.upsert({
+              where: { chatId },
+              create: { chatId, state: currentState, data: patchedData },
+              update: { state: currentState, data: patchedData }
+            });
+          } catch (e) {
+            logger.warn({ err: e && e.message ? e.message : String(e) }, '[Provider] Failed to preserve intro composer telemetry after welcome send');
+          }
         }
       }
     }
@@ -9866,7 +10139,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       // Keep this generous: users often reply much later after reading.
       const pendingFresh = pendingTs && !Number.isNaN(pendingTs.getTime()) ? ((now - pendingTs) / (1000 * 60)) <= 120 : false; // 2 hours
 
-      if (pending && pendingFresh) {
+      if (numericMenusEnabled() && pending && pendingFresh) {
         const raw = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
         const rawNoSpace = raw.replace(/\s+/g, '');
 
@@ -13709,10 +13982,7 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // and keeps the response deterministic.
     if (isPureGreetingRestart(text)) {
       const greetingReply = buildGreetingReply(text);
-      await sendBotMessage(
-        chatId,
-        `${greetingReply} Saya siap membantu seputar ITB STIKOM Bali. Silakan tanyakan apa yang ingin kakak ketahui.`
-      );
+      await sendBotMessage(chatId, greetingReply);
       recordRouteDebugEvent(chatId, { route: 'greeting', text, source: 'router' });
       return res.send({ ok: true, source: 'greeting' });
     }
@@ -13738,12 +14008,13 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
       return res.send({ ok: true, source: 'permission_to_ask' });
     }
 
-    // Deterministic answer for DKV availability (per requirement).
+    // Deterministic answer for DKV in the UTB Double Degree context.
     if (isDkvProgramQuestion(text)) {
       await sendBotMessage(
         chatId,
-        'Ya, tersedia kak. Program studi Desain Komunikasi Visual (DKV) tersedia di ITB STIKOM Bali, dan untuk prodi ini bekerja sama dengan Universitas Teknologi Bandung (UTB).\n\n' +
-          'Kakak mau tanya info yang mana? (biaya / jadwal PMB / syarat & dokumen / kontak PMB)'
+        'DKV (Desain Komunikasi Visual) bukan prodi reguler yang tercantum di ITB STIKOM Bali.\n\n' +
+          'DKV muncul pada konteks Double Degree Nasional dengan Universitas Teknologi Bandung (UTB): di ITB STIKOM Bali jalurnya terkait Bisnis Digital, sedangkan di sisi UTB jurusan yang diambil adalah DKV.\n\n' +
+          'Kakak mau saya jelaskan program Double Degree UTB atau rincian biayanya?'
       );
       return res.send({ ok: true, source: 'dkv_available' });
     }
@@ -15909,14 +16180,11 @@ Pertanyaan terakhir yang tidak bisa dijawab bot:
     // Fallback jika tidak ada data training atau RAG tidak menemukan jawaban
     const fallback = await prisma.setting.findUnique({ where: { key: 'fallback_message' } });
     const shippedFallback = (
-      'Maaf, saya belum dapat menemukan jawaban yang tepat untuk pertanyaan tersebut 🙏\n\n' +
-      'Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan\n' +
-      'dengan lebih spesifik, misalnya:\n' +
-      '  - Nama program studi yang dimaksud\n' +
-      '  - Gelombang pendaftaran\n' +
-      '  - Topik yang ingin diketahui\n\n' +
-      'Atau jika ingin langsung berbicara dengan tim kami, di bawah ini 👇\n\n' +
-      '[ 💬 Hubungi Admin ]'
+      'Maaf, data yang Anda minta tidak tersedia pada sumber yang kami miliki.\n\n' +
+      'Coba periksa kembali detail pertanyaannya (mis. nama program studi, gelombang, atau topik yang dimaksud),\n' +
+      'atau hubungi admin jika ingin bantuan lebih lanjut.\n\n' +
+      '[ Hubungi Admin ]\n\n' +
+      'Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan dengan lebih spesifik.'
     );
 
     const baseFallback = (fallback && fallback.value) ? String(fallback.value || '').trim() : '';

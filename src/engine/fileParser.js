@@ -1130,6 +1130,17 @@ class FileParser {
   // List all training data
   static async listTrainingData() {
     try {
+      const isOptionalFieldUnavailable = (err) => {
+        const msg = err && err.message ? String(err.message) : String(err || '');
+        const code = err && err.code ? String(err.code) : '';
+        return (
+          code === 'P2022' ||
+          /Unknown field|Unknown arg|Unknown argument/i.test(msg) ||
+          /column .*does not exist/i.test(msg) ||
+          /uploadedById|uploadedBy|divisionKey|ragIngest/i.test(msg)
+        );
+      };
+
       try {
         const data = await prisma.trainingData.findMany({
           select: {
@@ -1147,7 +1158,7 @@ class FileParser {
       } catch (e) {
         // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
         const msg = (e && e.message) ? String(e.message) : '';
-        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+        if (isOptionalFieldUnavailable(e)) {
           logger.warn({ err: msg }, '[FileParser] uploader/division fields not available; listing training without extra metadata');
           const data = await prisma.trainingData.findMany({
             select: {

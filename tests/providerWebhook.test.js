@@ -113,6 +113,7 @@ describe('Provider webhook', () => {
     jest.resetModules();
     jest.clearAllMocks();
     global.__provider_route_debug_events = [];
+    global.__provider_rag_all = [];
 
     // Enable bundled index for fee fast-path tests
     process.env.FORCE_BUNDLED_INDEX = 'true';
@@ -194,6 +195,7 @@ describe('Provider webhook', () => {
     }
 
     // Re-require after resetModules so the route picks up mocked modules.
+    // Tests should allow outbound example image URLs; adjust allowlist in global setup if needed.
     providerRouterFactory = require('../src/routes/provider');
     prisma = require('../src/db');
 
@@ -1335,6 +1337,8 @@ describe('Provider webhook', () => {
 
   test('RAG context image marker auto-attaches and triggers sendImage', async () => {
     process.env.ENABLE_RAG = 'true';
+    const prevAllowlist = process.env.WHATSAPP_IMAGE_URL_ALLOWLIST;
+    process.env.WHATSAPP_IMAGE_URL_ALLOWLIST = 'example.com';
     prisma.trainingData.count.mockResolvedValue(1);
 
     provider.sendImage = jest.fn().mockResolvedValue(undefined);
@@ -1358,6 +1362,8 @@ describe('Provider webhook', () => {
       .post('/provider/webhook')
       .send({ chatId: 'user1', text: 'kirim brosur dong' });
 
+    process.env.WHATSAPP_IMAGE_URL_ALLOWLIST = prevAllowlist;
+
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
 
@@ -1376,6 +1382,8 @@ describe('Provider webhook', () => {
 
   test('bare image URL triggers sendImage + removes url from text', async () => {
     process.env.ENABLE_RAG = 'true';
+    const prevAllowlist = process.env.WHATSAPP_IMAGE_URL_ALLOWLIST;
+    process.env.WHATSAPP_IMAGE_URL_ALLOWLIST = 'example.com';
     prisma.trainingData.count.mockResolvedValue(1);
 
     provider.sendImage = jest.fn().mockResolvedValue(undefined);
@@ -1391,6 +1399,8 @@ describe('Provider webhook', () => {
     const res = await request(app)
       .post('/provider/webhook')
       .send({ chatId: 'user1', text: 'kirim brosur ya' });
+
+    process.env.WHATSAPP_IMAGE_URL_ALLOWLIST = prevAllowlist;
 
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
@@ -1979,7 +1989,7 @@ describe('Provider webhook', () => {
     expect(s3.data && s3.data.pendingProgramInfoMenu).toBeUndefined();
   });
 
-  test('faculty question: if RAG says "not in data", route uses website excerpt fallback when enabled', async () => {
+  test('faculty question: if RAG says "not in data", route uses the standard unavailable message when fallback is enabled', async () => {
     process.env.ENABLE_RAG = 'true';
     process.env.ENABLE_WEB_SEARCH_FALLBACK = 'true';
     prisma.trainingData.count.mockResolvedValue(1);
@@ -1993,7 +2003,7 @@ describe('Provider webhook', () => {
     });
 
     const web = require('../src/engine/webSearchFallback');
-    web.webSearchFallbackAnswer.mockResolvedValue({ ok: true, answer: 'WEB SNIPPET ANSWER', intent: 'academics' });
+    web.webSearchFallbackAnswer.mockResolvedValue({ ok: true, answer: 'Maaf, data yang Anda minta tidak tersedia pada sumber yang kami miliki.\n\n[ Hubungi Admin ]', intent: 'academics' });
 
     const res = await request(app)
       .post('/provider/webhook')
@@ -2004,7 +2014,8 @@ describe('Provider webhook', () => {
     expect(res.body.source).toBe('web_search_fallback_after_rag');
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
     const sentText = provider.sendMessage.mock.calls.map((c) => String(c[1] || '')).join('\n');
-    expect(sentText).toContain('WEB SNIPPET ANSWER');
+    expect(sentText).toContain('Maaf, data yang Anda minta tidak tersedia pada sumber yang kami miliki.');
+    expect(sentText).toContain('[ Hubungi Admin ]');
     expect(web.webSearchFallbackAnswer).toHaveBeenCalledTimes(1);
   });
 

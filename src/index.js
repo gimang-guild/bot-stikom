@@ -152,6 +152,7 @@ const providerRouterFactory = require('./routes/provider');
 const adminRouterFactory = require('./routes/admin');
 const watiWebhookRouter = require('./routes/watiWebhook');
 const fonnteWebhookRouter = require('./routes/fonnteWebhook');
+const { prewarmSemanticRag } = require('./engine/semanticRagEngine');
 
 // Middleware: auth, validation, rate limit
 const { verifyToken, createAuthRoute } = require('./middleware/auth');
@@ -657,6 +658,12 @@ const server = app.listen(PORT, async () => {
   // Initialize Redis untuk rate limiting (optional)
   try {
     await initializeRedis();
+    try {
+      const warmed = prewarmSemanticRag();
+      logger.info(warmed, '[SemanticRAG] Prewarm complete');
+    } catch (warmErr) {
+      logger.warn({ err: warmErr && warmErr.message ? warmErr.message : String(warmErr) }, '[SemanticRAG] Prewarm failed');
+    }
     try { console.log('[SERVER_READY]', PORT); } catch (e) {}
   } catch (err) {
     try { console.error('[SERVER_INIT_ERROR] initializeRedis failed', err && err.message ? err.message : err); } catch (e) {}

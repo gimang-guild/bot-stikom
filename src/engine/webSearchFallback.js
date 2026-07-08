@@ -108,6 +108,19 @@ function hostInAllowlist(hostname) {
   return allowlist.some(allowed => h === allowed || h.endsWith('.' + allowed));
 }
 
+function buildUnavailableFallbackMessage() {
+  return [
+    'Maaf, data yang Anda minta tidak tersedia pada sumber yang kami miliki.',
+    '',
+    'Coba periksa kembali detail pertanyaannya (mis. nama program studi, gelombang, atau topik yang dimaksud),',
+    'atau hubungi admin jika ingin bantuan lebih lanjut.',
+    '',
+    '[ Hubungi Admin ]',
+    '',
+    'Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan dengan lebih spesifik.'
+  ].join('\n');
+}
+
 async function isSearchAllowedByRobots(siteUrl) {
   try {
     const u = new URL(siteUrl);
@@ -546,7 +559,7 @@ async function webSearchFallbackAnswer(question, options = null) {
   try {
     const bypassAcademic = String(process.env.BYPASS_WEB_FALLBACK_ACADEMIC || 'true').toLowerCase() === 'true';
     if (bypassAcademic && (intent === 'academics' || intent === 'about')) {
-      return { ok: false, reason: 'bypassed_academic_intent', intent };
+      return { ok: true, answer: buildUnavailableFallbackMessage(), reason: 'bypassed_academic_intent', intent };
     }
   } catch (e) {
     // ignore and continue
@@ -577,9 +590,13 @@ async function webSearchFallbackAnswer(question, options = null) {
       const text = htmlToText(html);
       const snippets = extractRelevantSnippets(text, intent, question);
       if (snippets.length) {
-        const lines = snippets.map(s => `- ${s}`).join('\n');
-        const answer = `Saya menemukan info berikut di website resmi STIKOM Bali:\n\n${lines}\n\nSumber: ${parsed.toString()}`;
-        return { ok: true, answer, sourceUrl: parsed.toString(), intent };
+        return {
+          ok: true,
+          answer: buildUnavailableFallbackMessage(),
+          sourceUrl: parsed.toString(),
+          intent,
+          reason: 'unavailable_message'
+        };
       }
     }
 
@@ -589,12 +606,13 @@ async function webSearchFallbackAnswer(question, options = null) {
       const text = htmlToText(html);
       const snippets = extractRelevantSnippets(text, intent, question);
       if (snippets.length) {
-        const lines = snippets.map(s => `- ${s}`).join('\n');
-        const intro = intent === 'academics'
-          ? 'Saya menemukan info berikut di website resmi STIKOM Bali (tanpa ringkasan AI):'
-          : 'Saya menemukan kutipan berikut di website resmi STIKOM Bali (tanpa ringkasan AI):';
-        const answer = `${intro}\n\n${lines}\n\nSumber: ${parsed.toString()}`;
-        return { ok: true, answer, sourceUrl: parsed.toString(), intent };
+        return {
+          ok: true,
+          answer: buildUnavailableFallbackMessage(),
+          sourceUrl: parsed.toString(),
+          intent,
+          reason: 'unavailable_message'
+        };
       }
     }
 
@@ -605,15 +623,14 @@ async function webSearchFallbackAnswer(question, options = null) {
       return { ok: false, reason: 'no_snippets', sourceUrl: parsed.toString(), intent };
     }
 
-    const blocks = hits
-      .map(h => {
-        const head = h.title ? `${h.title} — ${h.url}` : h.url;
-        return `Sumber: ${head}\n"${h.excerpt}"`;
-      })
-      .join('\n\n');
-
-    const answer = `Saya menemukan kutipan berikut di website resmi STIKOM Bali (tanpa ringkasan AI):\n\n${blocks}`;
-    return { ok: true, answer, sourceUrl: parsed.toString(), intent, hitsCount: hits.length };
+    return {
+      ok: true,
+      answer: buildUnavailableFallbackMessage(),
+      sourceUrl: parsed.toString(),
+      intent,
+      hitsCount: hits.length,
+      reason: 'unavailable_message'
+    };
   } catch (e) {
     logger.warn({ err: e.message }, '[WebSearchFallback] Failed');
     return { ok: false, reason: e.message || 'failed' };

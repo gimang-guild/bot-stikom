@@ -24,6 +24,10 @@ type TrainingItem = {
   id: string
   filename: string
   divisionKey?: string | null
+  ragIngestStatus?: string | null
+  ragIngestError?: string | null
+  ragIngestedAt?: string | null
+  ragChunkCount?: number | null
   active?: boolean
   createdAt?: string
   source?: string
@@ -57,6 +61,10 @@ type TrainingPreviewResponse = {
   filename?: string
   source?: string | null
   divisionKey?: string | null
+  ragIngestStatus?: string | null
+  ragIngestError?: string | null
+  ragIngestedAt?: string | null
+  ragChunkCount?: number | null
   createdAt?: string
   uploadedBy?: {
     id: string
@@ -277,6 +285,7 @@ export default function TrainingDataPage() {
   const [reviewError, setReviewError] = useState<string | null>(null)
   const [isReviewLoading, setIsReviewLoading] = useState(false)
   const [isReviewFull, setIsReviewFull] = useState(false)
+  const [reviewMode, setReviewMode] = useState<'text' | 'file'>('text')
   const [reviewImageUrl, setReviewImageUrl] = useState<string | null>(null)
   const [isReviewAssetLoading, setIsReviewAssetLoading] = useState(false)
   const [deactivatingId, setDeactivatingId] = useState<string | null>(null)
@@ -466,11 +475,13 @@ export default function TrainingDataPage() {
       const res = await adminFetchJson<TrainingPreviewResponse>(`/admin/training/${encodeURIComponent(id)}/preview${qs}`)
       setReview(res || null)
       setIsReviewFull(full)
+      if (!full) setReviewMode('text')
     } catch (e: any) {
       const msg = e && e.bodyText ? e.bodyText : (e && e.message ? e.message : 'Failed to load review')
       setReviewError(formatApiErrorText(msg))
       setReview(null)
       setIsReviewFull(false)
+      setReviewMode('text')
     } finally {
       setIsReviewLoading(false)
     }
@@ -710,6 +721,7 @@ export default function TrainingDataPage() {
         : ''
 
       const status = it.active === false ? 'inactive' : 'active'
+      const ragStatus = String(it.ragIngestStatus || 'unknown').toLowerCase()
 
       return {
         id: it.id,
@@ -720,6 +732,10 @@ export default function TrainingDataPage() {
         createdDate,
         createdAtMs: created && !Number.isNaN(created.getTime()) ? created.getTime() : null,
         status,
+        ragStatus,
+        ragIngestError: it.ragIngestError || '',
+        ragIngestedAt: it.ragIngestedAt || '',
+        ragChunkCount: typeof it.ragChunkCount === 'number' ? it.ragChunkCount : null,
       }
     })
   }, [items])
@@ -767,8 +783,10 @@ export default function TrainingDataPage() {
     const total = sortedRows.length
     const active = sortedRows.filter((r) => (r as any).status === 'active').length
     const inactive = sortedRows.filter((r) => (r as any).status === 'inactive').length
+    const indexed = sortedRows.filter((r) => (r as any).ragStatus === 'success').length
+    const ingestFailed = sortedRows.filter((r) => ['failed', 'rejected'].includes((r as any).ragStatus)).length
     const sources = new Set(sortedRows.map((r: any) => (r.source || '').toString()).filter(Boolean)).size
-    return { total, active, inactive, sources }
+    return { total, active, inactive, indexed, ingestFailed, sources }
   }, [sortedRows])
 
   return (
@@ -1208,7 +1226,7 @@ export default function TrainingDataPage() {
       </Card>
 
       {/* Stats */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
+      <div className="grid grid-cols-1 md:grid-cols-5 gap-6">
         <Card className="p-4">
           <p className="text-sm text-muted-foreground">Total Datasets</p>
           <p className="text-2xl font-bold mt-2">{stats.total}</p>
@@ -1220,6 +1238,14 @@ export default function TrainingDataPage() {
         <Card className="p-4">
           <p className="text-sm text-muted-foreground">Inactive</p>
           <p className="text-2xl font-bold mt-2">{stats.inactive}</p>
+        </Card>
+        <Card className="p-4">
+          <p className="text-sm text-muted-foreground">RAG Indexed</p>
+          <p className="text-2xl font-bold mt-2">{stats.indexed}</p>
+        </Card>
+        <Card className="p-4">
+          <p className="text-sm text-muted-foreground">RAG Failed</p>
+          <p className="text-2xl font-bold mt-2">{stats.ingestFailed}</p>
         </Card>
         <Card className="p-4">
           <p className="text-sm text-muted-foreground">Sources</p>
@@ -1250,6 +1276,7 @@ export default function TrainingDataPage() {
                   setReview(null)
                   setReviewError(null)
                   setIsReviewFull(false)
+                  setReviewMode('text')
                 }}
                 disabled={isReviewLoading && !review}
               >
@@ -1270,17 +1297,37 @@ export default function TrainingDataPage() {
             <div className="rounded-lg border border-border p-4">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                  <p className="text-sm font-medium">Extracted Text</p>
+                  <p className="text-sm font-medium">{reviewMode === 'text' ? 'Preview Text' : 'Preview File'}</p>
                   <Badge variant="outline">
                     {typeof review.source === 'string' && review.source.trim() ? review.source : 'upload'}
                   </Badge>
+                  {review.ragIngestStatus ? (
+                    <Badge variant={review.ragIngestStatus === 'success' ? 'default' : 'secondary'}>
+                      RAG: {review.ragIngestStatus}
+                      {typeof review.ragChunkCount === 'number' && review.ragIngestStatus === 'success' ? ` (${review.ragChunkCount})` : ''}
+                    </Badge>
+                  ) : null}
                   {typeof review.truncated === 'boolean' ? (
                     <Badge variant={review.truncated ? 'secondary' : 'outline'}>
                       {review.truncated ? 'Preview' : 'Full'}
                     </Badge>
                   ) : null}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant={reviewMode === 'text' ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setReviewMode('text')}
+                  >
+                    Text
+                  </Button>
+                  <Button
+                    variant={reviewMode === 'file' ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setReviewMode('file')}
+                  >
+                    File
+                  </Button>
                   {review.truncated && !isReviewFull ? (
                     <Button
                       variant="outline"
@@ -1298,7 +1345,22 @@ export default function TrainingDataPage() {
                 {(() => {
                   const fn = String(review.filename || '').toLowerCase()
                   const inlineable = /\.(jpe?g|png|gif|webp|svg|pdf)$/i.test(fn)
-                  if (inlineable) {
+                  if (reviewMode === 'file') {
+                    if (!inlineable) {
+                      return (
+                        <div className="h-72 flex flex-col items-center justify-center gap-2 text-center">
+                          <p className="text-sm text-muted-foreground">Preview file asli hanya tersedia untuk gambar dan PDF.</p>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void downloadTrainingData(review.id)}
+                            disabled={downloadingTrainingId === review.id}
+                          >
+                            {downloadingTrainingId === review.id ? 'Downloading...' : 'Download File'}
+                          </Button>
+                        </div>
+                      )
+                    }
                     if (isReviewAssetLoading) {
                       return (
                         <div className="h-72 flex items-center justify-center"><p className="text-sm text-muted-foreground">Loading preview…</p></div>
@@ -1326,9 +1388,21 @@ export default function TrainingDataPage() {
                   }
 
                   return (
-                    <ScrollArea className="h-72">
-                      <pre className="text-sm whitespace-pre-wrap">{String(review.preview || '')}</pre>
-                    </ScrollArea>
+                    <div>
+                      {review.ragIngestStatus === 'rejected' && review.ragIngestError ? (
+                        <div className="mb-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                          {review.ragIngestError}
+                        </div>
+                      ) : null}
+                      {review.ragIngestStatus === 'success' && review.ragChunkCount === 0 ? (
+                        <div className="mb-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
+                          File berhasil diproses, tetapi tidak ada chunk baru yang masuk ke index. Biasanya karena isi file duplikat atau semua potongan teks sudah pernah di-index.
+                        </div>
+                      ) : null}
+                      <ScrollArea className="h-72">
+                        <pre className="text-sm whitespace-pre-wrap">{String(review.preview || '').trim() || 'Tidak ada teks hasil parse/OCR yang tersimpan untuk dataset ini.'}</pre>
+                      </ScrollArea>
+                    </div>
                   )
                 })()}
               </div>
@@ -1336,6 +1410,7 @@ export default function TrainingDataPage() {
               {typeof review.length === 'number' ? (
                 <p className="mt-3 text-xs text-muted-foreground">
                   Total chars: {review.length}{review.truncated ? ' (preview shown)' : ''}
+                  {typeof review.ragChunkCount === 'number' ? ` | RAG chunks: ${review.ragChunkCount}` : ''}
                 </p>
               ) : null}
             </div>
@@ -1379,25 +1454,26 @@ export default function TrainingDataPage() {
                   <TableHead>Uploaded By</TableHead>
                   <TableHead>Created</TableHead>
                   <TableHead>Status</TableHead>
+                  <TableHead>RAG</TableHead>
                   <TableHead className="w-24">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {itemsError ? (
                   <TableRow>
-                    <TableCell colSpan={7} className="text-sm text-muted-foreground">{itemsError}</TableCell>
+                    <TableCell colSpan={8} className="text-sm text-muted-foreground">{itemsError}</TableCell>
                   </TableRow>
                 ) : null}
 
                 {!itemsError && items === null ? (
                   <TableRow>
-                    <TableCell colSpan={7} className="text-sm text-muted-foreground">Loading…</TableCell>
+                    <TableCell colSpan={8} className="text-sm text-muted-foreground">Loading...</TableCell>
                   </TableRow>
                 ) : null}
 
                 {!itemsError && items !== null && pagedRows.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={7} className="text-sm text-muted-foreground">No training datasets yet.</TableCell>
+                    <TableCell colSpan={8} className="text-sm text-muted-foreground">No training datasets yet.</TableCell>
                   </TableRow>
                 ) : null}
 
@@ -1420,6 +1496,31 @@ export default function TrainingDataPage() {
                         )}
                         {(data as any).status}
                       </Badge>
+                    </TableCell>
+                    <TableCell>
+                      {(() => {
+                        const ragStatus = String((data as any).ragStatus || 'unknown').toLowerCase()
+                        const isOk = ragStatus === 'success'
+                        const isBad = ragStatus === 'failed' || ragStatus === 'rejected'
+                        const chunkCount = (data as any).ragChunkCount
+                        const title = (data as any).ragIngestError || (data as any).ragIngestedAt || ''
+
+                        return (
+                          <Badge
+                            variant={isOk ? 'default' : 'secondary'}
+                            className="gap-1"
+                            title={title}
+                          >
+                            {isOk ? (
+                              <CheckCircle className="h-3 w-3" />
+                            ) : isBad ? (
+                              <AlertCircle className="h-3 w-3" />
+                            ) : null}
+                            {ragStatus}
+                            {typeof chunkCount === 'number' && isOk ? ` (${chunkCount})` : ''}
+                          </Badge>
+                        )
+                      })()}
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-2">

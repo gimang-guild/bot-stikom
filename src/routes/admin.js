@@ -132,6 +132,17 @@ module.exports = function (provider) {
     return allowed.has(k) ? k : null;
   }
 
+  function isTrainingOptionalFieldUnavailableError(err) {
+    const msg = err && err.message ? String(err.message) : String(err || '');
+    const code = err && err.code ? String(err.code) : '';
+    return (
+      code === 'P2022' ||
+      /Unknown field|Unknown arg|Unknown argument/i.test(msg) ||
+      /column .*does not exist/i.test(msg) ||
+      /ragIngest|uploadedById|uploadedBy|divisionKey/i.test(msg)
+    );
+  }
+
   // RBAC: non-admin roles only have access to Dashboard + Training Data
   router.use((req, res, next) => {
     try {
@@ -1831,6 +1842,46 @@ router.post('/training/url', async (req, res, next) => {
     }
   });
 
+  // RAG: status endpoint - index overview and training counts
+  router.get('/training/rag-status', async (req, res, next) => {
+    try {
+      const { loadIndex, getIndexPath } = require('../engine/ragEngine');
+      const indexPath = getIndexPath();
+      let index = [];
+      try {
+        index = Array.isArray(await loadIndex()) ? await loadIndex() : [];
+      } catch (e) {
+        index = [];
+      }
+
+      const indexCount = Array.isArray(index) ? index.length : 0;
+      const sampleFiles = Array.from(new Set((index || []).map(i => i && i.filename ? i.filename : null).filter(Boolean))).slice(0, 20);
+
+      let stat = null;
+      try {
+        stat = await fs.stat(indexPath);
+      } catch (e) {
+        stat = null;
+      }
+
+      const totalCount = await prisma.trainingData.count().catch(() => 0);
+      const activeCount = await prisma.trainingData.count({ where: { active: true } }).catch(() => 0);
+
+      res.send({
+        ok: true,
+        indexPath,
+        indexCount,
+        indexSizeBytes: stat ? stat.size : null,
+        sampleFiles,
+        trainingTotal: totalCount,
+        trainingActive: activeCount
+      });
+    } catch (err) {
+      console.error('[GET /admin/training/rag-status] Error:', err && err.message ? err.message : err);
+      next(err);
+    }
+  });
+
   // RAG: evaluation queue (low-confidence / no-match questions)
   router.get('/rag/eval', async (req, res, next) => {
     try {
@@ -1914,6 +1965,10 @@ router.get('/training', async (req, res, next) => {
             id: true,
             filename: true,
             divisionKey: true,
+            ragIngestStatus: true,
+            ragIngestError: true,
+            ragIngestedAt: true,
+            ragChunkCount: true,
             active: true,
             createdAt: true,
             source: true,
@@ -1925,7 +1980,7 @@ router.get('/training', async (req, res, next) => {
         return res.send(items);
       } catch (e) {
         const msg = (e && e.message) ? String(e.message) : '';
-        if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+        if (isTrainingOptionalFieldUnavailableError(e)) {
           const items = await FileParser.listTrainingData();
           return res.send(items);
         }
@@ -1948,6 +2003,10 @@ router.get('/training', async (req, res, next) => {
           id: true,
           filename: true,
           divisionKey: true,
+          ragIngestStatus: true,
+          ragIngestError: true,
+          ragIngestedAt: true,
+          ragChunkCount: true,
           active: true,
           createdAt: true,
           source: true,
@@ -1958,7 +2017,7 @@ router.get('/training', async (req, res, next) => {
       });
     } catch (e) {
       const msg = (e && e.message) ? String(e.message) : '';
-      if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+      if (isTrainingOptionalFieldUnavailableError(e)) {
         // Legacy schema/client: deny list for non-admin to avoid leaking training data.
         return res.send([]);
       }
@@ -1985,7 +2044,11 @@ router.get('/training/:id/preview', async (req, res, next) => {
           filename: true,
           content: true,
           source: true,
-            divisionKey: true,
+          divisionKey: true,
+          ragIngestStatus: true,
+          ragIngestError: true,
+          ragIngestedAt: true,
+          ragChunkCount: true,
           createdAt: true,
           uploadedById: true,
           uploadedBy: { select: { id: true, username: true, displayName: true, role: true } }
@@ -1994,7 +2057,7 @@ router.get('/training/:id/preview', async (req, res, next) => {
     } catch (e) {
       // Backward compatibility: older Prisma client/schema may not have uploadedById yet.
       const msg = (e && e.message) ? String(e.message) : '';
-      if (msg.includes('Unknown field') && (msg.includes('uploadedById') || msg.includes('uploadedBy') || msg.includes('divisionKey'))) {
+      if (isTrainingOptionalFieldUnavailableError(e)) {
         training = await prisma.trainingData.findUnique({
           where: { id: trainingId },
           select: {
@@ -2043,6 +2106,10 @@ router.get('/training/:id/preview', async (req, res, next) => {
       filename: training.filename,
       source: training.source,
       divisionKey: training.divisionKey || null,
+      ragIngestStatus: training.ragIngestStatus || null,
+      ragIngestError: training.ragIngestError || null,
+      ragIngestedAt: training.ragIngestedAt || null,
+      ragChunkCount: typeof training.ragChunkCount === 'number' ? training.ragChunkCount : null,
       createdAt: training.createdAt,
       uploadedById: training.uploadedById || null,
       uploadedBy: training.uploadedBy || null,

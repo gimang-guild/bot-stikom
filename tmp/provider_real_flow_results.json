@@ -5,7 +5,7 @@
     "status": 200,
     "body": {
       "ok": true,
-      "ragUsed": true
+      "source": "rag-pmb-info"
     }
   },
   {
@@ -24,8 +24,10 @@
     "status": 200,
     "body": {
       "ok": true,
-      "ragUsed": false,
-      "source": "fallback"
+      "source": "fast_fee_breakdown_with_gelombang",
+      "program": "Teknologi Informasi",
+      "choice": "breakdown",
+      "gelombang": "IIC"
     }
   },
   {
@@ -34,7 +36,7 @@
     "status": 200,
     "body": {
       "ok": true,
-      "ragUsed": true
+      "source": "rag-program-comparison"
     }
   },
   {

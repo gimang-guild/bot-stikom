@@ -49,9 +49,10 @@ function sanitizeWhatsappText(input) {
   // Normalize non-breaking spaces
   text = text.replace(/\u00A0/g, ' ');
 
-  // Convert common bullet variants that start with '* ' into '- '
-  text = text.replace(/^\s*\*\s+/gm, '- ');
-  text = text.replace(/^\s*[-•]\s*\*\s+/gm, '- ');
+  // Preserve WhatsApp-style list bullets that start with "* ".
+  // Other markdown emphasis is still cleaned below.
+  text = text.replace(/^\s*\*\s+/gm, '* ');
+  text = text.replace(/^\s*[-•]\s*\*\s+/gm, '* ');
 
   // Strip Markdown headings at start-of-line (e.g., "## Title" -> "Title").
   // Keep conservative: only remove leading # when it is a heading marker.
@@ -243,7 +244,7 @@ function sanitizeWhatsappText(input) {
 
   for (let i = 0; i < lines.length; i++) {
     // Keep list lines already cleaned above.
-    const isListLine = /^\s*(?:[-•]|\d+[.)])\s+/.test(lines[i]);
+    const isListLine = /^\s*(?:\*|-|•|\d+[.)])\s+/.test(lines[i]);
     if (isListLine) continue;
     if (excessive) continue;
     lines[i] = normalizeInlineAsteriskEmphasis(lines[i]);
@@ -256,7 +257,7 @@ function sanitizeWhatsappText(input) {
     const line = lines[i];
     const prev = out.length > 0 ? out[out.length - 1] : '';
     const isHeader = /^\s*(?:\d+\)\s+)?[A-Za-zÀ-ÿ0-9].{0,80}:\s*$/.test(line) || /^\s*\d+\)\s+/.test(line);
-    const isList = /^\s*(?:-|\d+\))\s+/.test(line);
+    const isList = /^\s*(?:\*|-|\d+\))\s+/.test(line);
 
     // Look-ahead: if a header is followed by a list, add a blank line AFTER header.
     // This makes WA messages easier to scan.
@@ -268,10 +269,10 @@ function sanitizeWhatsappText(input) {
         break;
       }
     }
-    const nextIsList = /^\s*(?:-|\d+\))\s+/.test(nextNonEmpty);
+    const nextIsList = /^\s*(?:\*|-|\d+\))\s+/.test(nextNonEmpty);
     const nextIsParagraph = nextNonEmpty && !nextIsList;
 
-    if (line && ((isHeader && prev) || (isList && prev && !/^\s*$/.test(prev) && !/^\s*(?:-|\d+\))\s+/.test(prev)))) {
+    if (line && ((isHeader && prev) || (isList && prev && !/^\s*$/.test(prev) && !/^\s*(?:\*|-|\d+\))\s+/.test(prev)))) {
       out.push('');
     }
 

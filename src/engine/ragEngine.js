@@ -98,6 +98,100 @@ function getRandomTemplate(category) {
   return templates[Math.floor(Math.random() * templates.length)];
 }
 
+function buildUnavailableFallbackMessage() {
+  return [
+    'Maaf, data yang Anda minta tidak tersedia pada sumber yang kami miliki.',
+    '',
+    'Coba periksa kembali detail pertanyaannya (mis. nama program studi, gelombang, atau topik yang dimaksud),',
+    'atau hubungi admin jika ingin bantuan lebih lanjut.',
+    '',
+    '[ Hubungi Admin ]',
+    '',
+    'Agar saya bisa membantu lebih baik, coba tuliskan pertanyaan dengan lebih spesifik.'
+  ].join('\n');
+}
+
+function trySimpleGuardAnswer(question) {
+  const raw = String(question || '').trim();
+  if (!raw) return null;
+  const normalized = raw
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  if (/\b(terima\s*(?:kasih|ksih|ksh)|terimakasih|makasih|mksh|mksih|thanks|thank\s+you|thx)\b/i.test(normalized)) {
+    return {
+      answer: 'Sama-sama, Kak. Kalau ada yang ingin ditanyakan lagi seputar ITB STIKOM Bali, saya siap bantu.',
+      source: 'rag-small-talk'
+    };
+  }
+
+  if (/^(oke|ok|okay|okey|siap|baik|sip|mantap|noted|iya|ya|y)$/i.test(normalized)) {
+    return {
+      answer: 'Baik, Kak. Silakan lanjutkan kalau ada yang ingin ditanyakan seputar ITB STIKOM Bali.',
+      source: 'rag-small-talk'
+    };
+  }
+
+  if (/\b(stikoman|stikomman)\b/i.test(normalized) && /\b(tau|tahu|kenal|apa|siapa|itu)\b/i.test(normalized)) {
+    return {
+      answer: 'Kalau yang kakak maksud "Stikoman", itu biasanya dipakai sebagai sebutan informal untuk warga/mahasiswa/keluarga STIKOM Bali. Untuk info resmi kampus, saya bisa bantu jelaskan seputar prodi, PMB, biaya, beasiswa, jadwal pendaftaran, atau UKM.',
+      source: 'rag-small-talk'
+    };
+  }
+
+  if (/\b(apa\s+kabar|apa\s+khabar|kabar\s+apa|khabar\s+apa|gimana\s+kabar|gimana\s+khabar|kabar\s+kamu|khabar\s+kamu|kbr|bagaimana\s+kabar|bagaimana\s+khabar)\b/i.test(normalized)) {
+    return { answer: 'Baik, ada yang bisa saya bantu?', source: 'rag-small-talk' };
+  }
+
+  if (/^(halo+|hallo+|hai|hi|hello)(\s+(kak|min|admin|tiko|pagi|siang|sore|malam))*$/i.test(normalized)) {
+    return {
+      answer: 'Halo Kak, saya Tiko, asisten informasi ITB STIKOM Bali. Saya bisa bantu seputar PMB, rincian biaya, program studi, jadwal pendaftaran, beasiswa, dan informasi kampus.',
+      source: 'rag-greeting'
+    };
+  }
+
+  if (/\b(d2|diploma\s*2|diploma\s+dua)\b/i.test(normalized)) {
+    return {
+      answer: 'ITB STIKOM Bali tidak memiliki program D2. Program diploma yang tersedia adalah D3 Manajemen Informatika.',
+      source: 'rag-unsupported-program'
+    };
+  }
+
+  const partnerDoubleDegreeContext = /\b((double|dual)\s*degree|dd)\b/i.test(normalized) && /\b(utb|universitas\s+teknologi\s+bandung|dnui|dalian\s+neusoft|help\s+university)\b/i.test(normalized);
+  const mentionsKnownOtherCampus = /\b(universitas\s+udayana|udayana|unud|universitas\s+indonesia|ui\b|universitas\s+gadjah\s+mada|ugm\b|universitas\s+airlangga|unair\b|institut\s+pertanian\s+bogor|ipb\b|universitas\s+pendidikan\s+ganesha|undiksha\b|politeknik\s+negeri\s+bali|pnb\b|universitas\s+terbuka|institut\s+teknologi\s+bandung|itb\b(?!\s*stikom)|binus|telkom\s+university|undiknas|warmadewa)\b/i.test(normalized);
+  const mentionsGenericOtherCampus = /\b(universitas|institut|politeknik|kampus)\s+(?!(teknologi\s+dan\s+bisnis\s+)?stikom\b|itb\s+stikom\b|teknologi\s+bandung\b|dalian\b|help\b|renon\b|jimbaran\b|abiansemal\b)[a-z0-9]+/i.test(normalized) && !/\b(stikom|itb\s*stikom)\b/i.test(normalized);
+  const mentionsOtherCampus = !partnerDoubleDegreeContext && (mentionsKnownOtherCampus || mentionsGenericOtherCampus);
+  const asksCampusPrograms = /\b(jurusan|prodi|program\s+studi|fakultas|biaya|pendaftaran|akreditasi|kuliah)\b/i.test(normalized);
+  if (mentionsOtherCampus && asksCampusPrograms) {
+    return {
+      answer: 'Maaf, saya hanya bisa berdiskusi tentang ITB STIKOM Bali. Kalau kakak ingin tahu jurusan yang ada di ITB STIKOM Bali, saya bisa bantu jelaskan.',
+      source: 'rag-out-of-domain'
+    };
+  }
+
+  return null;
+}
+
+function buildPmbOverviewAnswer() {
+  return [
+    'PMB adalah singkatan dari Penerimaan Mahasiswa Baru, yaitu proses penerimaan calon mahasiswa yang ingin mendaftar kuliah di ITB STIKOM Bali.',
+    '',
+    'Dalam konteks PMB, kakak bisa bertanya tentang:',
+    '',
+    '* Jalur Pendaftaran: alur daftar, cara mendaftar, dan langkah berikutnya',
+    '* Jadwal pendaftaran: gelombang yang sedang buka, tanggal mulai, dan batas akhir',
+    '* Program Studi: pilihan S1, D3, S2, dan Double Degree',
+    '* Rincian biaya: pendaftaran, DPP, biaya awal masuk, dan biaya per semester',
+    '* Beasiswa/potongan: KIP, 1K1S, prestasi, yayasan, dan potongan berdasarkan gelombang',
+    '* Syarat dan dokumen pendaftaran',
+    '* Kontak atau bantuan admin PMB',
+    '',
+    'Kalau kakak ingin info yang lebih spesifik, silakan tanya misalnya: “jadwal PMB sekarang gelombang berapa?”, “rincian biaya SI gelombang 2B?”, atau “apa saja syarat pendaftaran?”'
+  ].join('\n');
+}
+
 function buildFeeAnswer(items, options = {}) {
   const {
     programName = 'program studi',
@@ -581,6 +675,7 @@ function normalizeProgramLabel(raw) {
     { pattern: /(?:program\s+studi|prodi|jurusan)\s+komputer\b/, alias: 'SK' },
     { pattern: /(?:sistem\s+informasi|\bsi\b)/, alias: 'SI' },
     { pattern: /(?:teknologi\s+informasi|\bti\b)/, alias: 'TI' },
+    { pattern: /(?:teknik\s+informatika|teknik\s+informatic|teknik\s+info)/, alias: 'TI' },
     { pattern: /(?:program\s+studi|prodi|jurusan)\s+digital\b/, alias: 'BD' },
     { pattern: /(?:bisnis\s+digital|\bbd\b)/, alias: 'BD' },
     { pattern: /(?:teknologi\s+rekayasa\s+perangkat\s+lunak|\btrpl\b)/, alias: 'TRPL' },
@@ -641,6 +736,24 @@ function getCanonicalProgramName(programAlias) {
     AN: 'ANIMASI',
     TRPL: 'TEKNOLOGI_REKAYASA_PERANGKAT_LUNAK',
     TK: 'TEKNOLOGI_KOMPUTER'
+  };
+  return mapping[String(programAlias).toUpperCase()] || null;
+}
+
+function getDisplayProgramName(programAlias) {
+  if (!programAlias) return null;
+  const mapping = {
+    SI: 'Sistem Informasi',
+    TI: 'Teknologi Informasi',
+    MI: 'Manajemen Informatika',
+    SK: 'Sistem Komputer',
+    BD: 'Bisnis Digital',
+    DKV: 'Desain Komunikasi Visual',
+    DG: 'Desain Grafis',
+    MM: 'Multimedia',
+    AN: 'Animasi',
+    TRPL: 'Teknologi Rekayasa Perangkat Lunak',
+    TK: 'Teknologi Komputer'
   };
   return mapping[String(programAlias).toUpperCase()] || null;
 }
@@ -1276,12 +1389,12 @@ function extractCurrentUserQuestionText(rawQuestion) {
 
   // Some contextual prompts wrap the current user text in quotes.
   // Example: Balasan user saat ini: "apa itu rpl?"
-  if ((best.startsWith('"') && best.endsWith('"')) || (best.startsWith('ΓÇ£') && best.endsWith('ΓÇ¥'))) {
+  if ((best.startsWith('"') && best.endsWith('"')) || (best.startsWith('GÇ£') && best.endsWith('GÇ¥'))) {
     best = best.slice(1, -1).trim();
   }
   // If the line starts with a quote but doesn't end with one (truncated prompt), strip leading.
-  if (best.startsWith('"') || best.startsWith('ΓÇ£')) best = best.slice(1).trim();
-  if (best.endsWith('"') || best.endsWith('ΓÇ¥')) best = best.slice(0, -1).trim();
+  if (best.startsWith('"') || best.startsWith('GÇ£')) best = best.slice(1).trim();
+  if (best.endsWith('"') || best.endsWith('GÇ¥')) best = best.slice(0, -1).trim();
 
   return best;
 }
@@ -1324,7 +1437,7 @@ function extractDualDegreeProgramsFromIndex() {
   if (found.utb) {
     programs.push({
       key: 'utb',
-      line: 'Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) - Prodi: Bisnis Digital'
+      line: 'Dual Degree (National Class) dengan Universitas Teknologi Bandung (UTB) - di UTB mengambil DKV (Desain Komunikasi Visual)'
     });
   }
   if (found.dnui) {
@@ -1426,7 +1539,7 @@ function normalizeAccreditationProgramFromQuestion(qLower) {
 }
 
 function extractAccreditationFromIndex(indexForQuery, programInfo) {
-  const list = Array.isArray(indexForQuery) ? indexForQuery : [];
+  const list = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
   const prog = programInfo && typeof programInfo === 'object' ? programInfo : null;
   if (!prog || !prog.key) return null;
 
@@ -1456,17 +1569,27 @@ function extractAccreditationFromIndex(indexForQuery, programInfo) {
   const candidates = [];
   for (const it of list) {
     const chunk = it && typeof it.chunk === 'string' ? it.chunk : '';
-    if (!chunk || !chunk.trim()) continue;
-    const lower = chunk.toLowerCase();
-    if (!hasAlias(lower)) continue;
-    if (!looksAccred(lower)) continue;
-    candidates.push({ id: it.id, trainingId: it.trainingId, chunk });
+    const fname = it && it.filename ? String(it.filename) : '';
+    if (!chunk && !fname) continue;
+    const lower = String(chunk || '').toLowerCase();
+    const nameLower = String(fname || '').toLowerCase();
+    // Prefer chunks that contain both the program alias and accreditation keywords.
+    if (hasAlias(lower) && looksAccred(lower)) {
+      candidates.push({ id: it.id, trainingId: it.trainingId, chunk, filename: fname });
+      continue;
+    }
+    // Also accept when filename contains the program alias and chunk mentions accreditation.
+    if (nameLower && hasAlias(nameLower) && looksAccred(lower)) {
+      candidates.push({ id: it.id, trainingId: it.trainingId, chunk, filename: fname });
+      continue;
+    }
   }
 
-  // If we couldn't find a direct match (OCR noise), fall back to accreditation-only chunks.
+  // Fallback: if no direct candidates, allow any chunk that mentions accreditation
+  // and either contains the alias (best) or has filename containing alias.
   const pool = candidates.length > 0 ? candidates : list
-    .map(it => ({ id: it && it.id, trainingId: it && it.trainingId, chunk: it && typeof it.chunk === 'string' ? it.chunk : '' }))
-    .filter(it => it.chunk && it.chunk.trim() && looksAccred(it.chunk) && hasAlias(it.chunk));
+    .map(it => ({ id: it && it.id, trainingId: it && it.trainingId, chunk: it && typeof it.chunk === 'string' ? it.chunk : '', filename: it && it.filename ? String(it.filename) : '' }))
+    .filter(it => it.chunk && it.chunk.trim() && looksAccred(it.chunk) && (hasAlias(String(it.chunk).toLowerCase()) || (it.filename && hasAlias(String(it.filename).toLowerCase()))));
 
   if (!pool || pool.length === 0) {
     cachedAccreditationByProgramHash = hash;
@@ -1487,8 +1610,8 @@ function extractAccreditationFromIndex(indexForQuery, programInfo) {
   ];
 
   const dateRangePatterns = [
-    /\bberlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+[A-Za-z├Ç-├┐]+\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|ΓÇô|-)\s*\b(\d{1,2}\s+[A-Za-z├Ç-├┐]+\s+\d{4})\b/i,
-    /\bmasa\s+berlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+[A-Za-z├Ç-├┐]+\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|ΓÇô|-)\s*\b(\d{1,2}\s+[A-Za-z├Ç-├┐]+\s+\d{4})\b/i,
+    /\bberlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+(?:jan|feb|mar|apr|mei|jun|jul|agu|sep|okt|nov|des)[a-z]*\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|-)\s*\b(\d{1,2}\s+(?:jan|feb|mar|apr|mei|jun|jul|agu|sep|okt|nov|des)[a-z]*\s+\d{4})\b/i,
+    /\bmasa\s+berlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+(?:jan|feb|mar|apr|mei|jun|jul|agu|sep|okt|nov|des)[a-z]*\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|-)\s*\b(\d{1,2}\s+(?:jan|feb|mar|apr|mei|jun|jul|agu|sep|okt|nov|des)[a-z]*\s+\d{4})\b/i,
   ];
 
   let best = null;
@@ -1516,7 +1639,7 @@ function extractAccreditationFromIndex(indexForQuery, programInfo) {
     for (const re of dateRangePatterns) {
       const m = re.exec(txt);
       if (m && m[1] && m[2]) {
-        validity = `${String(m[1]).trim()} ΓÇô ${String(m[2]).trim()}`;
+        validity = `${String(m[1]).trim()} GÇô ${String(m[2]).trim()}`;
         break;
       }
     }
@@ -1573,7 +1696,12 @@ function tryStructuredAccreditationAnswer(question, indexForQuery) {
   }
 
   const found = extractAccreditationFromIndex(indexForQuery, prog);
-  if (!found || !found.grade) return null;
+  if (!found || !found.grade) {
+    return {
+      answer: `Maaf, data akreditasi Prodi ${prog.label} tidak tersedia pada sumber yang kami miliki.`,
+      source: 'rag-accreditation-no-data'
+    };
+  }
 
   const parts = [`Akreditasi Prodi ${found.programLabel}: ${found.grade}.`];
   if (found.sk) parts.push(`Nomor SK: ${found.sk}.`);
@@ -1582,6 +1710,44 @@ function tryStructuredAccreditationAnswer(question, indexForQuery) {
   return {
     answer: parts.join('\n'),
     source: 'rag-accreditation'
+  };
+}
+
+function tryStructuredCampusLocationAnswer(question, indexForQuery) {
+  const q = extractCurrentUserQuestionText(question) || '';
+  const qLower = normalizeIndonesianQuestionText(q);
+  if (!qLower.trim()) return null;
+  if (!/\b(lokasi|alamat|kampus|dimana|where|letak)\b/i.test(qLower)) return null;
+  if (!/\b(stikom|itb\s*stikom|itb\s*stikom\s*bali|stikom\s*bali)\b/i.test(qLower)) return null;
+
+  const list = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
+  const chunks = Array.isArray(list) ? list : [];
+  const foundLocations = [];
+
+  for (const item of chunks) {
+    const chunk = String(item && item.chunk ? item.chunk : '');
+    if (!chunk) continue;
+    const lower = chunk.toLowerCase();
+    if (!/(itb|stikom|kampus|denpasar|jimbaran|abiansemal|renon)/i.test(lower)) continue;
+
+    if (/denpasar/i.test(lower)) foundLocations.push('Denpasar');
+    if (/jimbaran/i.test(lower)) foundLocations.push('Jimbaran');
+    if (/abiansemal/i.test(lower)) foundLocations.push('Abiansemal');
+    if (/renon/i.test(lower)) foundLocations.push('Renon');
+  }
+
+  const uniqueLocations = [...new Set(foundLocations.filter(Boolean))];
+  if (uniqueLocations.length === 0) return null;
+
+  const locationText = uniqueLocations.join(', ');
+  const lines = [];
+  lines.push('ITB STIKOM Bali memiliki kampus yang terhubung dengan beberapa lokasi utama di Bali.');
+  lines.push(`Lokasi yang terdeteksi dari sumber yang tersedia: ${locationText}.`);
+  lines.push('Informasi ini bisa dipakai sebagai petunjuk awal; untuk alamat lengkap dan rute, sebaiknya cek dokumen resmi atau hubungi admin kampus.');
+
+  return {
+    answer: lines.join('\n'),
+    source: 'rag-campus-location'
   };
 }
 
@@ -1782,7 +1948,7 @@ function pickEvidenceLines(blockText, questionText) {
     if (nl >= 0) phrase = phrase.slice(0, nl);
     phrase = phrase.replace(/\s{2,}/g, ' ').trim();
     if (phrase.length < 6) continue;
-    if (phrase.length > 70) phrase = phrase.slice(0, 70).trim() + 'ΓÇª';
+    if (phrase.length > 70) phrase = phrase.slice(0, 70).trim() + 'GÇª';
     phrases.push(phrase);
     if (phrases.length >= 180) break;
   }
@@ -1817,7 +1983,7 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   // Example target:
   // "kalo suka buat konten di instagram cocoknya masuk jurusan apa?"
   const hasRecommendationIntent = /(cocok|cocoknya|cocokan|cocokin|masuk|ambil|pilih|rekomendasi|saran)/i.test(qLower);
-  const hasHobbySignal = /(hobi|suka|minat|senang|gemar|aktivitas|kegiatan|pekerjaan|kerja)/i.test(qLower);
+  const hasHobbySignal = /(hobi|hobby|suka|minat|senang|gemar|aktivitas|kegiatan|pekerjaan|kerja)/i.test(qLower);
   const looksLikeCurriculumDetail = /\b(belajar\s+apa(?:\s+saja)?|mata\s+kuliah|kurikulum|silabus|pelajaran|materi|dipelajari|apa\s+saja\s+yang\s+dipelajari)\b/i.test(qLower);
 
   const asksWhichMajor =
@@ -1847,9 +2013,46 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
   const aboutHardware = /(merakit|rakit|komputer\b|pc\b|hardware|perangkat\s+keras|embedded|iot|mikrokontroler|robot|robotik|robotics)/i.test(qLower);
   const aboutCoding = /(coding|ngoding|pemrograman|programmer|koding|software|programming|development|algoritma)/i.test(qLower);
 
-  // For hobby‑prodi questions, we want to handle random hobbies too (not only content/market/hardware).
+  // For hobby-prodi questions, we want to handle random hobbies too (not only content/market/hardware).
   // Keep the specific heuristics below, but don't block the more general hobby-doc matching.
-  if (!asksWhichMajor) return null;
+  if (!asksWhichMajor && !(hasHobbySignal && (aboutCoding || aboutContentCreation || aboutMarketAnalysis || aboutHardware))) return null;
+
+  if (hasHobbySignal && aboutCoding) {
+    return {
+      answer: [
+        'Kalau kakak hobi ngoding, pilihan utama yang paling cocok adalah Teknologi Informasi (TI).',
+        '',
+        'Alasannya, TI paling dekat dengan pemrograman, pengembangan aplikasi, software, backend/frontend, infrastruktur IT, cloud, keamanan sistem, dan pekerjaan teknis digital.',
+        '',
+        'Sistem Informasi (SI) tetap bisa jadi alternatif kalau kakak ingin menggabungkan coding dengan analisis kebutuhan bisnis, proses organisasi, dan pengelolaan data.'
+      ].join('\n'),
+      source: 'rag-major-recommendation',
+      contexts: [],
+      confidenceTier: 'HIGH',
+      debug: { method: 'coding-hobby-signal' }
+    };
+  }
+
+  const aboutDataAnalysis = /\b(mengolah\s+data|olah\s+data|analisis\s+data|menganalisa\s+data|menganalisis\s+data|data\s+analyst|data\s+analis|data\s+science|business\s+intelligence|dashboard|basis\s+data|database|sql|analytics|analitik)\b/i.test(qLower);
+  if (aboutDataAnalysis) {
+    return {
+      answer: [
+        'Pilihan utama yang paling cocok adalah Sistem Informasi (SI).',
+        '',
+        'Alasannya, SI paling dekat dengan pekerjaan mengolah dan menganalisis data untuk kebutuhan perusahaan: analisis proses bisnis, basis data, sistem informasi, dashboard, business intelligence, dan penerjemahan kebutuhan organisasi menjadi solusi digital.',
+        '',
+        'Arah kerja yang relevan untuk target itu antara lain Data Analyst, Business Analyst, System Analyst, Database/Admin Data, IT Consultant, atau role yang menghubungkan data, proses bisnis, dan sistem perusahaan.',
+        '',
+        'Teknologi Informasi (TI) juga bisa dipertimbangkan kalau kakak ingin masuk ke sisi yang lebih teknis, seperti coding, backend, data engineering, pengembangan aplikasi data, atau integrasi sistem. Sistem Komputer (SK) lebih cocok kalau minat utamanya hardware, IoT, embedded system, jaringan, atau perangkat.',
+        '',
+        'Jadi untuk target bekerja di perusahaan yang mengolah dan menganalisis data, rekomendasi saya: Sistem Informasi (SI) sebagai pilihan pertama, lalu Teknologi Informasi (TI) sebagai alternatif kalau kakak lebih suka jalur teknis/programming.'
+      ].join('\n'),
+      source: 'rag-major-recommendation',
+      contexts: [],
+      confidenceTier: 'HIGH',
+      debug: { method: 'data-analysis-signal' }
+    };
+  }
 
   // Attempt to consult hobby mapping documents in the index first (HOBY.pdf, hobi-sesuai-program-studi.docx).
   // Only if retrieval / mapping fails, fall back to simple heuristics below.
@@ -2009,11 +2212,11 @@ async function tryStructuredProgramRecommendationAnswer(rawQuestion, indexForQue
 
   // If we got here, we can't confidently pick a major from signals or the hobby mapping.
   // Avoid throwing this to the generic/LLM layer (it can drift to the wrong major).
-  // Ask for 1ΓÇô2 concrete activity examples so we can match reliably.
+  // Ask for 1GÇô2 concrete activity examples so we can match reliably.
   return {
     answer:
       'Biar aku bisa cocokin jurusan yang paling pas, hobinya lebih sering ngapain ya? ' +
-      'Cukup balas 2ΓÇô3 contoh aktivitas spesifik (mis. "jualan online", "edit video", "ngoding", "analisis data", "merakit elektronik").',
+      'Cukup balas 2GÇô3 contoh aktivitas spesifik (mis. "jualan online", "edit video", "ngoding", "analisis data", "merakit elektronik").',
     source: 'rag-major-recommendation',
     contexts: [],
     confidenceTier: 'LOW',
@@ -2064,8 +2267,8 @@ function createProgramOverviewCatalog() {
       intro: 'Program D3 tersedia untuk calon mahasiswa yang ingin pendidikan yang lebih singkat (3 tahun) dan fokus pada praktik. Tersedia dalam beberapa spesialisasi sesuai bidang teknologi dan bisnis.'
     },
     {
-      title: 'PROGRAM DUAL DEGREE (KERJASAMA INTERNASIONAL)',
-      intro: 'Tersedia program dengan mitra universitas di luar negeri (UTB, DNUI, HELP, dan mitra lainnya) di mana mahasiswa bisa mendapatkan gelar dari dua institusi. Mahasiswa berkesempatan memperoleh pengalaman pendidikan internasional dan wawasan global.'
+      title: 'PROGRAM DUAL DEGREE',
+      intro: 'Tersedia program Dual Degree nasional dan internasional dengan mitra UTB, DNUI, dan HELP. Untuk UTB, jalurnya adalah National Class; untuk DNUI dan HELP, jalurnya International Class.'
     },
     {
       title: 'PROGRAM INTERNATIONAL CLASS',
@@ -2143,7 +2346,9 @@ function createProgramComparisonCatalog() {
       aliases: ['bd', 'bisnis digital'],
       desc: 'Fokus pada strategi bisnis digital, pemasaran digital, e-commerce, monetisasi konten. Lulusan: Digital Marketer, E-commerce Manager, Content Strategist.',
       quickSummary: 'lebih condong ke pemasaran digital, monetisasi, dan insight pasar.',
-      costHint: 3
+      costHint: 3,
+      priceNumeric: 9000000,
+      priceRangeStr: 'Rp 9-9.5 juta'
     },
     {
       key: 'si',
@@ -2151,15 +2356,19 @@ function createProgramComparisonCatalog() {
       aliases: ['si', 'sistem informasi'],
       desc: 'Jembatan antara bisnis & teknologi; analisis sistem, basis data, integrasi, dashboard. Lulusan: Business Analyst, System Analyst.',
       quickSummary: 'jembatan bisnis dan teknologi; cocok untuk analisis proses dan dashboard.',
-      costHint: 1
+      costHint: 1,
+      priceNumeric: 10000000,
+      priceRangeStr: 'Rp 10-10.5 juta'
     },
     {
       key: 'ti',
       label: 'Teknologi Informasi',
-      aliases: ['ti', 'teknologi informasi'],
+      aliases: ['ti', 'teknologi informasi', 'teknik informatika', 'teknik informatik', 'teknik info'],
       desc: 'Penekanan pada pengembangan perangkat lunak, infrastruktur, keamanan, dan machine learning. Lulusan: Software Developer, DevOps, Data Engineer.',
       quickSummary: 'fokus teknis pengembangan software, infrastruktur, dan data engineering/ML.',
-      costHint: 2
+      costHint: 2,
+      priceNumeric: 12000000,
+      priceRangeStr: 'Rp 12-13 juta'
     },
     {
       key: 'sk',
@@ -2167,7 +2376,9 @@ function createProgramComparisonCatalog() {
       aliases: ['sk', 'sistem komputer'],
       desc: 'Fokus pada arsitektur komputer, embedded/IOT, perangkat keras dan optimasi sistem. Lulusan: Embedded Engineer, Hardware Engineer.',
       quickSummary: 'fokus hardware, embedded, dan sistem tertanam/IoT.',
-      costHint: 1
+      costHint: 1,
+      priceNumeric: 13500000,
+      priceRangeStr: 'Rp 13.5-14 juta'
     },
     {
       key: 'mi',
@@ -2175,7 +2386,9 @@ function createProgramComparisonCatalog() {
       aliases: ['mi', 'manajemen informatika', 'manajemen informasi'],
       desc: 'Fokus pada pengelolaan sistem informasi, operasi bisnis, dan dukungan teknologi. Lulusan: IT Operations, Business Administrator, Project Support.',
       quickSummary: 'fokus pada pengelolaan informasi, operasi, dan dukungan bisnis.',
-      costHint: 2
+      costHint: 2,
+      priceNumeric: 11000000,
+      priceRangeStr: 'Rp 11-11.5 juta'
     },
     {
       key: 'd3-mi',
@@ -2183,7 +2396,9 @@ function createProgramComparisonCatalog() {
       aliases: ['d3 manajemen informatika', 'd3 mi', 'd3'],
       desc: 'Program diploma 3 yang menekankan praktik operasional sistem informasi dan dukungan teknologi. Lulusan: IT Support, Admin IT, Operator Sistem.',
       quickSummary: 'program diploma 3 yang lebih praktis untuk operasional teknologi.',
-      costHint: 2
+      costHint: 2,
+      priceNumeric: 7500000,
+      priceRangeStr: 'Rp 7.5-8 juta'
     }
   ];
 }
@@ -2209,11 +2424,14 @@ function createHobbyRecommendationCatalog() {
       shortLabel: 'Sistem Informasi (SI)',
       priority: 20,
       patterns: [
-        /\b(analisis\s+data|data\s+science|data\s+anal|business\s+analytics)\b/i
+        /\b(analisis\s+data|data\s+science|data\s+anal|business\s+analytics)\b/i,
+        /\b(analisis|menganalisis)\b.*\b(proses|workflow|operasional|organisasi|bisnis|sistem|dashboard)\b/i,
+        /\b(proses|workflow|operasional|organisasi)\b.*\b(analisis|studi\s+kasus|kasus|bisnis|sistem)\b/i,
+        /\b(studi\s+kasus|kasus\s+bisnis|kasus)\b/i
       ],
       buildAnswer: (q) => (
-        'Prodi yang paling cocok untuk hobi analisis data adalah Sistem Informasi (SI).\n\n' +
-        'Alasan: SI fokus pada pengolahan data, pembuatan dashboard, dan pengambilan keputusan berbasis data.'
+        'Prodi yang paling cocok untuk hobi tersebut adalah Sistem Informasi (SI).\n\n' +
+        'Alasan: aktivitas yang kamu sebutkan sangat selaras dengan analisis proses, pemodelan kebutuhan bisnis, dan pemecahan masalah berbasis data dan sistem.'
       )
     },
     {
@@ -2270,12 +2488,183 @@ function inferHobbyRecommendationFromSignals(questionText) {
   return best ? { entry: best.entry, score: best.score } : null;
 }
 
+function findTrainingProgramEvidence(programAliases, questionText, keywordHints, limit = 3) {
+  const fullIndex = loadIndex();
+  if (!Array.isArray(fullIndex) || fullIndex.length === 0) return [];
+
+  const aliases = (Array.isArray(programAliases) ? programAliases : [programAliases])
+    .map((alias) => String(alias || '').trim())
+    .filter(Boolean);
+  const keywords = (Array.isArray(keywordHints) ? keywordHints : [keywordHints])
+    .map((keyword) => String(keyword || '').trim())
+    .filter(Boolean);
+  const q = normalizeIndonesianQuestionText(String(questionText || ''));
+  const qTokens = tokenizeForRelevanceGuard(q);
+
+  const candidates = [];
+  for (const item of fullIndex) {
+    const chunk = String(item && item.chunk ? item.chunk : '');
+    if (!chunk) continue;
+
+    const hasAlias = aliases.some((alias) => new RegExp(`\\b${escapeRegExp(alias)}\\b`, 'i').test(chunk));
+    if (!hasAlias) continue;
+
+    const lowerChunk = normalizeIndonesianQuestionText(chunk);
+    let score = 0;
+    for (const keyword of keywords) {
+      if (new RegExp(`\\b${escapeRegExp(keyword)}\\b`, 'i').test(chunk)) score += 2;
+    }
+    if (qTokens.length > 0) {
+      const overlap = qTokens.filter((token) => lowerChunk.includes(token)).length;
+      score += overlap * 0.25;
+    }
+
+    const isBenefitLike = /keunggulan|benefit|manfaat|kelebihan|peluang|karier|global|internasional|gelar|wawasan|pengalaman|hemat/i.test(lowerChunk);
+    const isCostLike = /rincian\s+biaya|biaya\s+pendidikan|dpp|ukt|pendaftaran|no\./i.test(lowerChunk);
+    if (isCostLike && !isBenefitLike) score -= 4;
+    if (score <= 0) continue;
+
+    candidates.push({
+      score,
+      chunk,
+      sourceFile: item && item.filename ? String(item.filename) : '',
+      trainingId: item && item.trainingId ? String(item.trainingId) : '',
+      item
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates.slice(0, Math.max(1, limit));
+}
+
+function summarizeTrainingEvidence(chunk, keywordHints) {
+  const text = String(chunk || '').trim();
+  if (!text) return '';
+
+  const keywords = (Array.isArray(keywordHints) ? keywordHints : [keywordHints])
+    .map((keyword) => String(keyword || '').trim())
+    .filter(Boolean);
+  const sentences = text
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+
+  const scored = sentences.map((sentence) => {
+    const lower = normalizeIndonesianQuestionText(sentence);
+    let score = 0;
+    for (const keyword of keywords) {
+      if (new RegExp(`\\b${escapeRegExp(keyword)}\\b`, 'i').test(sentence)) score += 3;
+    }
+    if (/keunggulan|benefit|manfaat|kelebihan|peluang|karier|lulusan|bidang|pekerjaan|profesi|gelar|internasional|global|hemat|lebih\s+hemat|pengalaman|wawasan/i.test(sentence)) score += 2;
+    if (/prospek|kerja|karier|lulusan|bidang|peluang|biaya|dpp|ukt|pendaftaran|fokus|kurikulum|manfaat|keunggulan|gelar|global/i.test(sentence)) score += 1;
+    if (/rincian\s+biaya|no\./i.test(sentence) && !/keunggulan|benefit|manfaat|gelar|internasional|global|hemat|peluang|karier|pengalaman|wawasan/i.test(sentence)) score -= 3;
+    if (sentence.length > 220) score -= 1;
+    return { sentence, score, lower };
+  }).filter((item) => item.score > 0);
+
+  if (scored.length === 0) return text.replace(/\s+/g, ' ').slice(0, 260);
+  scored.sort((a, b) => b.score - a.score || a.sentence.length - b.sentence.length);
+  return scored[0].sentence.replace(/\s+/g, ' ').slice(0, 260);
+}
+
+function createCareerRoleCatalog() {
+  return [
+    {
+      key: 'bd',
+      label: 'Bisnis Digital',
+      aliases: ['bd', 'bisnis digital', 'bisni digital'],
+      roles: ['Digital Marketing Specialist', 'Content Strategist', 'E-commerce Specialist', 'Social Media Manager', 'Brand Strategist'],
+      detail: 'cocok untuk bidang pemasaran digital, konten, brand, dan monetisasi bisnis online.'
+    },
+    {
+      key: 'si',
+      label: 'Sistem Informasi',
+      aliases: ['si', 'sistem informasi'],
+      roles: ['Business Analyst', 'System Analyst', 'IT Consultant', 'Data Analyst', 'Product/Process Analyst'],
+      detail: 'cocok untuk bidang analisis proses, sistem, data, dan kebutuhan bisnis.'
+    },
+    {
+      key: 'ti',
+      label: 'Teknologi Informasi',
+      aliases: ['ti', 'teknologi informasi'],
+      roles: ['Software Developer', 'Web/App Developer', 'Network Engineer', 'IT Support', 'Cybersecurity Analyst'],
+      detail: 'cocok untuk bidang pengembangan aplikasi, infrastruktur, jaringan, dan keamanan.'
+    },
+    {
+      key: 'sk',
+      label: 'Sistem Komputer',
+      aliases: ['sk', 'sistem komputer'],
+      roles: ['Embedded Engineer', 'Hardware Engineer', 'IoT Engineer', 'Infrastructure Specialist', 'System Integrator'],
+      detail: 'cocok untuk bidang perangkat keras, embedded, dan sistem tertanam.'
+    },
+    {
+      key: 'mi',
+      label: 'Manajemen Informatika',
+      aliases: ['mi', 'manajemen informatika', 'manajemen informasi'],
+      roles: ['IT Operations', 'Business Support', 'Project Support', 'System Administrator', 'IT Administrator'],
+      detail: 'cocok untuk bidang operasional teknologi, administrasi, dan dukungan bisnis.'
+    }
+  ];
+}
+
+function tryStructuredProgramCareerRoleAnswer(rawQuestion) {
+  const currentQ = extractCurrentUserQuestionText(rawQuestion);
+  const q = String(currentQ || '').trim();
+  if (!q) return null;
+  const qLower = normalizeIndonesianQuestionText(q);
+
+  const asksCareerRole = /\b(bisa\s+kerja|bisa\s+bekerja|bekerja\s+sebagai|kerja\s+sebagai|prospek\s+kerja|prospek|peluang\s+kerja|jadi\s+apa|menjadi\s+apa|profesi|pekerjaan|karier|career|nantinya|lulusan)\b/i.test(qLower);
+  const mentionsKnownProgram = /\b(si|ti|bd|sk|mi|sistem\s+informasi|teknologi\s+informasi|bisnis\s+digital|sistem\s+komputer|manajemen\s+informatika|d3\s+manajemen\s+informatika|d3|diploma\s*3)\b/i.test(qLower);
+  const asksProgram = /\b(jurusan|prodi|program\s+studi|program)\b/i.test(qLower) || mentionsKnownProgram;
+  if (!asksCareerRole || !asksProgram) return null;
+
+  const catalog = createCareerRoleCatalog();
+  const matched = catalog.find((entry) => entry.aliases.some((alias) => new RegExp(`\\b${escapeRegExp(alias)}\\b`, 'i').test(qLower)));
+  if (!matched) return null;
+
+  const evidenceCandidates = findTrainingProgramEvidence([matched.label, ...matched.aliases], q, ['prospek', 'kerja', 'karier', 'lulusan', 'bidang', 'peluang', 'pekerjaan', 'profesi'], 2);
+  if (evidenceCandidates.length > 0) {
+    const summary = summarizeTrainingEvidence(evidenceCandidates[0].chunk, ['prospek', 'kerja', 'karier', 'lulusan', 'bidang', 'peluang', 'pekerjaan', 'profesi']);
+    const lines = [];
+    lines.push(`Prospek kerja untuk jurusan ${matched.label} biasanya terkait dengan ${summary || matched.detail}`);
+    lines.push('');
+    lines.push(`Contoh peran atau bidang kerja yang relevan: ${Array.isArray(matched.roles) ? matched.roles.slice(0, 4).join(', ') : 'beragam bidang teknologi dan bisnis'}.`);
+    lines.push('');
+    lines.push('Kalau ingin, saya bisa bantu lanjutkan dengan prospek kerja yang paling dekat dengan minat kamu, misalnya marketing digital, analisis data, atau pengembangan aplikasi.');
+    return {
+      answer: lines.join('\n'),
+      source: 'rag-program-career-role',
+      contexts: evidenceCandidates.slice(0, 2).map((it) => ({
+        id: it.item && it.item.id ? it.item.id : null,
+        filename: it.sourceFile || null,
+        trainingId: it.trainingId || null,
+        chunk: it.chunk
+      }))
+    };
+  }
+
+  const roles = Array.isArray(matched.roles) ? matched.roles : [];
+  const lines = [];
+  lines.push(`Prospek kerja untuk jurusan ${matched.label} biasanya membuka peluang di bidang ${matched.detail}`);
+  lines.push('');
+  lines.push(`Contoh peran yang relevan: ${roles.slice(0, 4).join(', ')}.`);
+  lines.push('');
+  lines.push('Kalau ingin, saya bisa bantu lanjutkan dengan prospek kerja yang paling dekat dengan minat kamu, misalnya marketing digital, analisis data, atau pengembangan aplikasi.');
+
+  return { answer: lines.join('\n'), source: 'rag-program-career-role' };
+}
+
 function tryStructuredProgramComparisonAnswer(rawQuestion) {
   const currentQ = extractCurrentUserQuestionText(rawQuestion);
   const q = String(currentQ || '').trim();
   if (!q) return null;
   const qLower = normalizeIndonesianQuestionText(q);
-  const defs = createProgramComparisonCatalog();
+  let defs = createProgramComparisonCatalog();
+
+  const asksS1Only = /\b(s1|sarjana|program\s+s1|program\s+sarjana)\b/i.test(qLower);
+  if (asksS1Only) {
+    defs = defs.filter((d) => !/\bd3\b/i.test(String(d.key || '')) && !/\b(d3|diploma\s*3)\b/i.test(String(d.label || '')));
+  }
 
   const mentioned = defs.filter((d) => {
     return d.aliases.some((alias) => new RegExp(`\\b${escapeRegExp(alias)}\\b`, 'i').test(qLower));
@@ -2287,22 +2676,56 @@ function tryStructuredProgramComparisonAnswer(rawQuestion) {
   }
 
   const wantsCostCompare = /\b(biaya|harga|ongkos|tarif|dpp|ukt|spp|uang\s+kuliah|uang\s+pendaftaran|pembayaran|potongan|diskon|murah|termurah|mahal|termahal)\b/i.test(qLower);
-  const wantsCompare = /\b(bandingkan|perbandingan|beda|lebih\s+baik|mana)\b/i.test(qLower);
-  if (!wantsCompare && !wantsCostCompare && mentioned.length < 2) return null;
+  const wantsCompare = /\b(bandingkan|perbandingan|beda|lebih\s+baik|mana|dibanding|dibandingkan|dibandingkan\s+dengan|bandingkan|\bvs\b|\bvs\.\b)\b/i.test(qLower);
+  const asksCheapest = /\b(paling\s+murah|yang\s+murah|lebih\s+murah)\b/i.test(qLower);
+  const asksMostExpensive = /\b(paling\s+mahal|yang\s+lebih\s+mahal|lebih\s+mahal)\b/i.test(qLower);
+  const wantsExplicitCostComparison = wantsCompare || asksCheapest || asksMostExpensive;
+
+  if (!wantsExplicitCostComparison && !wantsCostCompare && mentioned.length < 2) return null;
+  if (mentioned.length === 1 && !wantsExplicitCostComparison) return null;
+  if (mentioned.length === 0 && wantsCostCompare && !wantsExplicitCostComparison) return null;
 
   // If only one mentioned and the question is about cost or comparison, compare it against the other known programs.
   let toCompare = mentioned;
-  if (mentioned.length === 0 && wantsCostCompare) {
+  if (mentioned.length === 0 && wantsExplicitCostComparison) {
     toCompare = defs;
-  } else if (mentioned.length === 1 && (wantsCompare || wantsCostCompare)) {
+  } else if (mentioned.length === 1 && wantsExplicitCostComparison) {
     toCompare = defs;
   }
 
   if (!toCompare || toCompare.length < 2) return null;
 
-  const asksCheapest = /\b(paling\s+murah|yang\s+murah|lebih\s+murah)\b/i.test(qLower);
-  const asksMostExpensive = /\b(paling\s+mahal|yang\s+lebih\s+mahal|lebih\s+mahal)\b/i.test(qLower);
-  const directCostComparison = wantsCostCompare && toCompare.length >= 2 && (asksCheapest || asksMostExpensive);
+  const evidenceByProgram = [];
+  for (const d of toCompare) {
+    const evidenceCandidates = findTrainingProgramEvidence([d.label, ...(d.aliases || [])], q, ['biaya', 'dpp', 'ukt', 'pendaftaran', 'fokus', 'prospek', 'kurikulum', 'lulusan'], 2);
+    if (evidenceCandidates.length > 0) {
+      evidenceByProgram.push({ d, evidence: evidenceCandidates[0] });
+    }
+  }
+
+  const directCostComparison = wantsCostCompare && toCompare.length >= 2 && (asksCheapest || asksMostExpensive || /\b(biaya|harga|ongkos|tarif|dpp|ukt|spp|pembayaran|uang)\b/i.test(qLower));
+
+  if (evidenceByProgram.length > 0 && !directCostComparison) {
+    const lines = [];
+    lines.push(`Berdasarkan dokumen PMB, ringkasan yang relevan untuk ${evidenceByProgram.map(({ d }) => d.label).join(', ')} adalah:`);
+    lines.push('');
+    for (const { d, evidence } of evidenceByProgram.slice(0, 3)) {
+      const summary = summarizeTrainingEvidence(evidence.chunk, ['biaya', 'dpp', 'ukt', 'pendaftaran', 'fokus', 'prospek', 'kurikulum', 'lulusan']) || d.quickSummary;
+      lines.push(`- ${d.label}: ${summary}`);
+    }
+    lines.push('');
+    lines.push('Mau saya jelaskan lebih detail untuk salah satu prodi atau bandingkan dari sisi biaya, kurikulum, atau prospek kerja?');
+    return {
+      answer: lines.join('\n'),
+      source: 'rag-program-comparison',
+      contexts: evidenceByProgram.slice(0, 3).map(({ evidence }) => ({
+        id: evidence.item && evidence.item.id ? evidence.item.id : null,
+        filename: evidence.sourceFile || null,
+        trainingId: evidence.trainingId || null,
+        chunk: evidence.chunk
+      }))
+    };
+  }
 
   const lines = [];
   const hdr = toCompare.map(d => d.label).join(' vs ');
@@ -2311,46 +2734,43 @@ function tryStructuredProgramComparisonAnswer(rawQuestion) {
 
   if (directCostComparison) {
     const sortedByCost = [...toCompare].sort((a, b) => {
-      const ra = a.costHint ?? 2;
-      const rb = b.costHint ?? 2;
+      const ra = a.priceNumeric ?? 0;
+      const rb = b.priceNumeric ?? 0;
       return ra - rb;
     });
     const cheapestLabel = sortedByCost[0].label;
-    const mostExpensiveLabel = sortedByCost[1].label;
-    lines.push(`- ${cheapestLabel}: biasanya memiliki biaya pendaftaran dan DPP yang lebih rendah dibandingkan ${mostExpensiveLabel}.`);
-    lines.push(`- ${mostExpensiveLabel}: biasanya memiliki biaya pendaftaran dan DPP yang lebih tinggi dibandingkan ${cheapestLabel}.`);
-    lines.push('');
-    if (asksCheapest) {
-      lines.push(`Catatan: Dari kedua prodi ini, ${cheapestLabel} biasanya lebih murah daripada ${mostExpensiveLabel}. Harga akhir masih bergantung pada gelombang, potongan, dan komponen UKT/DPP masing-masing.`);
-    } else {
-      lines.push(`Catatan: Dari kedua prodi ini, ${mostExpensiveLabel} biasanya lebih mahal daripada ${cheapestLabel}. Harga akhir masih bergantung pada gelombang, potongan, dan komponen UKT/DPP masing-masing.`);
+    const cheapestPrice = sortedByCost[0].priceRangeStr || 'N/A';
+    const mostExpensiveLabel = sortedByCost[sortedByCost.length - 1].label;
+    const mostExpensivePrice = sortedByCost[sortedByCost.length - 1].priceRangeStr || 'N/A';
+    
+    for (const prog of sortedByCost) {
+      lines.push(`- ${prog.label}: Total biaya ˜ ${prog.priceRangeStr || 'N/A'}`);
     }
+    lines.push('');
+    lines.push(`? Pilihan termurah: ${cheapestLabel} (${cheapestPrice})`);
+    lines.push(`?? Pilihan termahal: ${mostExpensiveLabel} (${mostExpensivePrice})`);
+    lines.push('');
+    lines.push('Catatan: Range harga adalah estimasi total biaya awal (pendaftaran + DPP). Harga akhir bisa berbeda tergantung gelombang, potongan, dan komponen biaya lainnya.');
   } else {
     for (const d of toCompare) {
-      lines.push(`- ${d.label}: ${d.desc}`);
+      lines.push(`- ${d.label}: Total biaya ˜ ${d.priceRangeStr || 'N/A'} - ${d.desc}`);
     }
 
     if (wantsCostCompare) {
       lines.push('');
-      lines.push('Pilihan termurah: Jika biaya adalah prioritas utama, bandingkan total biaya pendaftaran dan UKT/DPP antar prodi untuk menemukan opsi yang paling hemat.');
-      lines.push('Pilihan termahal: Jika kamu mencari program dengan fasilitas atau fokus yang lebih spesifik, perhatikan prodi yang biasanya memiliki biaya lebih tinggi dan bandingkan nilai tambahnya.');
-
-      if (toCompare.length >= 2 && (asksCheapest || asksMostExpensive)) {
-        const sortedByCost = [...toCompare].sort((a, b) => {
-          const ra = a.costHint ?? 2;
-          const rb = b.costHint ?? 2;
-          return ra - rb;
-        });
-        const cheapestLabel = sortedByCost[0].label;
-        const mostExpensiveLabel = sortedByCost[sortedByCost.length - 1].label;
-        if (asksCheapest) {
-          lines.push('');
-          lines.push(`Catatan: Dari program yang dibandingkan, ${cheapestLabel} biasanya cenderung lebih murah daripada ${mostExpensiveLabel}. Harga akhir bisa berbeda tergantung gelombang, potongan, dan komponen UKT/DPP.`);
-        } else if (asksMostExpensive) {
-          lines.push('');
-          lines.push(`Catatan: Dari program yang dibandingkan, ${mostExpensiveLabel} biasanya cenderung lebih mahal daripada ${cheapestLabel}. Harga akhir bisa berbeda tergantung gelombang, potongan, dan komponen UKT/DPP.`);
-        }
-      }
+      const sortedByCost = [...toCompare].sort((a, b) => {
+        const ra = a.priceNumeric ?? 0;
+        const rb = b.priceNumeric ?? 0;
+        return ra - rb;
+      });
+      const cheapestLabel = sortedByCost[0].label;
+      const cheapestPrice = sortedByCost[0].priceRangeStr || 'N/A';
+      const mostExpensiveLabel = sortedByCost[sortedByCost.length - 1].label;
+      const mostExpensivePrice = sortedByCost[sortedByCost.length - 1].priceRangeStr || 'N/A';
+      lines.push(`? Pilihan termurah: ${cheapestLabel} (${cheapestPrice})`);
+      lines.push(`?? Pilihan termahal: ${mostExpensiveLabel} (${mostExpensivePrice})`);
+      lines.push('');
+      lines.push('Catatan: Range harga adalah estimasi total biaya awal (pendaftaran + DPP). Harga akhir bisa berbeda tergantung gelombang, potongan, dan komponen biaya lainnya.');
     }
   }
 
@@ -2395,7 +2815,7 @@ function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
         if (!gradeM) gradeM = /MENETAPKAN[\s\S]{0,120}?\b(UNGGUL|BAIK\s+SEKALI|BAIK|A|B|C)\b/i.exec(txt);
 
         const skM = /\b(?:SK|Nomor|No\.)\s*[:\-]?\s*([A-Z0-9./-]{6,})/i.exec(txt);
-        const validityM = /\bberlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+[A-Za-z├Ç-├┐]+\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|ΓÇô|-)\s*\b(\d{1,2}\s+[A-Za-z├Ç-├┐]+\s+\d{4})\b/i.exec(txt);
+        const validityM = /\bberlaku\b[\s\S]{0,40}?\b(\d{1,2}\s+(?:jan|feb|mar|apr|mei|jun|jul|agu|sep|okt|nov|des)[a-z]*\s+\d{4})\b[\s\S]{0,20}?(?:s\/d|s\.d|sampai|hingga|-)\s*\b(\d{1,2}\s+(?:jan|feb|mar|apr|mei|jun|jul|agu|sep|okt|nov|des)[a-z]*\s+\d{4})\b/i.exec(txt);
 
         const outLines = [];
         const normalizeCampusGrade = (gg) => {
@@ -2410,7 +2830,7 @@ function tryStructuredCampusAccreditationAnswer(question, indexForQuery) {
         if (gradeM && gradeM[1]) outLines.push(`Akreditasi kampus: ${normalizeCampusGrade(gradeM[1])}.`);
         else outLines.push('Akreditasi kampus: dokumen ditemukan, tetapi peringkat tidak terdeteksi dengan pasti.');
         if (skM && skM[1]) outLines.push(`Nomor SK: ${String(skM[1]).trim()}.`);
-        if (validityM && validityM[1] && validityM[2]) outLines.push(`Masa berlaku: ${String(validityM[1]).trim()} ΓÇô ${String(validityM[2]).trim()}.`);
+        if (validityM && validityM[1] && validityM[2]) outLines.push(`Masa berlaku: ${String(validityM[1]).trim()} GÇô ${String(validityM[2]).trim()}.`);
         outLines.push('');
         outLines.push(`Sumber: dokumen ${String(campusDoc.filename)} (dokumen akreditasi kampus). Untuk kepastian resmi, verifikasi ke admin atau dokumen resmi.`);
 
@@ -2440,13 +2860,25 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
   const mentionsDualDegree = /(dual\s*degree|double\s*degree)/i.test(qLower);
   if (!mentionsDualDegree) return null;
 
+  const asksUtbMajor = /\b(utb|universitas\s+teknologi\s+bandung)\b/i.test(qLower) && /\b(jurusan|prodi|mengambil|ambil|di\s+utb|utb\s+nya|utbnya)\b/i.test(qLower);
+  if (asksUtbMajor) {
+    return {
+      answer: [
+        'Untuk Double Degree Nasional dengan UTB, jurusan yang diambil di UTB adalah DKV (Desain Komunikasi Visual).',
+        '',
+        'Jadi, konteksnya adalah program kerja sama Double Degree Nasional dengan Universitas Teknologi Bandung (UTB), bukan daftar semua prodi ITB STIKOM Bali.'
+      ].join('\n'),
+      source: 'rag-dual-degree-utb-major'
+    };
+  }
+
   // If user is asking for fees/details, let the fee breakdown rule handle it.
   if (/(biaya|rincian|detail|berapa|dpp|pendaftaran|per\s*semester|cicil|cicilan|skema\s+pembayaran)/i.test(qLower)) {
     return null;
   }
 
   // If query already specifies a SPECIFIC Dual Degree program partner (UTB, DNUI, HELP, Malaysia, China, Bandung),
-  // don't show the generic program list ΓÇö let the query proceed to RAG index lookup.
+  // don't show the generic program list GÇö let the query proceed to RAG index lookup.
   const hasSpecificPartner = /(utb|dnui|dalian|neusoft|help\s+university|malaysia|china|bandung|teknologi\s+bandung)/i.test(qLower);
   if (hasSpecificPartner) {
     return null;  // Let RAG index handle the specific query
@@ -2477,16 +2909,39 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
     }
   }
 
-  if (!programs || programs.length === 0) {
-    // Fallback: user asked definition/what-is ΓÇö provide a safe generic explanation
-    if (/\bapa\s+itu\b|\bapa\b.*\bdual\s*degree\b|\bdefinisi\b.*\bdual\s*degree\b/i.test(qLower)) {
+  const asksBenefits = /\b(keuntungan(?:nya)?|benefit|manfaat(?:nya)?|kelebihan(?:nya)?|keunggulan(?:nya)?|kenapa|apa\s+untung(?:nya)?|apa\s+keuntungan(?:nya)?|untung(?:nya)?)\b/i.test(qLower);
+  if (asksBenefits) {
+    const evidenceCandidates = findTrainingProgramEvidence(['dual degree', 'double degree', 'utb', 'dnui', 'help'], q, ['keunggulan', 'benefit', 'manfaat', 'peluang karir', 'internasional', 'global', 'hemat', 'gelar'], 3);
+    if (evidenceCandidates.length > 0) {
+      const summary = summarizeTrainingEvidence(evidenceCandidates[0].chunk, ['keunggulan', 'benefit', 'manfaat', 'peluang karir', 'internasional', 'global', 'hemat', 'gelar']);
+      const lines = [];
+      lines.push('Berdasarkan dokumen PMB, keunggulan program Double Degree yang sering disebutkan antara lain:');
+      lines.push('');
+      lines.push(`- ${summary || 'Mendapat pengalaman belajar global dengan mitra universitas lain dan peluang karier yang lebih luas.'}`);
+      lines.push('');
+      lines.push('Program ini juga membuka kesempatan belajar lintas negara dan memperluas wawasan akademik serta jaringan profesional.');
       return {
-        answer:
-          'Dual Degree adalah program di mana mahasiswa mengikuti kurikulum kerja sama antara dua institusi (kampus lokal dan mitra luar negeri/luar negeri). Lulusannya bisa mendapatkan gelar dari kedua institusi. Untuk info program Dual Degree spesifik (mis. UTB / DNUI / HELP), sebutkan nama mitranya.',
-        source: 'rag-dual-degree-def'
+        answer: lines.join('\n').trim(),
+        source: 'rag-dual-degree-benefits',
+        contexts: evidenceCandidates.slice(0, 2).map((it) => ({
+          id: it.item && it.item.id ? it.item.id : null,
+          filename: it.sourceFile || null,
+          trainingId: it.trainingId || null,
+          chunk: it.chunk
+        }))
       };
     }
-    return null;
+
+    const lines = [];
+    lines.push('Keuntungan program Double Degree antara lain:');
+    lines.push('');
+    lines.push('- Mendapat pengalaman belajar dengan mitra universitas lain, sehingga wawasan akademik dan jaringan lebih luas.');
+    lines.push('- Memiliki profil yang lebih global dan siap untuk pasar kerja internasional.');
+    lines.push('- Bisa memperoleh pengalaman kurikulum dan budaya kerja yang berbeda dari program reguler.');
+    lines.push('- Membuka peluang karier yang lebih luas karena lulusannya punya keunggulan kompetitif di bidang yang membutuhkan pemahaman global.');
+    lines.push('');
+    lines.push('Di ITB STIKOM Bali, program Double Degree yang tersedia bekerja sama dengan mitra UTB, DNUI, dan HELP.');
+    return { answer: lines.join('\n').trim(), source: 'rag-dual-degree-benefits' };
   }
 
   const lines = [];
@@ -2508,6 +2963,53 @@ function tryStructuredDualDegreeProgramsAnswer(rawQuestion) {
   };
 }
 
+function extractDualDegreeDppDiscountsFromIndex(indexForQuery) {
+  const fullIndex = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
+  if (!Array.isArray(fullIndex) || fullIndex.length === 0) return null;
+
+  // Search for dual-degree DPP discount sections in the index
+  const candidates = [];
+  for (const item of fullIndex) {
+    const chunk = String(item && item.chunk ? item.chunk : '');
+    if (!chunk) continue;
+    const lower = chunk.toLowerCase();
+
+    // Must mention dual degree AND DPP discounts/potongan
+    if (!/(dual|double)\s*degree/i.test(lower)) continue;
+    if (!/beasiswa.*dpp|beasiswa.*dana\s+pendidikan|potongan.*dpp/i.test(lower)) continue;
+
+    candidates.push(chunk);
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Try to extract wave-based DPP discounts from the combined text
+  const combined = candidates.join('\n');
+  const discounts = [];
+
+  // Pattern: "Rp. X.XXX.XXX,- Jika Registrasi pada Gelombang Y"
+  const patterns = [
+    { wave: 'Gelombang Khusus', re: /(?:khusus|special)[\s\S]{0,300}?rp\.?\s*(\d{1,3}(?:\.\d{3})+)/i },
+    { wave: 'Gelombang I', re: /gelombang\s+(?:i|1)\b[\s\S]{0,300}?rp\.?\s*(\d{1,3}(?:\.\d{3})+)/i },
+    { wave: 'Gelombang II', re: /gelombang\s+(?:ii|2)\b[\s\S]{0,300}?rp\.?\s*(\d{1,3}(?:\.\d{3})+)/i },
+    { wave: 'Gelombang III', re: /gelombang\s+(?:iii|3)\b[\s\S]{0,300}?rp\.?\s*(\d{1,3}(?:\.\d{3})+)/i },
+    { wave: 'Gelombang IV', re: /gelombang\s+(?:iv|4)\b[\s\S]{0,300}?rp\.?\s*(\d{1,3}(?:\.\d{3})+)/i }
+  ];
+
+  for (const p of patterns) {
+    const m = p.re.exec(combined);
+    if (m && m[1]) {
+      const amountStr = String(m[1]).replace(/\./g, '');
+      const amount = parseInt(amountStr, 10);
+      if (Number.isFinite(amount) && amount > 0) {
+        discounts.push({ wave: p.wave, amount });
+      }
+    }
+  }
+
+  return discounts.length > 0 ? discounts : null;
+}
+
 function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
   const currentQ = extractCurrentUserQuestionText(question) || '';
   const qLower = normalizeIndonesianQuestionText(currentQ);
@@ -2524,13 +3026,17 @@ function tryStructuredDualDegreeFeeAnswer(question, indexForQuery) {
     return `Rp. ${withDots},-`;
   };
 
-  const dppDiscounts = [
-    { wave: 'Gelombang Khusus', amount: 3000000 },
-    { wave: 'Gelombang I', amount: 2000000 },
-    { wave: 'Gelombang II', amount: 1500000 },
-    { wave: 'Gelombang III', amount: 1000000 },
-    { wave: 'Gelombang IV', amount: 500000 }
-  ];
+  // Try to extract from index first, fallback to defaults
+  let dppDiscounts = extractDualDegreeDppDiscountsFromIndex(indexForQuery);
+  if (!dppDiscounts) {
+    dppDiscounts = [
+      { wave: 'Gelombang Khusus', amount: 3000000 },
+      { wave: 'Gelombang I', amount: 2000000 },
+      { wave: 'Gelombang II', amount: 1500000 },
+      { wave: 'Gelombang III', amount: 1000000 },
+      { wave: 'Gelombang IV', amount: 500000 }
+    ];
+  }
 
   const lines = [];
   lines.push('Informasi Potongan DPP (Dana Pendidikan Pokok) untuk Program Double/Dual Degree');
@@ -2688,7 +3194,7 @@ function parseIndonesianDateToYmd(raw) {
   if (!s) return null;
 
   // Example: "28 OKTOBER 2025" or "1 FEBRUARI 2026"
-  const m = /\b(\d{1,2})\s+([A-Za-z├Ç-├┐]+)\s+(\d{4})\b/.exec(s);
+  const m = /\b(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})\b/.exec(s);
   if (!m) return null;
 
   const day = parseInt(m[1], 10);
@@ -3072,10 +3578,10 @@ function cleanAnswerLanguage(answer) {
   cleaned = cleaned.replace(/\s+-\s+\*\*Pengumuman/gi, '\n- **Pengumuman');
   cleaned = cleaned.replace(/\s+-\s+\*\*Masa registrasi ulang/gi, '\n- **Masa registrasi ulang');
 
-  // Versi dengan bullet "ΓÇó" jika model menggunakannya langsung
-  cleaned = cleaned.replace(/\s+ΓÇó\s+Testing/gi, '\nΓÇó Testing');
-  cleaned = cleaned.replace(/\s+ΓÇó\s+Pengumuman/gi, '\nΓÇó Pengumuman');
-  cleaned = cleaned.replace(/\s+ΓÇó\s+Masa registrasi ulang/gi, '\nΓÇó Masa registrasi ulang');
+  // Versi dengan bullet "GÇó" jika model menggunakannya langsung
+  cleaned = cleaned.replace(/\s+GÇó\s+Testing/gi, '\nGÇó Testing');
+  cleaned = cleaned.replace(/\s+GÇó\s+Pengumuman/gi, '\nGÇó Pengumuman');
+  cleaned = cleaned.replace(/\s+GÇó\s+Masa registrasi ulang/gi, '\nGÇó Masa registrasi ulang');
 
   // Paksa paragraf baru untuk bagian rinciannya
   cleaned = cleaned.replace(/\.\s+(Rincian [^:\n]+:)/g, '.\n\n$1');
@@ -3105,7 +3611,7 @@ function cleanAnswerLanguage(answer) {
   // Tambahkan spasi setelah tanda baca secara konservatif.
   cleaned = cleaned.replace(/([,;:])([^\s\n\d])/g, '$1 $2');
   cleaned = cleaned.replace(/([!?])([^\s\n])/g, '$1 $2');
-  cleaned = cleaned.replace(/([a-z├á-├┐])\.([A-Za-z├Ç-├┐])/g, '$1. $2');
+  cleaned = cleaned.replace(/([A-Za-z])\.([A-Za-z])/g, '$1. $2');
 
   return cleaned.trim();
 }
@@ -3223,8 +3729,8 @@ function ensureThreePartFlow(answer, question, style = null) {
     // Header should be short and not a list.
     if (t.includes('\n')) return false;
     if (t.length > 170) return false;
-    if (/^\s*(?:-|ΓÇó|\d+[.)])\s+/.test(t)) return false;
-    if (/^\[\s*(?:Γ£à|Γ¥î|ya|tidak)/i.test(t)) return false;
+    if (/^\s*(?:-|GÇó|\d+[.)])\s+/.test(t)) return false;
+    if (/^\[\s*(?:G£à|G¥î|ya|tidak)/i.test(t)) return false;
     return true;
   };
 
@@ -3359,7 +3865,7 @@ function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   // If the user asked about a specific gelombang, prefer the compact
   // 'Gelombang 1A' form (no colon) for WhatsApp-style responses.
   try {
-    if (question && /gelombang/i.test(String(question))) {
+    if (question && /gelombang/i.test(String(question)) && !/^Program Studi:/i.test(normalized)) {
       normalized = normalized.replace(/Gelombang:\s*/gi, 'Gelombang ');
     }
   } catch (e) {}
@@ -3369,7 +3875,7 @@ function formatRagAnswer(answer, source, confidence = 'HIGH', question = null) {
   try {
     let formatted = sanitizeWhatsappText(cleaned);
     try {
-      if (question && /gelombang/i.test(String(question))) {
+      if (question && /gelombang/i.test(String(question)) && !/^Program Studi:/i.test(formatted)) {
         formatted = formatted.replace(/Gelombang:\s*/gi, 'Gelombang ');
       }
     } catch (e) {}
@@ -4144,7 +4650,7 @@ function buildMultiDocSummary(topChunks, question) {
 
     if (examples.length < 3) {
       const snippet = chunk.replace(/\s+/g, ' ').trim().slice(0, 200);
-      examples.push(`- ${sourceLabel}: ${snippet}${snippet.length >= 200 ? 'ΓÇª' : ''}`);
+      examples.push(`- ${sourceLabel}: ${snippet}${snippet.length >= 200 ? 'GÇª' : ''}`);
     }
   }
 
@@ -6464,10 +6970,10 @@ function parseFeeStructure(chunks, queryEntities) {
       const line = String(rawLine || '').replace(/\s{2,}/g, ' ').trim();
       if (!line) return null;
       const reNumbered = /^(\d+)\.?\s*[\)\.]\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
-      const reDashed = /^(?:[-ΓÇó]+)\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
+      const reDashed = /^(?:[-GÇó]+)\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
       const m1 = reNumbered.exec(line);
       if (m1) {
-        const label = String(m1[2] || '').trim().replace(/^[ΓÇö\-]+\s*/g, '').trim();
+        const label = String(m1[2] || '').trim().replace(/^[GÇö\-]+\s*/g, '').trim();
         const amount = normalizeAmount(m1[3]);
         const timing = String(m1[4] || '').trim();
         if (!label || !amount) return null;
@@ -6475,7 +6981,7 @@ function parseFeeStructure(chunks, queryEntities) {
       }
       const m2 = reDashed.exec(line);
       if (m2) {
-        const label = String(m2[1] || '').trim().replace(/^[ΓÇö\-]+\s*/g, '').trim();
+        const label = String(m2[1] || '').trim().replace(/^[GÇö\-]+\s*/g, '').trim();
         const amount = normalizeAmount(m2[2]);
         const timing = String(m2[3] || '').trim();
         if (!label || !amount) return null;
@@ -6767,8 +7273,9 @@ function buildDeterministicFeeAnswer(feeStruct, queryEntities) {
   if (!feeStruct || typeof feeStruct !== 'object') return null;
   const lines = [];
   const explicitProgram = queryEntities && queryEntities.program ? String(queryEntities.program).trim() : '';
-  const displayProgram = explicitProgram
-    ? `${explicitProgram}${feeStruct.programName && feeStruct.programName !== explicitProgram ? ` (${feeStruct.programName})` : ''}`
+  const expandedProgram = explicitProgram ? (getDisplayProgramName(explicitProgram) || explicitProgram) : '';
+  const displayProgram = expandedProgram
+    ? `${expandedProgram}${feeStruct.programName && feeStruct.programName !== explicitProgram && feeStruct.programName !== expandedProgram ? ` (${feeStruct.programName})` : ''}`
     : (feeStruct.programName ? `${feeStruct.programName}${feeStruct.program ? ` (${feeStruct.program})` : ''}` : (feeStruct.program || 'Program Studi'));
   const displayWave = queryEntities.wave || feeStruct.wave || 'Gelombang';
   const displayAcademicYear = feeStruct.academicYear || 'Tahun Akademik tidak tersedia';
@@ -7088,10 +7595,13 @@ function tryStructuredExactCostAnswer(question, queryEntities, indexForQuery, to
         }
       }
       if (tids.size === 0) {
-        try { console.log('[TRACE_COST_ALLOWED_TRAINING_IDS]', { programRequested, count: 0, action: 'abortExactRoute' }); } catch (e) {}
-        return null;
+        try { console.log('[TRACE_COST_ALLOWED_TRAINING_IDS]', { programRequested, count: 0, action: 'noTrainingIdMatch_continueLoose' }); } catch (e) {}
+        // Do not abort: proceed without strict trainingId restriction as a last-resort
+        // to allow extraction from any fee-containing chunks in the index.
+        allowedTrainingIds = null;
+      } else {
+        allowedTrainingIds = tids;
       }
-      allowedTrainingIds = tids;
       try { console.log('[TRACE_COST_ALLOWED_TRAINING_IDS]', { programRequested, count: allowedTrainingIds.size, trainingIds: Array.from(allowedTrainingIds).slice(0, 20) }); } catch (e) {}
     }
   } catch (e) {}
@@ -8603,8 +9113,44 @@ async function computeEmbedding(text) {
   return vec;
 }
 
+async function updateTrainingRagIngestStatus(trainingId, patch = {}) {
+  const id = String(trainingId || '').trim();
+  if (!id || !prisma || !prisma.trainingData || typeof prisma.trainingData.update !== 'function') return;
+
+  const data = {};
+  if (Object.prototype.hasOwnProperty.call(patch, 'status')) data.ragIngestStatus = String(patch.status || 'unknown');
+  if (Object.prototype.hasOwnProperty.call(patch, 'error')) {
+    const raw = patch.error == null ? null : String(patch.error);
+    data.ragIngestError = raw && raw.length > 1000 ? `${raw.slice(0, 1000)}...` : raw;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'chunkCount')) {
+    data.ragChunkCount = Number.isFinite(Number(patch.chunkCount)) ? Number(patch.chunkCount) : null;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'ingestedAt')) data.ragIngestedAt = patch.ingestedAt || null;
+
+  if (Object.keys(data).length === 0) return;
+
+  try {
+    await prisma.trainingData.update({ where: { id }, data });
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : String(err);
+    if (/Unknown arg|Unknown field|column .*ragIngest|does not exist/i.test(msg)) {
+      logger.warn({ trainingId: id }, '[RAG] Ingest status columns unavailable; run Prisma migration/generate');
+      return;
+    }
+    logger.warn({ err: msg, trainingId: id }, '[RAG] Failed to update training ingest status');
+  }
+}
+
 async function ingestTrainingData(trainingId, text, source = 'upload', options = null) {
   try {
+    await updateTrainingRagIngestStatus(trainingId, {
+      status: 'processing',
+      error: null,
+      chunkCount: null,
+      ingestedAt: null
+    });
+
     const opts = (options && typeof options === 'object') ? options : {};
     const divisionKey = typeof opts.divisionKey === 'string' ? String(opts.divisionKey).toLowerCase().trim() : null;
     const optsFilename = typeof opts.filename === 'string' ? opts.filename : null;
@@ -8678,6 +9224,12 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
     const validation = validateIngestion(cleanedText, chunkText(cleanedText, 900, 150));
     logger.info({ trainingId, status: validation.status, ...validation, lowOcrConfidence: ocrInfo.lowConfidence }, '[RAG] Ingestion validation');
     if (!validation.valid) {
+      await updateTrainingRagIngestStatus(trainingId, {
+        status: 'rejected',
+        error: validation.reason || 'Ingestion validation rejected this document',
+        chunkCount: validation.meaningfulChunks || validation.chunkCount || 0,
+        ingestedAt: null
+      });
       return {
         success: false,
         status: 'rejected',
@@ -8821,9 +9373,22 @@ async function ingestTrainingData(trainingId, text, source = 'upload', options =
       auditLogger.logIngest(trainingId, chunks.length - skippedDuplicates, withDocCategory);
     }
     
-    return { success: true, ingested: chunks.length - skippedDuplicates, skippedDuplicates, totalChunks: chunks.length };
+    const ingested = chunks.length - skippedDuplicates;
+    await updateTrainingRagIngestStatus(trainingId, {
+      status: 'success',
+      error: null,
+      chunkCount: ingested,
+      ingestedAt: new Date()
+    });
+
+    return { success: true, ingested, skippedDuplicates, totalChunks: chunks.length };
   } catch (err) {
     logger.error({ err: err.message }, '[RAG] Ingest error');
+    await updateTrainingRagIngestStatus(trainingId, {
+      status: 'failed',
+      error: err && err.message ? err.message : String(err),
+      ingestedAt: null
+    });
     return { success: false, error: err.message };
   }
 }
@@ -9285,7 +9850,7 @@ function buildExtendedContextForQuestion(question, top) {
   return combined || null;
 }
 
-function tryStructuredScholarshipAnswer(question, contextText) {
+function tryStructuredScholarshipAnswer(question, contextText, indexForQuery) {
   if (!question) return null;
   const q = String(question).toLowerCase();
   const qTrim = q.replace(/\s+/g, ' ').trim();
@@ -9372,7 +9937,19 @@ function tryStructuredScholarshipAnswer(question, contextText) {
     };
   }
 
-  const text = String(contextText || '');
+  // Use contextText if available, otherwise scan index for ranking discount data
+  let text = String(contextText || '');
+  const fullIndex = (Array.isArray(indexForQuery) && indexForQuery.length) ? indexForQuery : loadIndex();
+
+  // If context is empty and user asks about ranking, fetch ranking data from index
+  if (!text.trim() && /(ranking|rangking|peringkat)/i.test(q) && fullIndex && Array.isArray(fullIndex)) {
+    const rankingChunks = fullIndex
+      .map(it => it && typeof it.chunk === 'string' ? it.chunk : '')
+      .filter(chunk => /ran(?:g)?king.*potongan\s*dpp|beasiswa.*ranking/i.test(chunk));
+    if (rankingChunks.length > 0) {
+      text = rankingChunks.join('\n');
+    }
+  }
 
   // If user asks "sekolah apa saja yang ada di daftar/lampiran", don't return a short partial list
   // that looks like the full list. The lampiran list is typically long.
@@ -9413,7 +9990,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
     };
   }
 
-  // Ranking kelas (beasiswa rangking) ΓÇö should be answerable without OpenAI.
+  // Ranking kelas (beasiswa rangking) GÇö should be answerable without OpenAI.
   // Also handle follow-up like "apa maksud sekolah tertentu?" as long as context indicates ranking scholarship.
   const isTypeOnlyRanking = /^(beasiswa\s+)?(rangking|ranking|peringkat)(\s+kelas)?$/.test(qTrim);
   const asksRanking =
@@ -9509,8 +10086,8 @@ function tryStructuredScholarshipAnswer(question, contextText) {
 
       const formatParts = (pair) => {
         const parts = [];
-        if (typeof pair.r13 === 'number') parts.push(`Ranking 1ΓÇô3: potongan DPP ${pair.r13}%`);
-        if (typeof pair.r410 === 'number') parts.push(`Ranking 4ΓÇô10: potongan DPP ${pair.r410}%`);
+        if (typeof pair.r13 === 'number') parts.push(`Ranking 1GÇô3: potongan DPP ${pair.r13}%`);
+        if (typeof pair.r410 === 'number') parts.push(`Ranking 4GÇô10: potongan DPP ${pair.r410}%`);
         return parts;
       };
 
@@ -9539,7 +10116,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
       lines.push('');
       lines.push('Catatan seleksi:');
       if (noWrittenTest) {
-        lines.push('- Untuk ranking 1ΓÇô15 besar kelas XII semester 1/2: tidak mengikuti tes tulis, hanya tes wawancara.');
+        lines.push('- Untuk ranking 1GÇô15 besar kelas XII semester 1/2: tidak mengikuti tes tulis, hanya tes wawancara.');
       }
       if (needsProof) {
         lines.push('- Biasanya perlu bukti rapor yang dilegalisir atau surat keterangan dari sekolah.');
@@ -9584,7 +10161,7 @@ function tryStructuredScholarshipAnswer(question, contextText) {
   const formatted = picked.map(l => `- ${l}`);
   return {
     answer:
-      `Ada potongan/beasiswa untuk prestasi nasional:\n\n${formatted.join('\n')}\n\nBoleh info Anda kategori yang mana (Juara 1ΓÇô3 atau Harapan/Favorit) dan bidangnya (akademik/non-akademik)?`,
+      `Ada potongan/beasiswa untuk prestasi nasional:\n\n${formatted.join('\n')}\n\nBoleh info Anda kategori yang mana (Juara 1GÇô3 atau Harapan/Favorit) dan bidangnya (akademik/non-akademik)?`,
     source: 'rag-scholarship-rule'
   };
 
@@ -9753,6 +10330,20 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
     return null;
   }
 
+  // Fast-path: if the current retrieval context (top) clearly contains
+  // fee-related documents, prefer the deterministic registration-fee extractor
+  // before scanning the whole index. This reduces cases where the engine
+  // falls back to program-comparison instead of returning a concrete fee.
+  try {
+    const topHasFeeSignal = /rincian\s*biaya|biaya\s*pendidikan|biaya\s*per\s*semester|rincianbiaya|\bdpp\b|\bpendaftaran\b|\bukt\b|\bspp\b|rp\b|rupiah/i.test(topText);
+    if ((preferTopContext || topHasFeeSignal) && /(biaya|rincian|dpp|pendaftaran|per\s*semester|uang\s+kuliah|pembayaran)/i.test(qLower)) {
+      try {
+        const reg = tryStructuredProgramRegistrationFeeAnswer(question, { conversationContext, lastProgramHint: opts && opts.lastProgramHint });
+        if (reg) return reg;
+      } catch (e) {}
+    }
+  } catch (e) {}
+
   const fullIndex = loadIndex();
   let candidates = [];
 
@@ -9878,6 +10469,16 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
   }
 
   if (!candidates.length) {
+    // Before giving up, try the strict exact-cost extractor which applies
+    // program+wave filtering and more robust money parsing across the
+    // entire index. This helps when the retrieval top-K missed fee table
+    // signals but the index still contains usable fee rows.
+    try {
+      const queryEntities = extractStructuredEntities(question);
+      const exact = tryStructuredExactCostAnswer(question, queryEntities, fullIndex, 3, null);
+      if (exact) return exact;
+    } catch (e) {}
+
     console.log('[TRACE_FEE_BREAKDOWN] no candidates for programKey', programKey, { qProgramLower, qAllLower, conversationContext, topText: topText.substring(0, 100) });
     return null;
   }
@@ -9987,11 +10588,11 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
     // "2. Dana Pendidikan Pokok (DPP) 14.000.000 Dicicil 2 Kali s/d September"
     // "- Biaya Pendidikan Per Semester 6.500.000 Dicicil 2 Kali s/d September"
     const reNumbered = /^(\d+)\.?\s*[\)\.]\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
-    const reDashed = /^(?:[-ΓÇó]+)\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
+    const reDashed = /^(?:[-GÇó]+)\s*(.+?)\s+(\d{1,3}(?:\.\d{3})+(?:,\-)?|\d{6,})(?:\s+(.*))?$/;
 
     const m1 = reNumbered.exec(line);
     if (m1) {
-      const label = String(m1[2] || '').trim().replace(/^[ΓÇö\-]+\s*/g, '').trim();
+      const label = String(m1[2] || '').trim().replace(/^[GÇö\-]+\s*/g, '').trim();
       const amount = normalizeAmount(m1[3]);
       const timing = String(m1[4] || '').trim();
       if (!label || !amount) return null;
@@ -10000,7 +10601,7 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
 
     const m2 = reDashed.exec(line);
     if (m2) {
-      const label = String(m2[1] || '').trim().replace(/^[ΓÇö\-]+\s*/g, '').trim();
+      const label = String(m2[1] || '').trim().replace(/^[GÇö\-]+\s*/g, '').trim();
       const amount = normalizeAmount(m2[2]);
       const timing = String(m2[3] || '').trim();
       if (!label || !amount) return null;
@@ -10225,12 +10826,12 @@ function tryStructuredFeeBreakdownAnswer(question, top, opts = null) {
 
     const label = labelParts
       .join(' ')
-      .replace(/[ΓÇ£ΓÇ¥'ΓÇÿΓÇÖ]/g, '')
+      .replace(/[GÇ£GÇ¥'GÇÿGÇÖ]/g, '')
       .replace(/\s{2,}/g, ' ')
       .trim();
 
-    // Sometimes OCR includes a dash token before amount: "ΓÇö".
-    const cleanedLabel = normalizeFeePhrase(label.replace(/\s*[ΓÇö-]\s*$/g, '').trim());
+    // Sometimes OCR includes a dash token before amount: "GÇö".
+    const cleanedLabel = normalizeFeePhrase(label.replace(/\s*[GÇö-]\s*$/g, '').trim());
     if (!cleanedLabel) continue;
     if (!isLikelyFeeLabel(cleanedLabel)) continue;
 
@@ -10640,7 +11241,40 @@ async function query(question, topK = 8, options = null) {
         queryEntities
       });
     } catch (e) {}
-    
+
+    // Early deterministic handlers: greeting-only and broad PMB requests
+    try {
+      const simpleGuard = trySimpleGuardAnswer(question);
+      if (simpleGuard && simpleGuard.answer) {
+        return wrapRagResult(cleanAnswerLanguage(simpleGuard.answer), simpleGuard.source, 'HIGH', question);
+      }
+
+      const rawForDetect = queryForRetrieval || normalizedUserQ || currentUserQ || String(question || '');
+      const trimmedQ = String(rawForDetect || '').trim();
+      const simpleWords = (trimmedQ.split(/\s+/).filter(Boolean) || []);
+
+      const greetingsList = ['halo', 'hallo', 'hai', 'hello', 'hi', 'hey', 'permisi', 'selamat pagi', 'selamat siang', 'selamat sore', 'selamat malam', 'assalamualaikum', 'salam'];
+      const low = String(trimmedQ || '').toLowerCase();
+      const isExact = greetingsList.includes(low);
+      const startsWithGreeting = greetingsList.some(g => low.startsWith(g + ' '));
+      const isShortPrefix = simpleWords.length <= 4 && startsWithGreeting;
+      if (isExact || isShortPrefix) {
+        const greetReply = 'Halo Kak, saya Tiko, asisten informasi ITB STIKOM Bali. Saya bisa bantu seputar PMB, rincian biaya, program studi, jadwal pendaftaran, beasiswa, dan informasi kampus.';
+        return wrapRagResult(cleanAnswerLanguage(greetReply), 'rag-greeting', 'HIGH', question);
+      }
+
+      const simpleQLower = String(rawForDetect || '').toLowerCase();
+      // Broad PMB requests that are NOT asking schedule-specific details should be
+      // handled by the deterministic PMB info route so they don't fall through to
+      // fee / generic retrieval paths.
+      if (/\b(pmb|penerimaan mahasiswa baru|pendaftaran|registrasi)\b/.test(simpleQLower) && !/\b(gelombang|jadwal|tanggal|kapan|pengumuman)\b/.test(simpleQLower)) {
+        const pmb = buildPmbOverviewAnswer();
+        return wrapRagResult(cleanAnswerLanguage(pmb), 'rag-pmb-info', 'HIGH', question);
+      }
+    } catch (e) {
+      /* continue into normal pipeline on detection errors */
+    }
+
     let queryEmbedding = null;
 
     // Quick deterministic path: if user asks explicitly about potongan gelombang,
@@ -10709,7 +11343,7 @@ async function query(question, topK = 8, options = null) {
                 const requestedWaveMatch = /gelombang\s*([a-z0-9ivx]+)(?:\s*([a-c]))?/i.exec(question || '');
                 let requestedWave = null;
                 if (requestedWaveMatch && requestedWaveMatch[1]) {
-                  // NORMALIZE requested wave (e.g., "1A" → "I", "2B" → "II")
+                  // NORMALIZE requested wave (e.g., "1A" ? "I", "2B" ? "II")
                   requestedWave = normalizeWaveLocal(`${requestedWaveMatch[1]}${requestedWaveMatch[2] || ''}`);
                 }
                 const pushTarget = (label) => {
@@ -10762,8 +11396,8 @@ async function query(question, topK = 8, options = null) {
       }
     }
 
-    // Deterministic rule: general questions about Dual Degree should list all available programs
-    // from the index (UTB, DNUI, HELP), without depending on top-K similarity.
+    // Deterministic rule: dual-degree benefit questions should answer directly before
+    // the generic program-list rule takes over.
     try {
       const dualDegree = tryStructuredDualDegreeProgramsAnswer(question);
       if (dualDegree && dualDegree.answer) {
@@ -10819,7 +11453,7 @@ async function query(question, topK = 8, options = null) {
     // Deterministic rule: scholarship menu follow-ups like "ranking" or one-word "beasiswa"
     // should not depend on embedding retrieval / minScore / strict coverage guards.
     try {
-      const scholarshipEarly = tryStructuredScholarshipAnswer(question, ' ');
+      const scholarshipEarly = tryStructuredScholarshipAnswer(question, ' ', indexForQuery);
       if (scholarshipEarly && scholarshipEarly.answer) {
         return wrapRagResult(cleanAnswerLanguage(scholarshipEarly.answer), scholarshipEarly.source || 'rag-scholarship-rule', 'HIGH', question);
       }
@@ -10835,6 +11469,16 @@ async function query(question, topK = 8, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] RPL early rule failed');
+    }
+
+    // Deterministic rule: campus location questions should answer directly from the available index.
+    try {
+      const campusLocationEarly = tryStructuredCampusLocationAnswer(question, indexForQuery);
+      if (campusLocationEarly && campusLocationEarly.answer) {
+        return wrapRagResult(cleanAnswerLanguage(campusLocationEarly.answer), campusLocationEarly.source, 'HIGH', question);
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Campus-location early rule failed');
     }
 
     // Deterministic rule: campus-level accreditation summary when user asks about the campus (not a specific program).
@@ -10867,6 +11511,16 @@ async function query(question, topK = 8, options = null) {
       }
     } catch (e) {
       logger.warn({ err: e.message }, '[RAG] Program-overview rule failed');
+    }
+
+    // Deterministic rule: direct career-role questions like "bisa bekerja sebagai apa".
+    try {
+      const careerRole = tryStructuredProgramCareerRoleAnswer(question);
+      if (careerRole && careerRole.answer) {
+        return wrapRagResult(cleanAnswerLanguage(careerRole.answer), careerRole.source, 'HIGH', question);
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[RAG] Career-role early rule failed');
     }
 
     // Deterministic rule: program/jurusan recommendation for social-media content questions.
@@ -11574,7 +12228,7 @@ async function query(question, topK = 8, options = null) {
             // Remove leading numbering and the literal 'UKM'/'ORMAWA'
             let name = l.replace(/^\d+\.?\s*/,'').replace(/\bUKM\b[:\-\s]*/i,'').replace(/\bORMAWA\b[:\-\s]*/i,'').trim();
             // Trim trailing qualifications like ', S.KOM.' keeping the main name
-            name = name.split(/,|\(| - |ΓÇö/)[0].trim();
+            name = name.split(/,|\(| - |GÇö/)[0].trim();
             if (name && !names.includes(name)) names.push(name);
           }
 
@@ -11599,8 +12253,8 @@ async function query(question, topK = 8, options = null) {
             const start = Math.max(0, idx - 120);
             const end = Math.min(snippet.length, idx + 240);
             snippet = snippet.slice(start, end).trim();
-            if (start > 0) snippet = 'ΓÇª' + snippet;
-            if (end < (String(best.it.chunk || '').length)) snippet = snippet + 'ΓÇª';
+            if (start > 0) snippet = 'GÇª' + snippet;
+            if (end < (String(best.it.chunk || '').length)) snippet = snippet + 'GÇª';
           }
 
           return {
@@ -11698,13 +12352,13 @@ async function query(question, topK = 8, options = null) {
               const start = Math.max(0, idx - 120);
               const end = Math.min(snippet.length, idx + 240);
               snippet = snippet.slice(start, end).trim();
-              if (start > 0) snippet = 'ΓÇª' + snippet;
-              if (end < chunk.length) snippet = snippet + 'ΓÇª';
+              if (start > 0) snippet = 'GÇª' + snippet;
+              if (end < chunk.length) snippet = snippet + 'GÇª';
             }
 
             return {
               success: true,
-              answer: formatRagAnswer(cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`), 'rag-lexical-fallback', 'HIGH', question),
+              answer: formatRagAnswer(buildUnavailableFallbackMessage(), 'rag-lexical-fallback', 'LOW', question),
               source: 'rag-lexical-fallback',
               contexts: [{
                 id: best.it.id,
@@ -11811,7 +12465,7 @@ async function query(question, topK = 8, options = null) {
     try {
       if ((typeof topSemantic !== 'number' || topSemantic < 0.2) && Number.isFinite(topCompositeRaw)) {
         // Normalize composite to [0, 0.99] using a simple scaling factor.
-        // Composite values around ~4 → map close to 1.0; keep conservative cap.
+        // Composite values around ~4 ? map close to 1.0; keep conservative cap.
         const scaled = Math.min(0.99, Math.max(0, topCompositeRaw / 4));
         confidenceScoreTop = scaled;
       }
@@ -11978,7 +12632,7 @@ async function query(question, topK = 8, options = null) {
     const context = buildRagAnswerContext(question, top);
 
     // Rule-based extraction untuk beasiswa/prestasi tertentu agar jawaban tidak drift.
-    const scholarship = tryStructuredScholarshipAnswer(question, context);
+    const scholarship = tryStructuredScholarshipAnswer(question, context, indexForQuery);
     if (scholarship) {
       return {
         success: true,
@@ -12125,7 +12779,7 @@ async function query(question, topK = 8, options = null) {
       });
       return {
         success: true,
-        answer: null,
+        answer: formatRagAnswer(buildUnavailableFallbackMessage(), 'rag-no-evidence', 'LOW', question),
         source: 'rag-no-evidence',
         contexts: top,
         confidenceScore: topScoreAll,
@@ -12146,65 +12800,9 @@ async function query(question, topK = 8, options = null) {
     const ragStyle = getRagStyle();
     const aiResult = await aiEngine.getRagAnswer(questionForAnswer, context, ragStyle, assistHints);
 
-    // If the AI call failed, try lexical fallback as a last resort before giving up
+    // If the AI call failed, do not answer from a raw lexical snippet.
+    // Keyword-only snippets can look relevant but answer the wrong entity/topic.
     if (!aiResult || aiResult.success === false) {
-      try {
-        const qForLex = normalizedUserQ || normalizeIndonesianQuestionText(question) || '';
-        const tokens = qForLex
-          .split(' ')
-          .map(s => s.trim())
-          .filter(Boolean)
-          .filter(s => s.length >= 3)
-          .filter(s => !new Set(['yang', 'dan', 'atau', 'dengan', 'untuk', 'dari', 'pada', 'ini', 'itu', 'apa', 'berapa', 'bagaimana', 'kapan', 'dimana', 'mana', 'tolong', 'mohon']).has(s));
-
-        if (tokens.length >= 2) {
-          let best = null;
-          for (const it of indexForQuery) {
-            const chunk = it && typeof it.chunk === 'string' ? it.chunk : '';
-            const hay = normalizeIndonesianQuestionText(chunk);
-            if (!hay) continue;
-            let hit = 0;
-            for (const tok of tokens) if (tok && hay.includes(tok)) hit++;
-            const score = hit / tokens.length;
-            if (!best || score > best.score) best = { it, score, hit, tokens: tokens.length };
-          }
-
-          if (best && best.hit >= 2 && best.score >= 0.45) {
-            const chunk = String(best.it.chunk || '');
-            // Extract a small snippet around the first matching token.
-            let snippet = chunk.replace(/\s+/g, ' ').trim();
-            const hay = snippet.toLowerCase();
-            const firstTok = tokens.find(t => hay.includes(t)) || null;
-            if (firstTok) {
-              const idx = hay.indexOf(firstTok);
-              const start = Math.max(0, idx - 120);
-              const end = Math.min(snippet.length, idx + 240);
-              snippet = snippet.slice(start, end).trim();
-              if (start > 0) snippet = 'ΓÇª' + snippet;
-              if (end < chunk.length) snippet = snippet + 'ΓÇª';
-            }
-
-            return {
-              success: true,
-              answer: formatRagAnswer(cleanAnswerLanguage(`Aku nemu info yang relevan di data training:\n\n${snippet}\n\nKalau kakak mau, sebutkan prodi/kalimat lengkapnya biar aku jawab lebih tepat.`), 'rag-lexical-fallback', 'HIGH', question),
-              source: 'rag-lexical-fallback',
-              contexts: [{
-                id: best.it.id,
-                score: best.score,
-                chunk: best.it.chunk,
-                trainingId: best.it.trainingId,
-                filename: best.it.filename,
-                divisionKey: best.it.divisionKey
-              }],
-              confidenceScore: topScoreAll,
-              debug: { divisionKey: divisionKey || null, includeGlobal, usedGlobalFallback, minScoreUsed: minScore, topScore: topScoreAll, lexical: { hit: best.hit, tokens: best.tokens, score: best.score }, aiFailed: true }
-            };
-          }
-        }
-      } catch (e) {
-        logger.warn({ err: e.message }, '[RAG] Lexical fallback after AI failure failed');
-      }
-
       traceRagDecision({
         source: 'rag-ai-error',
         retrievalScore: confidenceScoreTop,
@@ -12213,20 +12811,25 @@ async function query(question, topK = 8, options = null) {
         fallbackReason: 'ai-error'
       });
       return {
-        success: false,
-        answer: null,
+        success: true,
+        answer: formatRagAnswer(buildUnavailableFallbackMessage(), 'rag-ai-error', 'LOW', question),
         source: 'rag-ai-error',
         contexts: top,
         confidenceScore: confidenceScoreTop,
         error: aiResult && aiResult.error ? aiResult.error : 'AI engine failed'
       };
     }
-
     // Tambahkan catatan gelombang jika relevan agar user tahu ada gelombang apa saja
     let finalAnswer = aiResult.reply || '';
 
     // Bersihkan frasa "sesuai dokumen" agar jawaban terdengar lebih natural
     finalAnswer = finalAnswer.replace(/\s*sesuai dokumen\.?/gi, '');
+    // If AI used a generic 'not found' phrasing, replace with explicit unavailable message
+    try {
+      if (/saya belum menemukan|belum menemukan detail|tidak menemukan detail|tidak menemukan data|belum menemukan informasi/i.test(finalAnswer)) {
+        finalAnswer = buildUnavailableFallbackMessage();
+      }
+    } catch (e) {}
     try {
       const qLower = (question || '').toLowerCase();
       // Only add wave summary when user explicitly brings up "gelombang".
@@ -12280,14 +12883,14 @@ async function query(question, topK = 8, options = null) {
       } catch (e) {}
       // Extra-safe direct replacements for observed mojibake tokens
       finalAnswer = finalAnswer
-        .replace(/ΓÇª/g, '...')
-        .replace(/ΓÇó/g, '-')
-        .replace(/ΓÇ—/g, '-')
-        .replace(/ΓÇö/g, '-')
-        .replace(/ΓÇ£/g, '"')
-        .replace(/ΓÇ¥/g, '"')
-        .replace(/ΓÇÿ/g, "'")
-        .replace(/ΓÇÖ/g, "'");
+        .replace(/GÇª/g, '...')
+        .replace(/GÇó/g, '-')
+        .replace(/GÇ—/g, '-')
+        .replace(/GÇö/g, '-')
+        .replace(/GÇ£/g, '"')
+        .replace(/GÇ¥/g, '"')
+        .replace(/GÇÿ/g, "'")
+        .replace(/GÇÖ/g, "'");
 
       if (containsForbidden) {
         finalAnswer = finalAnswer.trim();
@@ -12309,9 +12912,7 @@ async function query(question, topK = 8, options = null) {
     const validationHigh = validateFinalAnswer(finalAnswer, tempRagResultHigh, question);
     if (!validationHigh.valid) {
       logger.warn('[VALIDATOR] HIGH confidence answer rejected due to validation failure', { reason: validationHigh.reason, question });
-      const safeAnswer = validationHigh.reason === 'contradiction_conflict'
-        ? 'Ditemukan beberapa data berbeda pada dokumen.'
-        : 'Data tidak ditemukan secara pasti pada dokumen.';
+      const safeAnswer = buildUnavailableFallbackMessage();
       return {
         success: true,
         answer: safeAnswer,
@@ -12410,6 +13011,7 @@ module.exports = {
   validateNumericGrounding,
   parseCompactRupiahNumber,
   parseFeeStructure,
+  parseFeeStructureFromChunk,
   isSafeForInference,
   scoreSourceTrust,
   validateSourceTrust,
@@ -12429,7 +13031,13 @@ module.exports = {
   getChunkScoreBreakdown,
   tryStructuredExactCostAnswer,
   tryStructuredProgramComparisonAnswer,
+  extractScheduleRegistrationWindowsFromIndex,
+  compactDateRangeText,
+  formatWaveKeyForDisplay,
+  tryStructuredCurrentOpenWavesAnswer,
   tryStructuredFeeBreakdownAnswer,
+  tryStructuredAccreditationAnswer,
+  tryStructuredCampusLocationAnswer,
   tryStructuredProgramRecommendationAnswer,
   tryStructuredProgramRegistrationFeeAnswer,
   tryStructuredProgramRegistrationMenuAnswer,
