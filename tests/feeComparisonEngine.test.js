@@ -101,6 +101,37 @@ describe('feeComparisonEngine', () => {
     expect(helpWave.answer).toContain('* Potongan biaya pendaftaran (Gelombang IV A): Rp. 500.000');
     expect(helpWave.answer).toContain('Total biaya pendaftaran (Gelombang IV A): Rp. 2.500.000');
   });
+  test('answers S2 and double degree fee components accurately', () => {
+    const s2Reg = tryRegistrationFeeAnswer('berapa biaya pendaftaran S2?');
+    expect(s2Reg).toBeTruthy();
+    expect(s2Reg.answer).toContain('S2 Sistem Informasi: Rp. 700.000');
+    expect(s2Reg.answer).toContain('Gelombang I: potongan Rp. 200.000, total Rp. 500.000');
+    expect(s2Reg.answer).toContain('Gelombang II: potongan Rp. 100.000, total Rp. 600.000');
+
+    const s2Detail = tryDetailedFeeAnswer('rincian biaya S2');
+    expect(s2Detail).toBeTruthy();
+    expect(s2Detail.answer).toContain('Biaya pendidikan per semester (UKT): Rp. 10.000.000');
+    expect(s2Detail.answer).toContain('Pembayaran lunas selama 2 tahun: Rp. 40.000.000');
+    expect(s2Detail.answer).toMatch(/semester 5.*tesis: Rp\. 6\.000\.000/i);
+
+    const dnuiReg = tryDetailedFeeAnswer('berapa biaya registrasi DNUI?');
+    expect(dnuiReg).toBeTruthy();
+    expect(dnuiReg.answer).toContain('DPP): Rp. 20.000.000');
+    expect(dnuiReg.answer).toContain('Bahasa Mandarin: Rp. 5.000.000');
+    expect(dnuiReg.answer).toMatch(/pendaftaran terpisah.*Rp. 3.000.000/i);
+
+    const helpDetail = tryDetailedFeeAnswer('rincian biaya HELP gelombang 4A');
+    expect(helpDetail).toBeTruthy();
+    expect(helpDetail.answer).toContain('DPP / Dana Pendidikan Pokok: Rp. 20.000.000');
+    expect(helpDetail.answer).toContain('Bahasa Inggris: Rp. 5.000.000');
+    expect(helpDetail.answer).toContain('Biaya pendidikan per semester (UKT): Rp. 3.000.000');
+
+    const utbUkt = tryDetailedFeeAnswer('UKT UTB berapa?');
+    expect(utbUkt).toBeTruthy();
+    expect(utbUkt.answer).toMatch(/UTB belum tercantum/i);
+    expect(utbUkt.answer).not.toContain('Sistem Informasi (S1): Rp. 6.500.000/semester');
+  });
+
   test('formats detailed fee answer by program and wave', () => {
     const result = tryDetailedFeeAnswer('rincian biaya si gelombang 2B?');
     expect(result).toBeTruthy();

@@ -19,6 +19,10 @@ COPY package*.json ./
 # Prisma schema is needed during `npm install` because `postinstall` runs `prisma generate`.
 COPY prisma ./prisma
 
+# Ensure postinstall helpers (scripts/postinstall.js) are present during `npm ci`.
+# The postinstall script runs `prisma generate` and may also run other binaries.
+COPY scripts ./scripts
+
 RUN npm ci --omit=dev
 
 COPY . .

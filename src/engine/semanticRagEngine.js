@@ -1,4 +1,4 @@
-﻿const { OpenAI } = require('openai');
+const { OpenAI } = require('openai');
 const fs = require('fs');
 const path = require('path');
 const logger = require('../logger');
@@ -444,7 +444,7 @@ function hasSemanticFeeSignal(question) {
 function refineSemanticIntent(intent, entities, question = '') {
   const current = SEMANTIC_INTENTS.has(intent) ? intent : 'unknown';
   const feeScope = entityText(entities, ['fee_scope', 'scope', 'component']).toLowerCase();
-  if ((current === 'fee_detail' || current === 'fee_general') && /\b(pendaftaran|registrasi|daftar|application)\b/.test(feeScope)) {
+  if ((current === 'fee_detail' || current === 'fee_general') && /\b(pendaftaran|daftar|application)\b/.test(feeScope)) {
     return 'registration_fee';
   }
   if (current === 'fee_comparison' && !hasSemanticFeeSignal(question)) {
@@ -804,7 +804,7 @@ function buildPmbInfoAnswer() {
     '* Syarat dan dokumen pendaftaran',
     '* Kontak atau bantuan admin PMB',
     '',
-    'Kalau kakak ingin info yang lebih spesifik, silakan tanya misalnya: â€œjadwal PMB sekarang gelombang berapa?â€, â€œrincian biaya SI gelombang 2B?â€, atau â€œapa saja syarat pendaftaran?â€'
+    'Kalau kakak ingin info yang lebih spesifik, silakan tanya misalnya: “jadwal PMB sekarang gelombang berapa?”, “rincian biaya SI gelombang 2B?”, atau “apa saja syarat pendaftaran?”'
   ].join('\n');
 }
 
@@ -1212,6 +1212,19 @@ function tryCampusLocationAnswer(question) {
   const mentionsStikomCampus = /\b(stikom|itb\s*stikom|stikom\s*bali|renon|denpasar|jimbaran|abiansemal)\b/i.test(q);
   if (!mentionsStikomCampus) return null;
   if (/\b(daftar|mendaftar|pendaftaran|registrasi|kuliah)\b/i.test(q) && /\b(dimana|di\s*mana|cara|gimana|bagaimana|mau|ingin|pengen|pengin)\b/i.test(q)) return null;
+
+  if (/\b(kampus\s+utama|utama|pusat|kampus\s+pusat)\b/i.test(q)) {
+    return {
+      answer: [
+        'Kampus utama ITB STIKOM Bali berada di Denpasar/Renon.',
+        '',
+        '- Kampus Denpasar/Renon: Jl. Raya Puputan No. 86 Renon, Denpasar, Bali.',
+        '',
+        'Selain kampus utama, ITB STIKOM Bali juga memiliki Kampus Jimbaran dan Kampus Abiansemal.'
+      ].join('\n'),
+      source: 'semantic-rag-campus-location'
+    };
+  }
 
   return {
     answer: [
@@ -1995,7 +2008,7 @@ function buildFrameOpeners(question, source, topic) {
   if (src.includes('program-definition')) {
     return [
       'Bisa, Kak. Sederhananya, prodi ini bisa dipahami seperti ini.',
-      `Untuk pertanyaan â€œapa ituâ€, saya jelaskan dari fokus belajar dan arah skill-nya ya.`,
+      `Untuk pertanyaan “apa itu”, saya jelaskan dari fokus belajar dan arah skill-nya ya.`,
       'Kalau ingin mengenal prodinya dulu, penjelasannya seperti ini, Kak.',
       'Untuk pertanyaan "apa itu", saya jelaskan dari fokus belajar dan arah skill-nya ya.'
     ];
@@ -2040,7 +2053,7 @@ function formatNaturalAnswerFrame(question, answer, source) {
 
   const followups = Array.isArray(topic.followups) ? topic.followups : [];
   if (followups.length) {
-    parts.push('', `Kalau mau lanjut, kakak bisa tanya:\n\n${followups.slice(0, 3).map(item => `- ${item}`).join('\n')}`);
+    parts.push('', `Kalau mau lanjut, kakak bisa tanya:\n${followups.slice(0, 3).map(item => `- ${item}`).join('\n')}`);
   }
 
   return parts.join('\n').trim();
@@ -2054,6 +2067,7 @@ async function answerFromContexts(client, question, rewrite, contexts, options =
   const prompt = [
     'Jawab pertanyaan user berdasarkan KONTEKS TRAINING saja.',
     'Kamu boleh memahami gaya bahasa user sebebas mungkin, tetapi fakta jawaban harus berasal dari konteks.',
+    'Jika KONTEKS TRAINING berbentuk FAQ atau tanya-jawab, cocokkan makna pertanyaan user dengan pertanyaan FAQ, lalu berikan hanya bagian jawabannya. Jangan menyalin atau mengirim ulang teks pertanyaan FAQ kecuali user memang meminta daftar FAQ.',
     'Jika konteks tidak memuat jawaban yang cukup, jawab persis dengan token TIDAK_CUKUP_DATA lalu beri satu kalimat klarifikasi yang dibutuhkan.',
     'Jangan menyebut "training", "RAG", "chunk", atau metadata teknis kepada user.',
     'Jika ada angka/nominal/tanggal/syarat, jangan menebak dan jangan membulatkan di luar konteks.',
@@ -2282,6 +2296,11 @@ function shouldUseSemanticDeterministicRoute(rewrite) {
   return confidence >= minConfidence || envFlag('SEMANTIC_INTENT_ALLOW_LOW_CONFIDENCE', false);
 }
 
+function shouldPreferTrainingBeforeDeterministic(rewrite) {
+  if (!rewrite || rewrite.intent !== 'dual_degree') return false;
+  return envFlag('SEMANTIC_RAG_PREFER_TRAINING_FOR_DUAL_DEGREE', true);
+}
+
 async function querySemanticRag(question, options = {}) {
   const resultCacheKey = buildSemanticResultCacheKey(question, options);
   const cachedResult = getCachedSemanticResult(resultCacheKey);
@@ -2353,14 +2372,22 @@ async function querySemanticRag(question, options = {}) {
     return response;
   }
 
-  if (shouldUseSemanticDeterministicRoute(rewrite)) {
+  const semanticRouteEnabled = shouldUseSemanticDeterministicRoute(rewrite);
+  const preferTrainingFirst = semanticRouteEnabled && shouldPreferTrainingBeforeDeterministic(rewrite);
+  const runSemanticDeterministicRoute = (routeStage = 'ai-intent') => {
+    if (!semanticRouteEnabled) return null;
     const semanticSources = getSemanticHandlerSources(rewrite.intent);
     const semanticHandlers = handlersForSources(semanticSources);
     const semanticQuestions = buildSemanticRoutingQuestions(question, rewrite);
-    const routedResult = runDeterministicHandlers(question, semanticHandlers, { ...options, semanticRewrite: rewrite }, semanticQuestions, {
-      routeStage: 'ai-intent',
-      rewrite
+    return runDeterministicHandlers(question, semanticHandlers, { ...options, semanticRewrite: rewrite }, semanticQuestions, {
+      routeStage,
+      rewrite,
+      trainingFirst: preferTrainingFirst || undefined
     });
+  };
+
+  if (semanticRouteEnabled && !preferTrainingFirst) {
+    const routedResult = runSemanticDeterministicRoute('ai-intent');
     if (routedResult) {
       setCachedSemanticResult(resultCacheKey, routedResult);
       return routedResult;
@@ -2371,6 +2398,11 @@ async function querySemanticRag(question, options = {}) {
   const minScoreRaw = Number(process.env.SEMANTIC_RAG_MIN_SCORE || '0.18');
   const minScore = Number.isFinite(minScoreRaw) ? minScoreRaw : 0.18;
   if (!retrieved.contexts.length || retrieved.topScore < minScore) {
+    const fallbackResult = preferTrainingFirst ? runSemanticDeterministicRoute('ai-intent-fallback-after-rag-no-context') : null;
+    if (fallbackResult) {
+      setCachedSemanticResult(resultCacheKey, fallbackResult);
+      return fallbackResult;
+    }
     return {
       success: true,
       answer: 'Maaf, saya belum menemukan data yang cukup untuk menjawab pertanyaan itu dari sumber yang tersedia. Coba tuliskan pertanyaannya lebih spesifik, misalnya topik PMB, biaya, prodi, jadwal, beasiswa, lokasi, atau UKM.',
@@ -2387,9 +2419,19 @@ async function querySemanticRag(question, options = {}) {
       intentHint: options.intentHint || ''
     });
     if (!rawAnswer) {
+      const fallbackResult = preferTrainingFirst ? runSemanticDeterministicRoute('ai-intent-fallback-after-rag-empty-answer') : null;
+      if (fallbackResult) {
+        setCachedSemanticResult(resultCacheKey, fallbackResult);
+        return fallbackResult;
+      }
       return { success: true, answer: 'Maaf, saya belum bisa menemukan jawaban yang cukup dari data yang tersedia. Kakak bisa tuliskan pertanyaannya dengan lebih spesifik?', source: 'semantic-rag-empty-answer', contexts: retrieved.contexts, confidenceScore: retrieved.topScore, debug: { rewrite } };
     }
     if (rawAnswer.toUpperCase().includes('TIDAK_CUKUP_DATA')) {
+      const fallbackResult = preferTrainingFirst ? runSemanticDeterministicRoute('ai-intent-fallback-after-rag-insufficient-context') : null;
+      if (fallbackResult) {
+        setCachedSemanticResult(resultCacheKey, fallbackResult);
+        return fallbackResult;
+      }
       const cleaned = rawAnswer.replace(/TIDAK_CUKUP_DATA[:\s-]*/i, '').trim();
       const allowClarifyingFallback = envFlag('SEMANTIC_RAG_RETURN_CLARIFICATION_ON_NO_DATA', true);
       return {
@@ -2415,6 +2457,11 @@ async function querySemanticRag(question, options = {}) {
     return response;
   } catch (err) {
     logger.warn({ err: err && err.message ? err.message : String(err) }, '[SemanticRAG] answer generation failed');
+    const fallbackResult = preferTrainingFirst ? runSemanticDeterministicRoute('ai-intent-fallback-after-rag-error') : null;
+    if (fallbackResult) {
+      setCachedSemanticResult(resultCacheKey, fallbackResult);
+      return fallbackResult;
+    }
     return {
       success: true,
       answer: 'Maaf, saya belum bisa mengambil jawaban dari data saat ini. Coba ulangi pertanyaannya sebentar lagi, atau tuliskan dengan lebih spesifik.',

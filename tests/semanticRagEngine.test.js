@@ -254,14 +254,34 @@ describe('semanticRagEngine', () => {
 
     const dnuiRegistration = await querySemanticRag('berapa biaya pendaftaran DNUI?');
     expect(dnuiRegistration.source).toBe('semantic-rag-registration-fee');
-    expect(dnuiRegistration.answer).toMatch(/Double Degree DNUI: Rp\\. 3\\.000\\.000/i);
-    expect(dnuiRegistration.answer).toMatch(/Gelombang I: potongan Rp\\. 1\\.250\\.000, total Rp\\. 1\\.750\\.000/i);
-    expect(dnuiRegistration.answer).not.toMatch(/Double Degree DNUI: Rp\\. 500\\.000/i);
+    expect(dnuiRegistration.answer).toMatch(/Double Degree DNUI: Rp\. 3\.000\.000/i);
+    expect(dnuiRegistration.answer).toMatch(/Gelombang I: potongan Rp\. 1\.250\.000, total Rp\. 1\.750\.000/i);
+    expect(dnuiRegistration.answer).not.toMatch(/Double Degree DNUI: Rp\. 500\.000/i);
 
     const helpRegistration = await querySemanticRag('berapa biaya pendaftaran HELP?');
     expect(helpRegistration.source).toBe('semantic-rag-registration-fee');
-    expect(helpRegistration.answer).toMatch(/Double Degree HELP University: Rp\\. 3\\.000\\.000/i);
-    expect(helpRegistration.answer).toMatch(/Gelombang IV: potongan Rp\\. 500\\.000, total Rp\\. 2\\.500\\.000/i);
+    expect(helpRegistration.answer).toMatch(/Double Degree HELP University: Rp\. 3\.000\.000/i);
+    expect(helpRegistration.answer).toMatch(/Gelombang IV: potongan Rp\. 500\.000, total Rp\. 2\.500\.000/i);
+
+    const dnuiComponent = await querySemanticRag('berapa biaya registrasi DNUI?');
+    expect(dnuiComponent.source).toBe('semantic-rag-fee-detail');
+    expect(dnuiComponent.answer).toContain('DPP): Rp. 20.000.000');
+    expect(dnuiComponent.answer).toContain('Bahasa Mandarin: Rp. 5.000.000');
+
+    const utbUkt = await querySemanticRag('UKT UTB berapa?');
+    expect(utbUkt.source).toBe('semantic-rag-fee-detail');
+    expect(utbUkt.answer).toMatch(/Double Degree UTB belum tercantum/i);
+    expect(utbUkt.answer).not.toContain('Sistem Informasi (S1): Rp. 6.500.000/semester');
+
+    const s2Registration = await querySemanticRag('berapa biaya pendaftaran S2?');
+    expect(s2Registration.source).toBe('semantic-rag-registration-fee');
+    expect(s2Registration.answer).toContain('S2 Sistem Informasi: Rp. 700.000');
+    expect(s2Registration.answer).toContain('Gelombang I: potongan Rp. 200.000, total Rp. 500.000');
+
+    const s2Detail = await querySemanticRag('rincian biaya S2');
+    expect(s2Detail.source).toBe('semantic-rag-fee-detail');
+    expect(s2Detail.answer).toContain('Biaya pendidikan per semester (UKT): Rp. 10.000.000');
+    expect(s2Detail.answer).toContain('Pembayaran lunas selama 2 tahun: Rp. 40.000.000');
   });
 
   test('answers informal STIKOM nickname and coding hobby naturally', async () => {
@@ -321,6 +341,7 @@ describe('semanticRagEngine', () => {
   });
 
   test('answers campus location and UKM list without blank semantic output', async () => {
+    process.env.BOT_SHOW_FOLLOWUP_SUGGESTIONS = 'true';
     const { querySemanticRag } = require('../src/engine/semanticRagEngine');
 
     const location = await querySemanticRag('lokasi stikom dimana?');
@@ -329,12 +350,20 @@ describe('semanticRagEngine', () => {
     expect(location.answer).toMatch(/Denpasar\/Renon|Jimbaran|Abiansemal/i);
     expect(location.answer).not.toMatch(/Saya jawab sesuai data|Kesimpulannya|Kakak bisa lanjut tanya/i);
 
+    const mainCampus = await querySemanticRag('kampus utama stikom dimana?');
+    expect(mainCampus.success).toBe(true);
+    expect(mainCampus.source).toBe('semantic-rag-campus-location');
+    expect(mainCampus.answer).toContain('Kampus utama ITB STIKOM Bali berada di Denpasar/Renon');
+    expect(mainCampus.answer).toMatch(/Jl. Raya Puputan No. 86 Renon/i);
+
     const ukm = await querySemanticRag('ukm apa saja yang ada di stikom?');
     expect(ukm.success).toBe(true);
     expect(ukm.source).toBe('semantic-rag-ukm-list');
     expect(ukm.answer).toMatch(/UKM\/Ormawa/i);
     expect(ukm.answer).toMatch(/Badan Eksekutif Mahasiswa|Futsal|Mapala Kompas/i);
     expect(String(ukm.answer || '').trim()).not.toBe('');
+    expect(ukm.answer).toMatch(/Kalau mau lanjut, kakak bisa tanya:\n- /);
+    expect(ukm.answer).not.toMatch(/Kalau mau lanjut, kakak bisa tanya:\n\n-/);
   });
 
   test('recommends UKM based on student interests', async () => {
@@ -628,6 +657,76 @@ describe('semanticRagEngine', () => {
     expect(result.answer).toContain('Rp 500.000');
     expect(result.contexts).toHaveLength(1);
     expect(createMock).toHaveBeenCalledTimes(2);
+  });
+  test('answers Double Degree FAQ from retrieved training answer only', async () => {
+    process.env.OPENAI_API_KEY = 'test-key';
+    process.env.SEMANTIC_RAG_MIN_SCORE = '0.01';
+    process.env.BOT_SHOW_FOLLOWUP_SUGGESTIONS = 'false';
+
+    jest.doMock('../src/engine/ragEngine', () => ({
+      loadIndex: jest.fn(() => [
+        {
+          id: 'faq-double-degree-utb',
+          chunk: 'FAQ Double Degree\nTanya: Kalau UTB mengambil DKV, padanan jurusan di STIKOM Bali apa?\nJawab: Untuk Double Degree Nasional UTB, mahasiswa mengambil Bisnis Digital di ITB STIKOM Bali dan DKV atau Desain Komunikasi Visual di Universitas Teknologi Bandung.',
+          filename: 'faq-double-degree.pdf',
+          trainingId: 'training-faq-dd',
+          embedding: [1, 0, 0]
+        }
+      ]),
+      computeEmbedding: jest.fn(async () => [1, 0, 0]),
+      cleanAnswerLanguage: jest.fn((text) => String(text || '').trim())
+    }));
+
+    const createMock = jest.fn()
+      .mockResolvedValueOnce({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                canonicalQuestion: 'Padanan jurusan Double Degree UTB di STIKOM Bali',
+                searchQueries: ['FAQ Double Degree UTB padanan jurusan STIKOM Bali DKV'],
+                intent: 'dual_degree',
+                entities: { partner: 'UTB', programs: ['Bisnis Digital'] },
+                confidence: 0.96,
+                needsClarification: false,
+                clarificationQuestion: ''
+              })
+            }
+          }
+        ]
+      })
+      .mockResolvedValueOnce({
+        choices: [
+          {
+            message: {
+              content: 'Untuk Double Degree Nasional UTB, padanan jurusan di ITB STIKOM Bali adalah Bisnis Digital. Sementara itu, di Universitas Teknologi Bandung mahasiswa mengambil DKV atau Desain Komunikasi Visual.'
+            }
+          }
+        ]
+      });
+
+    jest.doMock('openai', () => ({
+      OpenAI: jest.fn().mockImplementation(() => ({
+        chat: {
+          completions: {
+            create: createMock
+          }
+        }
+      }))
+    }));
+
+    const { querySemanticRag } = require('../src/engine/semanticRagEngine');
+
+    const result = await querySemanticRag('Kalau UTB itu DKV, di STIKOM Bali jurusan padanannya apa?', { topK: 1 });
+
+    expect(result.success).toBe(true);
+    expect(result.source).toBe('semantic-rag');
+    expect(result.answer).toMatch(/Bisnis Digital/i);
+    expect(result.answer).toMatch(/DKV|Desain Komunikasi Visual/i);
+    expect(result.answer).not.toMatch(/Tanya:|Pertanyaan FAQ/i);
+    expect(createMock).toHaveBeenCalledTimes(2);
+    const answerPrompt = createMock.mock.calls[1][0].messages.map((m) => m.content).join('\n');
+    expect(answerPrompt).toMatch(/berbentuk FAQ atau tanya-jawab/i);
   });
   test('routes AI-understood fee synonyms to precise deterministic fee handlers', async () => {
     process.env.OPENAI_API_KEY = 'test-key';

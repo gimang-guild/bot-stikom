@@ -61,6 +61,7 @@ function detectProgram(question) {
   if (/\b(dnui|dalian\s+neusoft)\b/.test(q)) return { key: 'dnui', label: 'Double Degree DNUI', family: 'international' };
   if (/\b(help\s+university|help\b.*malaysia|biaya\s+pendaftaran\s+help\b|pendaftaran\s+help\b|help)\b/.test(q)) return { key: 'help', label: 'Double Degree HELP University', family: 'international' };
   if (/\b(utb|universitas\s+teknologi\s+bandung)\b/.test(q)) return { key: 'utb', label: 'Double Degree UTB', family: 'utb' };
+  if (/\b(s2|pascasarjana|magister|master)\b/.test(q)) return { key: 's2', label: 'S2 Sistem Informasi', family: 's2' };
   if (/\bsistem\s+komputer\b/.test(q)) return { key: 'sk', label: 'Sistem Komputer', family: 'sk' };
   if (/\bsistem\s+(?:informasi|infomrasi|infromasi)\b/.test(q)) return { key: 'si', label: 'Sistem Informasi', family: 's1' };
   if (/\b(?:teknologi\s+informasi|teknik\s+informatika|tek\s*info|tekinfo)\b/.test(q)) return { key: 'ti', label: 'Teknologi Informasi', family: 's1' };
@@ -98,6 +99,11 @@ const WAVE_DISCOUNTS = {
   utb: {
     pendaftaran: { Khusus: 300000, I: 250000, II: 200000, III: 150000, IV: 100000 },
     dppNominal: { Khusus: 3000000, I: 2000000, II: 1500000, III: 1000000, IV: 500000 },
+    dppPercent: {}
+  },
+  s2: {
+    pendaftaran: { Khusus: 0, I: 200000, II: 100000, III: 0, IV: 0 },
+    dppNominal: {},
     dppPercent: {}
   }
 };
@@ -139,6 +145,7 @@ function detectMentionedPrograms(question) {
     { key: 'dnui', label: 'Double Degree DNUI', re: /\b(dnui|dalian\s+neusoft)\b/ },
     { key: 'help', label: 'Double Degree HELP University', re: /\b(help\s+university|help\b.*malaysia|biaya\s+pendaftaran\s+help\b|pendaftaran\s+help\b|help)\b/ },
     { key: 'utb', label: 'Double Degree UTB', re: /\b(utb|universitas\s+teknologi\s+bandung)\b/ },
+    { key: 's2', label: 'S2 Sistem Informasi', re: /\b(s2|pascasarjana|magister|master)\b/ },
     { key: 'si', label: 'Sistem Informasi', re: /\b(sistem\s+informasi|sistem\s+infomrasi|sistem\s+infromasi|si\b(?!\s+sistem))\b/ },
     { key: 'ti', label: 'Teknologi Informasi', re: /\b(ti|teknologi\s+informasi|teknik\s+informatika|tek\s*info|tekinfo)\b/ },
     { key: 'bd', label: 'Bisnis Digital', re: /\b(bd|(?:bisnis|binis|bisinis)\s+digital)\b/ },
@@ -673,6 +680,24 @@ function tryRegistrationFeeAnswer(question, index = ragEngine.loadIndex()) {
   const discounts = WAVE_DISCOUNTS[family] || WAVE_DISCOUNTS.s1;
   const programText = program ? ' untuk Prodi ' + program.label : '';
 
+  if (program && program.family === 's2' && !wave) {
+    return {
+      answer: [
+        'Biaya pendaftaran untuk Prodi S2 Sistem Informasi: ' + formatRp(basePendaftaran) + '.',
+        '',
+        'Potongan biaya pendaftaran S2 yang tercantum pada dokumen:',
+        '- Gelombang I: potongan Rp. 200.000, total Rp. 500.000',
+        '- Gelombang II: potongan Rp. 100.000, total Rp. 600.000',
+        '- Tambahan potongan Rp. 200.000 jika alumni ITB STIKOM Bali',
+        '',
+        'Untuk gelombang lain, saya belum menemukan potongan pendaftaran S2 pada data yang tersedia.'
+      ].join('\n'),
+      program,
+      profile,
+      wave: null
+    };
+  }
+
   if (wave) {
     const discount = (discounts.pendaftaran && discounts.pendaftaran[wave.group]) || 0;
     const total = Math.max(0, basePendaftaran - discount);
@@ -709,13 +734,56 @@ function tryRegistrationFeeAnswer(question, index = ragEngine.loadIndex()) {
 
 function tryDetailedFeeAnswer(question, index) {
   const q = String(question || '').toLowerCase();
-  if (!/\b(biaya|rincian|detail|dpp|ukt|gelombang|gel\b|bayar|bayarnya|pendaftaran|duit|uang|harga|total|awal(?:nya)?|masuk)\b/.test(q)) return null;
+  if (!/\b(biaya|rincian|detail|dpp|ukt|gelombang|gel\b|bayar|bayarnya|pendaftaran|registrasi|duit|uang|harga|total|awal(?:nya)?|masuk)\b/.test(q)) return null;
   if (isRegistrationFeeQuestion(question) && !/\b(rincian|detail|dpp|ukt|awal(?:nya)?|masuk|total\s+(?:awal|kuliah)|semua)\b/.test(q)) return null;
   const wave = normalizeWave(question);
   const found = feeProfileByProgram(question, index);
 
+  if (/\b(registrasi|saat\s+registrasi|daftar\s+ulang)\b/.test(q) && found && found.program && found.profile) {
+    if (found.program.family === 'international') {
+      return {
+        answer: [
+          `Untuk ${found.program.label}, komponen yang tercantum dibayar saat registrasi adalah Dana Pendidikan Pokok (DPP): ${formatRp(found.profile.dpp)}.`,
+          '',
+          found.profile.languageFee ? `${found.profile.languageLabel || 'Biaya bahasa'}: ${formatRp(found.profile.languageFee)} dibayar menjelang Semester II.` : null,
+          `Biaya pendaftaran terpisah dari DPP, yaitu ${formatRp(found.profile.pendaftaran)} pada saat daftar.`,
+          `Biaya pendidikan per semester: ${formatRp(found.profile.semester)}.`
+        ].filter(Boolean).join('\n'),
+        program: found.program,
+        profile: found.profile,
+        wave: null
+      };
+    }
+    if (found.program.family === 's2') {
+      return {
+        answer: [
+          `Untuk S2 Sistem Informasi/Pascasarjana, opsi pembayaran yang tercantum saat registrasi adalah pembayaran lunas 2 tahun: ${formatRp(found.profile.lunas2Tahun)}.`,
+          '',
+          `Biaya pendaftaran: ${formatRp(found.profile.pendaftaran)}.`,
+          `Biaya pendidikan per semester: ${formatRp(found.profile.semester)}.`
+        ].join('\n'),
+        program: found.program,
+        profile: found.profile,
+        wave: null
+      };
+    }
+  }
+
   if (/\b(ukt|uang\s+kuliah\s+tunggal|biaya\s+pendidikan\s+per\s+semester|biaya\s+semester|per\s+semester)\b/.test(q)) {
     const profiles = extractProfiles(index);
+    if (found && found.program && found.profile && !Number.isFinite(found.profile.semester)) {
+      return {
+        answer: [
+          `Biaya pendidikan per semester (UKT) untuk Prodi ${found.program.label} belum tercantum pada data biaya yang tersedia.`,
+          '',
+          'Data yang tersedia baru mencantumkan komponen seperti pendaftaran dan DPP/biaya awal. Untuk nominal UKT yang pasti, sebaiknya konfirmasi ke admin/PMB.'
+        ].join('\n'),
+        program: found.program,
+        profile: found.profile,
+        wave: null
+      };
+    }
+
     if (found && found.program && found.profile && Number.isFinite(found.profile.semester)) {
       const mentionedAmountMatch = q.match(/\b(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+|\d{5,})\b/i);
       const mentionedAmount = mentionedAmountMatch ? parseAmount(mentionedAmountMatch[1]) : null;
@@ -759,6 +827,27 @@ function tryDetailedFeeAnswer(question, index) {
     }
   }
 
+  if (!wave && found && found.program && found.profile && found.program.family === 's2') {
+    const profile = found.profile;
+    return {
+      answer: [
+        'Rincian biaya S2 Sistem Informasi/Pascasarjana:',
+        '',
+        `* Biaya pendaftaran: ${formatRp(profile.pendaftaran)}`,
+        '* Potongan biaya pendaftaran Gelombang I: Rp. 200.000',
+        '* Potongan biaya pendaftaran Gelombang II: Rp. 100.000',
+        `* Biaya pendidikan per semester (UKT): ${formatRp(profile.semester)}`,
+        profile.lunas2Tahun ? `* Pembayaran lunas selama 2 tahun: ${formatRp(profile.lunas2Tahun)}` : null,
+        profile.thesisSemester ? `* Biaya semester 5 dan seterusnya jika hanya mengambil tesis: ${formatRp(profile.thesisSemester)}` : null,
+        '',
+        'Catatan: potongan alumni tercantum pada dokumen S2 dan bisa dikonfirmasi ke admin/PMB sesuai status pendaftar.'
+      ].filter(Boolean).join('\n'),
+      program: found.program,
+      profile,
+      wave: null
+    };
+  }
+
   if (!wave || !found || !found.program || !found.profile) return null;
 
   const { program, profile } = found;
@@ -794,6 +883,25 @@ function tryDetailedFeeAnswer(question, index) {
     `Biaya awal masuk untuk Prodi ${program.label}:`,
     ''
   ];
+
+  if (program.family === 'international') {
+    lines.push(`* DPP / Dana Pendidikan Pokok: ${formatRp(profile.dpp || 0)}`);
+    lines.push(`* Potongan biaya DPP (${wave.display}): ${formatRp(dppDiscount.total)}${dppDiscount.note}`);
+    lines.push(`Total awal masuk setelah potongan (${wave.display}): ${formatRp(totalAwal)}`);
+    if (profile.languageFee) lines.push(`* ${profile.languageLabel || 'Biaya bahasa'}: ${formatRp(profile.languageFee)} (menjelang Semester II)`);
+    lines.push('');
+    lines.push(`Biaya pendidikan per semester (UKT): ${profile.semester ? formatRp(profile.semester) : 'belum tercantum pada data biaya'}`);
+    return { answer: lines.join('\n').trim(), program, profile, wave };
+  }
+
+  if (program.family === 'utb') {
+    lines.push(`* DPP / Dana Pendidikan Pokok: ${formatRp(profile.dpp || 0)}`);
+    lines.push(`* Potongan biaya DPP (${wave.display}): ${formatRp(dppDiscount.total)}${dppDiscount.note}`);
+    lines.push(`Total awal masuk setelah potongan (${wave.display}): ${formatRp(totalAwal)}`);
+    lines.push('');
+    lines.push(`Biaya pendidikan per semester (UKT): ${profile.semester ? formatRp(profile.semester) : 'belum tercantum pada data biaya UTB yang tersedia'}`);
+    return { answer: lines.join('\n').trim(), program, profile, wave };
+  }
 
   if (jas !== null && program.family === 'd3') {
     lines.push(`* Biaya registrasi/perlengkapan: ${formatRp(jas)}`);
@@ -1126,7 +1234,8 @@ function extractProfiles(index = ragEngine.loadIndex()) {
   const s2 = s2Text ? {
     pendaftaran: grab(s2Text, [/\bPendaftaran\s*([0-9][0-9.]{0,20})/i], { min: 100000, max: 5000000 }),
     semester: grab(s2Text, [/Biaya\s+Pendidikan\s+Per\s+Semester\s*([0-9][0-9.]{0,20})/i], { min: 1000000, max: 50000000 }),
-    lunas2Tahun: grab(s2Text, [/Lunas\s+Selama\s+2\s*Tahun\s*[â€”-]\s*([0-9][0-9.]{0,20})/i], { min: 1000000, max: 100000000 })
+    lunas2Tahun: grab(s2Text, [/Lunas\s+Selama\s+2\s*Tahun\s*[?-]\s*([0-9][0-9.]{0,20})/i, /Pembayaran\s+Secara\s+Lunas\s+Selama\s+2\s*Tahun[^0-9]{0,80}([0-9][0-9.]{0,20})/i], { min: 1000000, max: 100000000 }),
+    thesisSemester: grab(s2Text, [/Semester\s+5[^0-9]{0,120}([0-9][0-9.]{0,20})/i], { min: 1000000, max: 50000000 })
   } : null;
 
     const parseDoubleDegree = (value) => value ? {
@@ -1205,11 +1314,15 @@ function extractProfiles(index = ragEngine.loadIndex()) {
       includeFirstSemesterInInitial: false,
       pendaftaran: data && data.pendaftaran,
       dpp: data && data.dpp,
-      registrasi: data && data.language,
+      registrasi: null,
       uniform: null,
       activity: null,
       semester: data && data.semester
     });
+    if (profile && data && data.language) {
+      profile.languageFee = data.language;
+      profile.languageLabel = key === 'dnui' ? 'Bahasa Mandarin' : 'Bahasa Inggris';
+    }
     if (profile) profiles.push(profile);
   }
   if (utb) {
@@ -1231,10 +1344,10 @@ function extractProfiles(index = ragEngine.loadIndex()) {
     if (profile) profiles.push(profile);
   }
 
-  if (s2 && s2.lunas2Tahun) {
+  if (s2 && (s2.pendaftaran || s2.semester || s2.lunas2Tahun)) {
     profiles.push({
       key: 's2',
-      label: 'Pascasarjana',
+      label: 'S2 Sistem Informasi',
       degree: 'S2',
       source: 'CamScanner 12-02-2026 14.39 (1).pdf',
       normalSemesters: 4,
@@ -1245,7 +1358,9 @@ function extractProfiles(index = ragEngine.loadIndex()) {
       semester: s2.semester || null,
       biayaAwal: s2.pendaftaran || 0,
       biayaAwalLow: s2.pendaftaran || 0,
-      biayaAwalHigh: s2.pendaftaran || 0
+      biayaAwalHigh: s2.pendaftaran || 0,
+      lunas2Tahun: s2.lunas2Tahun || null,
+      thesisSemester: s2.thesisSemester || null
     });
   }
 
